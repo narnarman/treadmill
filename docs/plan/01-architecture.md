@@ -182,6 +182,7 @@ treadmill.toml                 # 캠페인 설정. 보호 경로.
 ledger/
   journal-00000000000000000001.jsonl   # 세그먼트. 이름은 첫 순번.
   state.json                           # 상태 투영. 사람과 도구가 읽기 위한 사본.
+  torn-00000000000000000042.bin        # 잘라 낸 미완성 기록의 보관본(있을 때만)
 lock                                   # 실행 락(flock 대상)
 heartbeat.json                         # 생존 신호
 control/                               # 정지, 일시정지 요청

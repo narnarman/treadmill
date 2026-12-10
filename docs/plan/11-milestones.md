@@ -28,13 +28,15 @@ M4, M5, M6은 M2 이후 서로 독립이라 순서를 바꾸거나 병행할 수
 - Cargo 워크스페이스, 린트 설정, CI(fmt, clippy, test, msrv, doc, deny)
 - `treadmill-ledger`: 저널 추가와 재생, 해시 체인, 세그먼트, 찢긴 꼬리 복구, 검증, 실행 락, 원자적 파일 쓰기
 - `treadmill-core`: 이벤트 타입, 상태 투영(`apply`), 전이 결정(`decide`), 차단기, 시각 타입
-- `treadmill-cli`: `init`, `status`, `pause`, `resume`, `ledger verify`
+- `treadmill-cli`: `init`, `status`, `pause`, `resume`, `ledger verify`, `ledger accept-loss`
 
 **완료 기준**
 
-- [02](02-ledger-and-resume.md)의 저널 속성 테스트(왕복, 절단, 꼬리 쓰레기, 변조, 세그먼트 경계) 통과
+- [02](02-ledger-and-resume.md)의 저널 속성 테스트(왕복, 절단, 꼬리 쓰레기, 변조, 누락과 중복, 유실, 세그먼트 경계) 통과
+- 쓰는 프로세스를 `SIGKILL`로 반복해서 죽여도 확인된 기록이 모두 남고, 락이 풀리고, 저널이 다시 열림
 - 상태 기계 무작위 시나리오 테스트 통과: `decide`의 행동은 항상 `apply`가 받아들이고, 불변식 I3·I4·I5·I10·I12가 성립
-- `init` 후 저널 파일을 임의 위치에서 자르고 `status`를 실행해도 복구되어 동작
+- 추가 도중의 어느 바이트에서 끊겨도 `status`가 동작하고, 다음에 쓰는 명령이 꼬리를 잘라 계속함
+- 확인된 기록이 사라진 저널은 `status`가 경고하고, 쓰는 명령은 거절하며, `ledger accept-loss`로만 계속할 수 있음
 - CI 전 항목 통과
 
 ## M1. 한도

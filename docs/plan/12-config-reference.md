@@ -31,7 +31,7 @@ iterations = 40
 
 # ── 루프 제어 ────────────────────────────────────────── M0, M1
 [loop]
-max_phase_resumes = 3                # 단계 이어받기 상한
+max_phase_attempts = 3               # 한 단계의 시도 상한. 첫 시작 포함
 breaker_threshold = 3                # 연속 실패 시 정지
 breaker_auto_reset = false
 backoff_initial = "1m"
