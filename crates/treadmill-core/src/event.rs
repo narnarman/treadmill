@@ -1,0 +1,655 @@
+//! Everything that can be written to the ledger.
+//!
+//! An [`Event`] is a fact that already happened. The ledger stores it as a
+//! `(kind, data)` pair; [`Event::to_parts`] and [`Event::from_parts`] convert
+//! between the two forms. Kind strings and field names are part of the on-disk
+//! format: add new kinds and new optional fields, never rename existing ones.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::phase::Phase;
+use crate::time::Timestamp;
+
+/// A fact recorded in the ledger.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data")]
+pub enum Event {
+    /// The campaign exists. Always the first event.
+    #[serde(rename = "campaign.created")]
+    CampaignCreated {
+        /// Campaign name, also the default state directory name.
+        name: String,
+        /// The one-sentence task the campaign works towards.
+        mission: String,
+    },
+    /// An operator asked the campaign to start no new work.
+    #[serde(rename = "campaign.paused")]
+    CampaignPaused {
+        /// Free-form reason, shown by `status`.
+        reason: String,
+    },
+    /// A pause or halt was lifted.
+    #[serde(rename = "campaign.resumed")]
+    CampaignResumed {},
+    /// The engine stopped the campaign; only a human can resume it.
+    #[serde(rename = "campaign.halted")]
+    CampaignHalted {
+        /// Why the campaign halted.
+        reason: HaltReason,
+    },
+    /// An iteration began.
+    #[serde(rename = "iteration.started")]
+    IterationStarted {
+        /// Iteration number, starting at 1 and increasing by 1.
+        iter: u64,
+    },
+    /// A phase began. This is the "start record" of the phase.
+    #[serde(rename = "phase.started")]
+    PhaseStarted {
+        /// Iteration the phase belongs to.
+        iter: u64,
+        /// The phase.
+        phase: Phase,
+        /// Always 1; later attempts are recorded as [`Event::PhaseResumed`].
+        attempt: u32,
+    },
+    /// A phase that had a start record but no finish record was taken over.
+    #[serde(rename = "phase.resumed")]
+    PhaseResumed {
+        /// Iteration the phase belongs to.
+        iter: u64,
+        /// The phase.
+        phase: Phase,
+        /// The new attempt number: previous attempt plus one.
+        attempt: u32,
+        /// Why the previous attempt is considered dead.
+        cause: String,
+    },
+    /// A phase ended. This is the "finish record" of the phase.
+    #[serde(rename = "phase.finished")]
+    PhaseFinished {
+        /// Iteration the phase belongs to.
+        iter: u64,
+        /// The phase.
+        phase: Phase,
+        /// How it ended.
+        outcome: PhaseOutcome,
+    },
+    /// A work phase was skipped because an earlier phase did not pass.
+    #[serde(rename = "phase.skipped")]
+    PhaseSkipped {
+        /// Iteration the phase belongs to.
+        iter: u64,
+        /// The phase.
+        phase: Phase,
+        /// Why it was skipped.
+        reason: String,
+    },
+    /// The engine is about to perform a side effect.
+    #[serde(rename = "step.intent")]
+    StepIntent {
+        /// Iteration the step belongs to.
+        iter: u64,
+        /// Deterministic step key, unique within the iteration.
+        key: String,
+        /// Parameters of the step, for humans and for recovery.
+        #[serde(default)]
+        detail: Value,
+    },
+    /// A side effect is confirmed to be in place.
+    #[serde(rename = "step.done")]
+    StepDone {
+        /// Iteration the step belongs to.
+        iter: u64,
+        /// The step key.
+        key: String,
+        /// What the step produced, such as a change id.
+        #[serde(default)]
+        result: Value,
+    },
+    /// A side effect could not be performed.
+    #[serde(rename = "step.failed")]
+    StepFailed {
+        /// Iteration the step belongs to.
+        iter: u64,
+        /// The step key.
+        key: String,
+        /// What went wrong.
+        error: String,
+    },
+    /// The fate of the iteration's change was decided during feedback.
+    #[serde(rename = "change.disposed")]
+    ChangeDisposed {
+        /// Iteration the change belongs to.
+        iter: u64,
+        /// What happened to the change.
+        disposition: Disposition,
+    },
+    /// An iteration ended.
+    #[serde(rename = "iteration.finished")]
+    IterationFinished {
+        /// Iteration number.
+        iter: u64,
+        /// How it ended.
+        outcome: IterationOutcome,
+    },
+    /// The campaign is waiting for a deadline or an external condition.
+    #[serde(rename = "wait.set")]
+    WaitSet {
+        /// When the wait ends by itself; `None` waits for a condition.
+        until: Option<Timestamp>,
+        /// What the campaign is waiting for, such as `rate_limit`.
+        reason: String,
+    },
+    /// The wait is over.
+    #[serde(rename = "wait.cleared")]
+    WaitCleared {},
+    /// A torn tail was cut off the journal when it was opened.
+    #[serde(rename = "ledger.repaired")]
+    LedgerRepaired {
+        /// Number of bytes removed from the end of the last segment.
+        dropped_bytes: u64,
+    },
+    /// An operator accepted a journal that no longer contains a record that
+    /// had been acknowledged: the journal lost its end or was replaced.
+    ///
+    /// From here on the engine cannot assume that what it remembers is all
+    /// it ever did; unfinished steps are re-checked against the outside
+    /// world as usual, which is what makes accepting the loss safe.
+    #[serde(rename = "ledger.rewound")]
+    LedgerRewound {
+        /// Sequence number of the acknowledged record that is missing.
+        known_seq: u64,
+        /// Hash of that record, in hexadecimal.
+        known_hash: String,
+        /// Sequence number the journal ended at when the loss was accepted.
+        head_seq: u64,
+    },
+}
+
+/// How a phase ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PhaseOutcome {
+    /// The phase met its exit conditions.
+    Passed,
+    /// The phase did not meet its exit conditions.
+    Failed {
+        /// Machine-readable category.
+        reason: FailureKind,
+        /// Human-readable detail.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+}
+
+impl PhaseOutcome {
+    /// Whether the phase passed.
+    #[must_use]
+    pub const fn passed(&self) -> bool {
+        matches!(self, Self::Passed)
+    }
+}
+
+/// Why a phase failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FailureKind {
+    /// A time, token, cost or run-count budget ran out.
+    BudgetExhausted,
+    /// Attempts stopped changing anything, repeated one failure, or oscillated.
+    NoProgress,
+    /// A required gate failed.
+    GateFailed,
+    /// A ratcheted metric got worse than the baseline allows.
+    Regression,
+    /// The plan's acceptance criteria were not met.
+    AcceptanceUnmet,
+    /// The agent's output files were missing or did not validate.
+    InvalidOutput,
+    /// The phase was taken over too many times without finishing.
+    ResumeLimit,
+    /// The executor could not run the agent.
+    ExecutorError,
+    /// The merge policy rejected the change.
+    PolicyRejected,
+    /// An unexpected error inside the engine.
+    Internal,
+}
+
+/// Why the engine halted the campaign.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HaltReason {
+    /// Too many iterations in a row ended without a merge.
+    Breaker {
+        /// The failure streak that tripped the breaker.
+        consecutive_failures: u32,
+    },
+    /// An operator stopped the campaign.
+    Operator {
+        /// The operator's note.
+        note: String,
+    },
+    /// The engine met a condition it cannot recover from by itself.
+    Fatal {
+        /// What happened.
+        detail: String,
+    },
+}
+
+/// What happened to an iteration's change during feedback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    /// Merged into the base branch.
+    Merged,
+    /// Closed without merging.
+    Closed,
+    /// Left open for a human to decide.
+    Escalated,
+}
+
+/// How an iteration ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IterationOutcome {
+    /// The change was merged.
+    Merged,
+    /// A change existed but was not accepted.
+    Rejected,
+    /// No acceptable change was produced.
+    Abandoned,
+    /// The change waits for a human decision.
+    Escalated,
+}
+
+impl IterationOutcome {
+    /// The lowercase name used in the ledger.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Rejected => "rejected",
+            Self::Abandoned => "abandoned",
+            Self::Escalated => "escalated",
+        }
+    }
+}
+
+/// The event does not fit the `(kind, data)` shape, or the pair is not a known event.
+#[derive(Debug, thiserror::Error)]
+pub enum EventCodecError {
+    /// The kind is not known to this version of the engine.
+    ///
+    /// The ledger was probably written by a newer version. Refusing is safer
+    /// than replaying a history this version does not understand.
+    #[error("unknown event kind {kind:?}; the ledger may come from a newer version")]
+    UnknownKind {
+        /// The kind found in the ledger.
+        kind: String,
+    },
+    /// The data does not match the fields of the kind.
+    #[error("invalid data for event kind {kind:?}: {source}")]
+    InvalidData {
+        /// The kind found in the ledger.
+        kind: String,
+        /// The decoding error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The event could not be turned into JSON.
+    #[error("cannot encode event: {0}")]
+    Encode(#[source] serde_json::Error),
+}
+
+/// Every kind string, in declaration order.
+const KINDS: [&str; 18] = [
+    "campaign.created",
+    "campaign.paused",
+    "campaign.resumed",
+    "campaign.halted",
+    "iteration.started",
+    "phase.started",
+    "phase.resumed",
+    "phase.finished",
+    "phase.skipped",
+    "step.intent",
+    "step.done",
+    "step.failed",
+    "change.disposed",
+    "iteration.finished",
+    "wait.set",
+    "wait.cleared",
+    "ledger.repaired",
+    "ledger.rewound",
+];
+
+impl Event {
+    /// The kind string stored in the ledger.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::CampaignCreated { .. } => KINDS[0],
+            Self::CampaignPaused { .. } => KINDS[1],
+            Self::CampaignResumed {} => KINDS[2],
+            Self::CampaignHalted { .. } => KINDS[3],
+            Self::IterationStarted { .. } => KINDS[4],
+            Self::PhaseStarted { .. } => KINDS[5],
+            Self::PhaseResumed { .. } => KINDS[6],
+            Self::PhaseFinished { .. } => KINDS[7],
+            Self::PhaseSkipped { .. } => KINDS[8],
+            Self::StepIntent { .. } => KINDS[9],
+            Self::StepDone { .. } => KINDS[10],
+            Self::StepFailed { .. } => KINDS[11],
+            Self::ChangeDisposed { .. } => KINDS[12],
+            Self::IterationFinished { .. } => KINDS[13],
+            Self::WaitSet { .. } => KINDS[14],
+            Self::WaitCleared {} => KINDS[15],
+            Self::LedgerRepaired { .. } => KINDS[16],
+            Self::LedgerRewound { .. } => KINDS[17],
+        }
+    }
+
+    /// Splits the event into the `(kind, data)` pair the ledger stores.
+    ///
+    /// `data` is always a JSON object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventCodecError::Encode`] if serialization fails, which the
+    /// current event types cannot trigger.
+    pub fn to_parts(&self) -> Result<(&'static str, Value), EventCodecError> {
+        let encoded = serde_json::to_value(self).map_err(EventCodecError::Encode)?;
+        let data = match encoded {
+            Value::Object(mut fields) => fields.remove("data"),
+            _ => None,
+        };
+        Ok((
+            self.kind(),
+            data.unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+        ))
+    }
+
+    /// Rebuilds an event from the `(kind, data)` pair stored in the ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EventCodecError::UnknownKind`] for kinds this version does
+    /// not know and [`EventCodecError::InvalidData`] when the data does not
+    /// match the kind.
+    pub fn from_parts(kind: &str, data: Value) -> Result<Self, EventCodecError> {
+        if !KINDS.contains(&kind) {
+            return Err(EventCodecError::UnknownKind {
+                kind: kind.to_owned(),
+            });
+        }
+        let mut fields = serde_json::Map::with_capacity(2);
+        fields.insert("kind".to_owned(), Value::String(kind.to_owned()));
+        fields.insert("data".to_owned(), data);
+        serde_json::from_value(Value::Object(fields)).map_err(|source| {
+            EventCodecError::InvalidData {
+                kind: kind.to_owned(),
+                source,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// One sample of every variant with its exact ledger form.
+    ///
+    /// These strings are the on-disk format. A failing assertion here means a
+    /// change that breaks existing ledgers.
+    fn samples() -> Vec<(Event, &'static str, Value)> {
+        vec![
+            (
+                Event::CampaignCreated {
+                    name: "demo".into(),
+                    mission: "build a thing".into(),
+                },
+                "campaign.created",
+                json!({"name": "demo", "mission": "build a thing"}),
+            ),
+            (
+                Event::CampaignPaused {
+                    reason: "maintenance".into(),
+                },
+                "campaign.paused",
+                json!({"reason": "maintenance"}),
+            ),
+            (Event::CampaignResumed {}, "campaign.resumed", json!({})),
+            (
+                Event::CampaignHalted {
+                    reason: HaltReason::Breaker {
+                        consecutive_failures: 3,
+                    },
+                },
+                "campaign.halted",
+                json!({"reason": {"kind": "breaker", "consecutive_failures": 3}}),
+            ),
+            (
+                Event::CampaignHalted {
+                    reason: HaltReason::Operator {
+                        note: "stop".into(),
+                    },
+                },
+                "campaign.halted",
+                json!({"reason": {"kind": "operator", "note": "stop"}}),
+            ),
+            (
+                Event::CampaignHalted {
+                    reason: HaltReason::Fatal {
+                        detail: "disk full".into(),
+                    },
+                },
+                "campaign.halted",
+                json!({"reason": {"kind": "fatal", "detail": "disk full"}}),
+            ),
+            (
+                Event::IterationStarted { iter: 7 },
+                "iteration.started",
+                json!({"iter": 7}),
+            ),
+            (
+                Event::PhaseStarted {
+                    iter: 7,
+                    phase: Phase::Build,
+                    attempt: 1,
+                },
+                "phase.started",
+                json!({"iter": 7, "phase": "build", "attempt": 1}),
+            ),
+            (
+                Event::PhaseResumed {
+                    iter: 7,
+                    phase: Phase::Build,
+                    attempt: 2,
+                    cause: "crash".into(),
+                },
+                "phase.resumed",
+                json!({"iter": 7, "phase": "build", "attempt": 2, "cause": "crash"}),
+            ),
+            (
+                Event::PhaseFinished {
+                    iter: 7,
+                    phase: Phase::Plan,
+                    outcome: PhaseOutcome::Passed,
+                },
+                "phase.finished",
+                json!({"iter": 7, "phase": "plan", "outcome": {"status": "passed"}}),
+            ),
+            (
+                Event::PhaseFinished {
+                    iter: 7,
+                    phase: Phase::Experiment,
+                    outcome: PhaseOutcome::Failed {
+                        reason: FailureKind::GateFailed,
+                        detail: "test".into(),
+                    },
+                },
+                "phase.finished",
+                json!({
+                    "iter": 7,
+                    "phase": "experiment",
+                    "outcome": {"status": "failed", "reason": "gate_failed", "detail": "test"}
+                }),
+            ),
+            (
+                Event::PhaseFinished {
+                    iter: 7,
+                    phase: Phase::Build,
+                    outcome: PhaseOutcome::Failed {
+                        reason: FailureKind::ResumeLimit,
+                        detail: String::new(),
+                    },
+                },
+                "phase.finished",
+                json!({
+                    "iter": 7,
+                    "phase": "build",
+                    "outcome": {"status": "failed", "reason": "resume_limit"}
+                }),
+            ),
+            (
+                Event::PhaseSkipped {
+                    iter: 7,
+                    phase: Phase::Experiment,
+                    reason: "build failed".into(),
+                },
+                "phase.skipped",
+                json!({"iter": 7, "phase": "experiment", "reason": "build failed"}),
+            ),
+            (
+                Event::StepIntent {
+                    iter: 7,
+                    key: "build.change.open".into(),
+                    detail: json!({"head": "treadmill/i000007-x"}),
+                },
+                "step.intent",
+                json!({
+                    "iter": 7,
+                    "key": "build.change.open",
+                    "detail": {"head": "treadmill/i000007-x"}
+                }),
+            ),
+            (
+                Event::StepDone {
+                    iter: 7,
+                    key: "build.change.open".into(),
+                    result: json!({"id": 12}),
+                },
+                "step.done",
+                json!({"iter": 7, "key": "build.change.open", "result": {"id": 12}}),
+            ),
+            (
+                Event::StepFailed {
+                    iter: 7,
+                    key: "build.git.push".into(),
+                    error: "rejected".into(),
+                },
+                "step.failed",
+                json!({"iter": 7, "key": "build.git.push", "error": "rejected"}),
+            ),
+            (
+                Event::ChangeDisposed {
+                    iter: 7,
+                    disposition: Disposition::Merged,
+                },
+                "change.disposed",
+                json!({"iter": 7, "disposition": "merged"}),
+            ),
+            (
+                Event::IterationFinished {
+                    iter: 7,
+                    outcome: IterationOutcome::Escalated,
+                },
+                "iteration.finished",
+                json!({"iter": 7, "outcome": "escalated"}),
+            ),
+            (
+                Event::WaitSet {
+                    until: Some(Timestamp::UNIX_EPOCH),
+                    reason: "rate_limit".into(),
+                },
+                "wait.set",
+                json!({"until": "1970-01-01T00:00:00.000000Z", "reason": "rate_limit"}),
+            ),
+            (
+                Event::WaitSet {
+                    until: None,
+                    reason: "human_review".into(),
+                },
+                "wait.set",
+                json!({"until": null, "reason": "human_review"}),
+            ),
+            (Event::WaitCleared {}, "wait.cleared", json!({})),
+            (
+                Event::LedgerRepaired { dropped_bytes: 41 },
+                "ledger.repaired",
+                json!({"dropped_bytes": 41}),
+            ),
+            (
+                Event::LedgerRewound {
+                    known_seq: 12,
+                    known_hash: "ab".repeat(32),
+                    head_seq: 9,
+                },
+                "ledger.rewound",
+                json!({"known_seq": 12, "known_hash": "ab".repeat(32), "head_seq": 9}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn ledger_form_is_stable() {
+        for (event, kind, data) in samples() {
+            let (actual_kind, actual_data) = event.to_parts().unwrap();
+            assert_eq!(actual_kind, kind, "{event:?}");
+            assert_eq!(actual_data, data, "{event:?}");
+            assert_eq!(Event::from_parts(kind, data).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn samples_cover_every_kind() {
+        let seen: std::collections::BTreeSet<_> =
+            samples().into_iter().map(|(_, kind, _)| kind).collect();
+        let all: std::collections::BTreeSet<_> = KINDS.into_iter().collect();
+        assert_eq!(seen, all);
+    }
+
+    #[test]
+    fn optional_fields_may_be_absent() {
+        let event = Event::from_parts("step.done", json!({"iter": 1, "key": "k"})).unwrap();
+        assert_eq!(
+            event,
+            Event::StepDone {
+                iter: 1,
+                key: "k".into(),
+                result: Value::Null,
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_kinds_are_refused() {
+        let error = Event::from_parts("future.kind", json!({})).unwrap_err();
+        assert!(matches!(error, EventCodecError::UnknownKind { kind } if kind == "future.kind"));
+    }
+
+    #[test]
+    fn mismatched_data_is_refused() {
+        let error = Event::from_parts("iteration.started", json!({"iter": "seven"})).unwrap_err();
+        assert!(matches!(error, EventCodecError::InvalidData { .. }));
+        let error = Event::from_parts("phase.started", json!({"iter": 1})).unwrap_err();
+        assert!(matches!(error, EventCodecError::InvalidData { .. }));
+    }
+}
