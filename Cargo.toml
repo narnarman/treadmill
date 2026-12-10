@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+repository = "https://github.com/narnarman/treadmill"
+# The license is an open decision (docs/plan/13-open-decisions.md, D1), and the
+# crates.io names are too (D3). Nothing is published until both are settled.
+publish = false
+
+[workspace.dependencies]
+treadmill-core = { path = "crates/treadmill-core" }
+treadmill-ledger = { path = "crates/treadmill-ledger" }
+
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1.0.200", features = ["derive"] }
+# float_roundtrip: a number read back from the journal must equal the number
+# that was written, or a replayed state could differ from the live one.
+serde_json = { version = "1.0.120", features = ["float_roundtrip"] }
+sha2 = "0.11"
+thiserror = "2"
+
+proptest = "1.5"
+tempfile = "3.10"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+
+# Hashing, JSON and the property-test machinery are far too slow unoptimized;
+# our own crates stay at the default level for quick rebuilds and debugging.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
