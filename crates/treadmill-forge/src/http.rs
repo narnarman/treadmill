@@ -205,28 +205,33 @@ pub struct CurlTransport {
 
 /// Whether `url` is plain HTTP to this machine itself, which is allowed
 /// for a stand-in server in a test and for nothing else.
+///
+/// The part before the path has to be one of three hosts and, at most, a
+/// port in digits. Anything else there is refused and not interpreted: an
+/// address with a user in it can name one host to the eye and another to
+/// the program that connects.
 fn is_loopback_http(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return false;
-    }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
+    let (known, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, port)) = bracketed.split_once(']') else {
+            return false;
+        };
+        (host == "::1", port)
     } else {
-        authority
-            .rsplit_once(':')
-            .map_or(authority, |(host, port)| {
-                if port.chars().all(|digit| digit.is_ascii_digit()) {
-                    host
-                } else {
-                    authority
-                }
-            })
+        let (host, port) = match authority.find(':') {
+            Some(at) => authority.split_at(at),
+            None => (authority, ""),
+        };
+        (matches!(host, "127.0.0.1" | "localhost"), port)
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    let port_is_plain = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
+        });
+    known && port_is_plain
 }
 
 /// Whether `name` can be the name of a header.
@@ -619,6 +624,15 @@ mod tests {
             "http://127.0.0.1.forge.example/x",
             "http://localhost@forge.example/x",
             "http://127.0.0.1:80@forge.example/x",
+            "http://[::1]@forge.example/x",
+            "http://[::1].forge.example/x",
+            "http://[::1]:9@forge.example/x",
+            "http://user@127.0.0.1/x",
+            "http://localhost:80x/x",
+            "http://localhost:/x",
+            "http://[127.0.0.1]/x",
+            "http://[::1/x",
+            "http://::1/x",
             "file:///etc/passwd",
             "ftp://forge.example/x",
             "forge.example/x",
