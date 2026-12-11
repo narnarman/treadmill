@@ -52,7 +52,8 @@ Cargo 워크스페이스로 구성한다. 경계는 입출력의 종류로 나�
 | `treadmill-forge` | `Forge` 트레이트와 구현(`local`, `github`) | 파일과 프로세스(`local`), 네트워크(`github`) | M2, M3 |
 | `treadmill-agent` | `Executor` 트레이트와 구현(`command`, `openai-compat`), 프롬프트 렌더링 | 프로세스, 네트워크 | M2, M5 |
 | `treadmill-engine` | 게이트 실행기, 틱 실행, 단계 러너, 스텝 대사, 하트비트, 알림 | 위 전부 조합 | M1(게이트 실행기), M2, M4 |
-| `treadmill-cli` | 바이너리 `treadmill`. 인자 해석과 출력 | 터미널 | M0 |
+| `treadmill-failpoint` | 이름 붙은 실패 지점. 테스트가 지정한 곳에서 프로세스를 죽인다. 릴리즈 빌드에서는 빈 함수다 | 없음 | M2 |
+| `treadmill-cli` | 바이너리 `treadmill`. 인자 해석과 출력. 원장 파일과 엔진을 잇는다 | 터미널 | M0 |
 
 의존 방향은 한쪽으로만 흐른다.
 
@@ -62,7 +63,10 @@ git   → proc             git 명령도 감독기를 거쳐 실행한다
 forge → git, ledger      local 포지가 git으로 병합하고, 기록 파일을 원자적으로 쓴다
 agent → core, proc       설정이 정한 대로(core) 에이전트 프로그램을 감독기로 실행한다(proc)
 core와 ledger는 워크스페이스의 다른 크레이트에 의존하지 않는다.
+failpoint는 아무것에도 의존하지 않고, 어느 크레이트나 쓸 수 있다.
 ```
+
+`cli`는 `engine` 말고도 `forge`, `git`, `failpoint`를 직접 쓴다. 틱에 넘길 실제 세계(git 저장소, `local` 포지)를 조립하는 곳이 CLI이기 때문이다.
 
 초안은 "그 외 크레이트는 서로 의존하지 않는다"였다. M2에서 위 세 줄을 허용했다. git 명령에 타임아웃과 프로세스 그룹 정리가 필요하고(`proc`), 포지 없이 병합하려면 git이 필요하며(`git`), 기록 파일은 원장이 쓰는 것과 같은 방식으로 써야 하기 때문이다(`ledger`의 원자적 파일 쓰기). `agent`는 실행기 설정(`ExecutorConfig`), 단계, 사용량, 지문 타입을 `core`에서 가져다 쓴다. 방향은 여전히 한쪽이고, 순환은 없다.
 
@@ -135,6 +139,21 @@ pub trait Forge {
 }
 ```
 
+```rust
+// treadmill-engine (M2 3부에서 확정). 틱이 세계를 만지는 통로 전부다.
+pub struct World<'a> {
+    pub host: &'a dyn Host,            // 시계, 환경 변수, 상태 디렉터리의 파일, 운영자의 요청
+    pub ledger: &'a mut dyn Ledger,    // 상태 읽기와 이벤트 기록
+    pub workspace: &'a dyn Workspace,  // 저장소: 워크트리, 스냅숏, 커밋, 푸시
+    pub runner: &'a dyn Runner,        // 게이트와 에이전트 실행
+    pub forge: &'a dyn Forge,
+    pub cancel: &'a Cancel,            // 밖에서 세우면 지금 돌리는 것을 끝낸다
+}
+pub fn tick(world: World<'_>, options: &TickOptions) -> Result<TickReport, EngineError>;
+```
+
+엔진은 이 여섯 가지를 통해서만 밖을 본다. 실제 구현은 `engine::world`(git, 시스템 시계, 자식 프로세스)와 CLI(원장 파일)에 있고, 시뮬레이션은 전부 메모리 안의 가짜로 바꾼다([09](09-testing.md) 4절). `Workspace`의 함수는 브랜치 이름이 아니라 **이터레이션 번호**를 받는다. 이름을 짓는 곳이 한 군데여야 엔진이 남의 브랜치를 건드릴 길이 없다.
+
 초안과 달라진 점은 넷이다.
 
 1. **동기 트레이트다.** 초안은 `async`였다. M2의 구현은 둘 다 자식 프로세스를 감독기로 돌리는 일이고 감독기는 동기다(8절). 지금 비동기로 감싸면 런타임 의존만 생긴다. 네트워크 입출력이 처음 들어오는 M3(`github` 포지)에서 다시 판단한다.
@@ -199,14 +218,21 @@ ledger/
   state.json                           # 상태 투영. 사람과 도구가 읽기 위한 사본.
   torn-00000000000000000042.bin        # 잘라 낸 미완성 기록의 보관본(있을 때만)
 lock                                   # 실행 락(flock 대상)
-heartbeat.json                         # 생존 신호
-control/                               # 정지, 일시정지 요청
-runs/i000007/build/a02/                # 프로세스별 stdout, stderr, 사용량
+heartbeat.json                         # 생존 신호 (M4)
+control/request.json                   # 일하는 엔진에게 남긴 일시정지, 정지 요청
+runs/i000007/
+  plan/  build/  feedback/             # 에이전트 호출마다 <단계>.<시도>.prompt.md, .stdout, .stderr
+  build/check.2/                       # 시도별 게이트 출력
+  experiment/                          # 게이트 출력과 gates.json
+  summary.json                         # 이터레이션 한 줄 요약. 다음 기획의 프롬프트에 들어간다
+  report.md                            # 엔진이 쓴 이터레이션 보고
 repo/                                  # 엔진 전용 bare 저장소. 원격 origin이 대상 레포를 가리킨다.
 worktrees/i000007/                     # git 워크트리. repo/에 매달린다.
-forge/                                 # local 포지의 기록(변경 하나에 파일 하나)
-tmp/                                   # git 출력과 커밋 메시지 임시 파일
+forge/changes/                         # local 포지의 기록(변경 하나에 파일 하나)
+scratch/                               # git 출력과 커밋 메시지 임시 파일
 ```
+
+`runs/` 아래의 파일은 전부 파생물이다. 엔진의 판단은 원장에만 기대고, 이 파일이 없어져도 캠페인은 계속 간다.
 
 엔진은 사용자의 체크아웃에 워크트리를 매달지 않는다. 상태 디렉터리에 자기 저장소를 따로 두고 거기서 fetch, 커밋, 푸시를 한다. 사용자의 작업 트리, 인덱스, 훅, 로컬 설정과 섞이지 않고, 엔진이 죽어도 사용자의 저장소에 반쯤 만든 워크트리 등록이 남지 않는다([05](05-git-forge-merge.md) 2절).
 

@@ -1,15 +1,21 @@
-# CLI 안내 (M1 기준)
+# CLI 안내 (M2 기준)
 
-M1까지 쓸 수 있는 명령과 그 약속을 정리한다. 루프 자체(틱, 실행기, PR)는 M2 이후에 들어온다. 지금 있는 것은 그 루프가 올라설 바닥이다. 캠페인을 만들고, 어디까지 왔는지 읽고, 멈추고 풀고, 원장을 검사한다. 설정 파일을 확인하고, 게이트를 엔진이 돌리는 방식 그대로 돌려 본다.
+M2까지 쓸 수 있는 명령과 그 약속을 정리한다. M2에서 루프가 돈다. 캠페인을 레포에 붙이고 `tick`을 부르면 엔진이 기획, 개발, 실험, 피드백을 한 바퀴씩 돌고, 통과한 변경을 병합하거나 사람에게 넘긴다. 지금은 한 기계 안에서 끝나는 `local` 포지로만 돈다. GitHub의 PR은 M3에서, 데몬과 systemd 유닛은 M4에서 들어온다.
 
 | 명령 | 하는 일 | 필요한 것 |
 |---|---|---|
-| `init`, `status`, `pause`, `resume` | 캠페인 만들기, 읽기, 멈추기, 풀기 | 캠페인(상태 디렉터리) |
+| `init`, `attach` | 캠페인 만들기, 일할 레포 정하기 | 캠페인(상태 디렉터리) |
+| `doctor` | 틱에 필요한 것이 갖춰졌는지 점검 | 캠페인 |
+| `tick` | 엔진을 한 번 깨워 캠페인이 쉴 때까지 일하게 하기 | 캠페인, 레포 |
+| `status` | 어디까지 왔는지 읽기 | 캠페인 |
+| `pause`, `stop`, `resume` | 멈추기, 돌던 것까지 끝내며 멈추기, 풀기 | 캠페인 |
 | `ledger verify`, `ledger accept-loss` | 원장 검사와 유실 받아들이기 | 캠페인 |
 | `config check` | 설정 파일 확인 | 설정 파일 |
 | `gate list`, `gate run` | 게이트 목록과 실행 | 설정 파일 |
 
 `config`와 `gate` 명령은 캠페인이 없어도 된다. 원장을 읽지도 쓰지도 않는다.
+
+처음이라면 [가짜 에이전트로 돌려 보기](../../tests/agents/README.md)부터 하면 된다. 모델도 네트워크도 쓰지 않고 몇 초 안에 루프가 도는 모습을 볼 수 있다.
 
 ## 빌드
 
@@ -41,6 +47,30 @@ Rust 1.89 이상이 필요하다. Linux에서만 시험했다.
     journal-00000000000000000001.jsonl  저널 세그먼트. 이름은 첫 기록의 순번.
     state.json                          상태 사본. 사람과 도구가 읽는 파일.
     torn-<순번>.bin                     잘라 낸 미완성 기록의 보관본(있을 때만).
+  control/request.json                  일하는 엔진에게 남긴 멈춤 요청(있을 때만).
+  repo/                                 엔진의 저장소. 대상 레포에서 받아 오고 그리로 푸시한다.
+  worktrees/i000007/                    이터레이션 7의 작업 트리. 끝나면 지운다.
+  runs/i000007/                         이터레이션 7의 실행 기록. 아래 참조.
+  forge/changes/                        `local` 포지의 변경 기록. 변경 하나에 파일 하나.
+  forge/holds/                          사람이 보류한 변경의 표시.
+  scratch/                              임시 파일.
+```
+
+엔진은 대상 레포의 디렉터리에서 일하지 않는다. `repo/`에 자기 저장소를 두고, 이터레이션마다 `worktrees/` 아래에 작업 트리를 만든다. 대상 레포에 닿는 것은 받아 오기와 `treadmill/`로 시작하는 브랜치의 푸시, 그리고 병합(base 브랜치로의 푸시)뿐이다.
+
+이터레이션의 실행 기록은 이렇게 남는다. 에이전트가 무엇을 받았고 무엇을 했는지는 여기서 본다. `runs/`는 소유자만 들어갈 수 있는 디렉터리(0700)이고, 에이전트의 프롬프트와 출력 파일은 0600이다.
+
+```
+runs/i000007/
+  plan/plan.1.prompt.md                 계획 에이전트의 1번째 호출이 받은 프롬프트
+  plan/plan.1.stdout, plan.1.stderr     그 호출의 출력
+  build/build.1.prompt.md, ...          빌더의 호출. 다시 부르면 build.2, build.3
+  build/check.1/                        1번째 호출 뒤에 돈 게이트의 출력
+  experiment/gates.json                 실험 단계의 게이트 결과 전체
+  experiment/<게이트>.<시도>.stdout     게이트별 출력
+  feedback/feedback.1.prompt.md, ...    보고 에이전트의 호출
+  report.md                             이터레이션 보고서(엔진이 쓴 요약)
+  summary.json                          결과 한 줄 요약
 ```
 
 ## 명령
@@ -49,9 +79,93 @@ Rust 1.89 이상이 필요하다. Linux에서만 시험했다.
 
 ```
 treadmill init --campaign demo --mission "로컬 LLM으로 TRPG 엔진 만들기"
+treadmill init --campaign demo --mission "..." --repo /srv/git/game.git --base main
 ```
 
 캠페인을 만든다. 저널의 첫 기록 `campaign.created`가 된다. 캠페인은 한 번만 만들 수 있다. 이미 있으면 종료 코드 6으로 거절하고 아무것도 바꾸지 않는다.
+
+`--repo`를 주면 만들면서 레포에 붙인다(`attach`와 같다). 레포를 잘못 적었으면 캠페인을 만들기 전에 거절하므로 반쯤 만들어진 캠페인이 남지 않는다.
+
+### attach
+
+```
+treadmill attach --campaign demo --repo /srv/git/game.git
+treadmill attach --campaign demo --repo https://example.com/team/game.git --base develop
+```
+
+캠페인이 일할 레포와 base 브랜치를 정한다. 레포는 URL이거나 저장소가 있는 디렉터리다. 디렉터리는 절대 경로로 바꿔 기록한다. base의 기본값은 `main`이다.
+
+- 엔진은 base 브랜치의 `treadmill.toml`을 읽는다. 에이전트가 브랜치에서 고친 설정은 병합되기 전까지 효력이 없다.
+- 다시 `attach`하면 캠페인이 옮겨 간다. 레포가 이사했을 때 쓴다. 같은 값으로 다시 부르면 아무것도 기록하지 않는다.
+- 이터레이션이 열려 있는 동안에는 종료 코드 6으로 거절한다. 하던 일의 브랜치가 옛 레포에 있기 때문이다.
+- 레포가 이 기계의 디렉터리이고 bare가 아니면, base 브랜치를 체크아웃해 둔 상태에서는 병합(그 브랜치로의 푸시)을 git이 거절한다. `doctor`가 미리 알려 준다. bare 저장소를 쓰거나 다른 브랜치를 체크아웃해 둔다.
+
+### doctor
+
+```
+treadmill doctor --campaign demo
+treadmill doctor --campaign demo --json
+```
+
+틱이 돌 수 있는지 점검한다. 원장에 아무것도 쓰지 않는다. 엔진의 저장소로 받아 오기는 한다.
+
+```
+ok    campaign    demo, active, 0 iterations finished
+ok    git         version 2.43.0
+ok    repository  /tmp/demo/remote.git, branch main at 6b83b761ff39
+ok    config      treadmill.toml on that commit
+ok    executor    agent: /bin/sh
+ok    gates       1 gate, 1 required
+warn  merge       mode review: every change waits for a person, and the next iteration waits with it. Set [merge] mode = "auto" to let the engine merge
+a tick can run; look at the 1 warning
+```
+
+| 점검 | 보는 것 |
+|---|---|
+| `campaign` | 캠페인의 이름, 상태, 끝난 이터레이션 수 |
+| `request` | 읽히지 않은 멈춤 요청이 남아 있는지 |
+| `git` | git이 있고 2.34 이상인지 |
+| `repository` | 레포에 닿는지, base 브랜치가 있는지, 병합이 거절될 원격은 아닌지 |
+| `config` | base 브랜치의 `treadmill.toml`을 읽을 수 있고 규칙에 맞는지 |
+| `executor` | 실행기마다 그 프로그램이 `PATH`에 있고 실행할 수 있는지 |
+| `gates` | 필수 게이트가 있는지 |
+| `merge` | 병합 모드가 무엇이고 그것이 무엇을 뜻하는지 |
+
+실패한 점검이 하나라도 있으면 종료 코드 1이다. 경고만 있으면 0이다. 에이전트 CLI의 버전과 옵션이 프리셋과 맞는지는 아직 보지 않는다. 프로그램이 있는지까지만 본다.
+
+### tick
+
+```
+treadmill tick --campaign demo
+treadmill tick --campaign demo --time-limit 50m
+treadmill tick --campaign demo --max-iterations 1 --json
+```
+
+엔진을 한 번 깨운다. 엔진은 원장이 말하는 다음 일을 집어 든다. 이터레이션을 시작하거나, 하던 단계를 이어 가거나, 죽은 엔진의 일을 이어받는다. 그리고 **캠페인이 쉬어야 할 때까지** 일한다. 틱 하나가 이터레이션 하나라는 뜻이 아니다. 제한을 주지 않으면 이터레이션을 몇 개든 이어서 돈다.
+
+```
+tick: 1 iteration finished, 61 records written
+now:  waiting for a person to decide the change of iteration 1 (branch treadmill/i000001): merge it into the base branch, or delete the branch to turn it down
+```
+
+틱이 끝나는 경우와 종료 코드는 다음과 같다.
+
+| 끝난 이유 | `--json`의 `end.end` | 종료 코드 |
+|---|---|---|
+| 캠페인이 일시정지돼 있다, 또는 요청을 받아 일시정지했다 | `idle`, `paused` | 0 |
+| 캠페인이 기다린다(백오프, 하루 예산, 사용 한도, 사람의 결정) | `waiting` | 0 |
+| `--time-limit`이나 `--max-iterations`에 닿았다 | `time_limit`, `iteration_limit` | 0 |
+| 신호를 받았다 | `interrupted` | 0 |
+| 다른 틱이 일하는 중이라 아무것도 하지 않았다 | `busy` | 0 |
+| 스텝이 바깥 사정으로 실패했고 나중에 다시 한다 | `waiting`, `trouble`에 사유 | 1 |
+| 캠페인이 정지(halted)돼 있다 | `idle` | 4 |
+
+- **타이머에 걸어 쓴다.** 5분마다 부르든 1분마다 부르든 같다. 앞의 틱이 아직 일하고 있으면 뒤의 틱은 아무것도 하지 않고 0으로 끝난다. 기다리는 캠페인의 틱은 기한을 확인하고 바로 끝난다. cron이나 systemd 타이머의 예는 M4에서 유닛 파일과 함께 넣는다.
+- **`--time-limit`은 새 스텝을 시작하지 않는 시각이다.** 돌고 있는 스텝을 자르지 않는다. 에이전트 호출을 자르는 것은 실행기의 `timeout`과 예산이다.
+- **`--max-iterations`는 이터레이션을 이만큼 끝내면 틱을 끝낸다.** 하나씩 보면서 돌리고 싶을 때 쓴다.
+- **신호.** `SIGTERM`, `SIGINT`, `SIGHUP`을 받으면 돌던 에이전트나 게이트를 끝내고(먼저 `SIGTERM`, 10초 뒤 `SIGKILL`) 틱이 끝난다. 캠페인은 `active`로 남고 다음 틱이 그 스텝부터 이어 간다. 캠페인을 멈추려면 신호가 아니라 `pause`나 `stop`을 쓴다.
+- **죽은 엔진.** 틱이 `SIGKILL`이나 전원 손실로 죽어도 다음 틱이 원장을 읽고 이어받는다. 같은 브랜치, 같은 변경, 같은 병합을 두 번 만들지 않는다. 같은 단계에서 거듭 죽으면 단계의 시도 상한(`loop.max_phase_attempts`)에 닿아 그 이터레이션이 실패로 끝난다.
+- 레포에 붙지 않은 캠페인의 틱은 종료 코드 6이다. base 브랜치의 `treadmill.toml`을 쓸 수 없으면 2다.
 
 ### status
 
@@ -62,20 +176,54 @@ treadmill status --campaign demo --json
 
 읽기만 한다. 락을 오래 잡지 않고 파일을 고치지 않으므로 엔진이 도는 중에도 안전하다. 저널을 처음부터 재생해 상태를 만들고, 그 상태에서 엔진이 다음에 할 일(`next`)을 함께 보여 준다. 시작만 있고 끝이 없는 단계가 있으면 `take over build of iteration 1 (attempt 2)`처럼 이어받기 계획이 나온다.
 
+```
+campaign    demo
+mission     작은 작업을 하나씩 계속 더한다.
+repository  /tmp/demo/remote.git, branch main
+status      active
+engine      not running
+created     2026-12-11T05:05:01.398589Z
+last event  2026-12-11T05:05:02.139253Z
+ledger      63 records in 1 segment, head 63:b4f2eb9a3f7f
+waiting     for a person to decide the change of iteration 1 (branch treadmill/i000001)
+iteration   none open; the next is 2
+finished    1 iteration: 0 merged, 0 rejected, 0 abandoned, 1 escalated
+breaker     0 failed iterations in a row
+next        look whether a person has decided the change that is waiting
+```
+
+- `engine`은 지금 틱이 일하고 있는지다. 일하고 있으면 그 프로세스 번호가 나온다.
+- `request`는 일하는 엔진이 아직 읽지 않은 멈춤 요청이 있을 때 나온다.
+- `finished`의 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
+- 지금까지 쓴 시간, 토큰, 비용, 에이전트 호출 수는 `--json`의 `state.budget.total`에 있다. 호출 하나하나의 값은 원장의 `budget.charged` 기록에 있다.
+
 경고는 표준 오류로, `--json`에서는 `warnings` 배열로 나온다.
 
-### pause, resume
+### pause, stop, resume
 
 ```
 treadmill pause --campaign demo --reason "주말 점검"
+treadmill stop --campaign demo --reason "잘못된 방향"
 treadmill resume --campaign demo
 ```
 
-`pause`는 새 작업이 시작되지 않게 한다. `resume`은 일시정지나 정지(halted)를 푼다. 차단기로 정지했던 캠페인은 관찰 상태로 돌아온다. 다음 이터레이션이 또 실패하면 바로 다시 정지한다.
+`pause`는 새 작업이 시작되지 않게 한다. `stop`은 거기에 더해, 일하는 엔진이 **지금 돌리고 있는 것**(에이전트나 게이트)을 끝내게 한다. `resume`은 일시정지나 정지(halted)를 푼다. 차단기로 정지했던 캠페인은 관찰 상태로 돌아온다. 다음 이터레이션이 또 실패하면 바로 다시 정지한다.
 
 같은 명령을 두 번 내려도 오류가 아니다. 이미 그 상태면 그렇다고 알리고 아무것도 기록하지 않는다. 정지된 캠페인에 `pause`를 내리면 종료 코드 6이다.
 
-엔진이 락을 잡고 있는 동안에는 종료 코드 5로 거절한다. 실행 중인 엔진에 요청을 전달하는 제어 채널은 M2에서 들어온다.
+**엔진이 일하는 중일 때.** 원장에는 엔진만 쓸 수 있으므로, `pause`와 `stop`은 요청을 파일(`control/request.json`)로 남기고 0으로 끝난다. 엔진은 스텝 사이마다 그 파일을 본다.
+
+| 명령 | 일하는 엔진의 반응 | 잃는 것 |
+|---|---|---|
+| `pause` | 돌던 스텝을 끝까지 하고, 결과를 기록하고, 캠페인을 일시정지한다 | 없음 |
+| `stop` | 돌던 에이전트나 게이트를 끝내고(`SIGTERM`, 10초 뒤 `SIGKILL`) 캠페인을 일시정지한다 | 끊긴 호출 하나. `resume` 뒤에 그 스텝을 다시 한다 |
+
+둘 다 열려 있던 단계는 "일부러 놓았다"로 기록되어 시도 횟수를 쓰지 않는다. `resume`하면 같은 시도 번호로 이어진다.
+
+- 요청이 아직 읽히지 않았을 때 `resume`을 내리면 요청을 거둔다. 엔진은 멈추지 않고 계속 간다.
+- 엔진이 요청을 읽기 전에 틱이 끝났으면, 다음 틱이 무엇보다 먼저 그 요청을 읽고 일시정지한다. 요청은 사라지지 않는다.
+- `status`와 `doctor`가 기다리는 요청을 보여 준다.
+- 거둘 요청이 없는 `resume`, 그리고 `attach`, `doctor`, `ledger accept-loss`처럼 캠페인을 잠가야 하는 그 밖의 명령은 엔진이 일하는 동안 종료 코드 5로 거절한다.
 
 ### ledger verify
 
@@ -189,17 +337,86 @@ output   /tmp/treadmill-gates-4242-1796950000000000
 
 **중간에 멈추기.** `Ctrl-C`(`SIGINT`), `SIGTERM`, `SIGHUP`을 받으면 돌고 있는 게이트를 위와 같은 방법으로 끝내고, 그때까지의 결과를 출력한 뒤 종료 코드 1로 끝난다. 게이트 프로세스를 남기지 않기 위해 시그널을 한 번 더 보내도 바로 죽지 않는다. 늦어도 유예 시간(10초) 안에 끝난다.
 
+## 사람에게 넘어온 변경
+
+엔진이 병합하지 않고 사람에게 넘기는 경우가 있다. 병합 모드가 `review`일 때(기본값)는 통과한 변경 전부가 그렇고, `auto`일 때는 정책에 걸린 변경만 그렇다. 보호 경로를 건드렸거나, 테스트 파일을 지웠거나, 변경이 상한보다 크거나, base가 거듭 움직여 세 번을 따라가도 병합하지 못한 경우다. 이터레이션은 `escalated`로 끝나고, 틱은 이렇게 알린다.
+
+```
+now:  waiting for a person to decide the change of iteration 1 (branch treadmill/i000001): merge it into the base branch, or delete the branch to turn it down
+```
+
+**캠페인은 그 결정을 기다린다.** 다음 이터레이션을 시작하지 않는다. 결정되지 않은 변경 위에 일을 쌓지 않기 위해서다. 틱은 불릴 때마다 결정이 났는지 보고, 아니면 바로 끝난다(종료 코드 0).
+
+무엇이 넘어왔는지는 세 군데서 본다.
+
+- 변경 자체: 대상 레포의 `treadmill/i000001` 브랜치. `git log main..treadmill/i000001`, `git diff main...treadmill/i000001`.
+- 넘긴 이유와 실험 결과: `<상태 디렉터리>/forge/changes/treadmill~i000001.json`의 `comments`. `treadmill:i000001:review`가 이유, `treadmill:i000001:experiment`가 게이트와 수용 기준의 결과다.
+- 과정: `<상태 디렉터리>/runs/i000001/report.md`와 그 옆의 프롬프트, 출력.
+
+결정은 평범한 git으로 한다. `local` 포지에는 병합 버튼이 없고, 대상 레포의 상태가 곧 결정이다.
+
+| 결정 | 하는 일 | 엔진이 다음 틱에 하는 일 |
+|---|---|---|
+| 받아들인다 | 브랜치의 커밋이 base에 들어가게 한다. 가장 간단하게는 `git push <레포> treadmill/i000001:main`(빨리감기). 로컬에서 병합해 올려도 된다 | 병합된 것으로 기록하고 남은 브랜치를 지운 뒤 다음 이터레이션을 시작한다 |
+| 물리친다 | 대상 레포에서 브랜치를 지운다. `git push <레포> --delete treadmill/i000001` | 닫힌 것으로 기록하고 다음 이터레이션을 시작한다. 엔진 저장소(`repo/`)의 로컬 브랜치는 남는다. 나중에 들여다볼 수 있게 하려는 것이다 |
+| 고쳐서 받아들인다 | 브랜치에 커밋을 더한 뒤 위처럼 base에 넣는다 | 받아들인 것과 같다 |
+
+- 받아들인 변경에는 백로그 항목의 상태 변경(`status = "done"`)과 보고서가 함께 들어 있다. 따로 손댈 것이 없다.
+- 물리친 변경의 백로그 항목은 `open`으로 남는다. 다음 이터레이션이 다시 고를 수 있다. 다시 고르지 않게 하려면 항목 파일의 상태를 `dropped`로 바꿔 base에 넣는다.
+- 원장에서 그 이터레이션의 결과는 `escalated`로 남는다. 사람이 어떻게 정했는지는 포지의 변경 기록(`state`가 `merged`나 `closed`)에 있다.
+- 결정을 미루면서 캠페인도 세워 두려면 그대로 두면 된다. 틱은 기다리기만 한다.
+
+GitHub 포지(M3)에서는 같은 일이 PR의 병합과 닫기가 된다.
+
+## 실제 에이전트로 돌리기
+
+가짜 에이전트 다음 단계다. **이 시연은 운영자의 에이전트 계정과 한도를 쓴다.** 개발 과정에서는 실제 CLI를 돌리지 않았고, 프리셋의 옵션과 출력 형식은 공식 문서로만 확인했다([계획서 06](../plan/06-executors.md) 2.1절). 그래서 첫 실행은 작게, 지켜보면서 한다.
+
+1. **버려도 되는 레포를 고른다.** 엔진은 그 레포에 `treadmill/`로 시작하는 브랜치를 푸시한다. 샌드박스는 아직 없다(M6). 에이전트는 운영자의 권한으로 돌고 홈 디렉터리를 읽을 수 있다. 중요한 자격 증명이 있는 계정에서는 돌리지 않는다.
+2. **레포의 base 브랜치에 설정과 임무를 넣는다.** 병합 모드는 적지 않는다. 기본값 `review`가 첫 실행에 맞다.
+
+   ```toml
+   version = 1
+
+   [campaign]
+   name = "trial"
+
+   [budget.iteration]
+   wall_clock = "1h"
+   agent_runs = 8
+
+   [budget.daily]
+   iterations = 5
+
+   [executor.agent]
+   preset = "claude-code"      # 또는 "codex"
+
+   [[gate]]
+   name = "test"
+   run = "cargo test"          # 그 레포의 테스트 명령
+   timeout = "20m"
+   ```
+
+   임무는 `.treadmill/MISSION.md`에 한 문장으로 적는다. 백로그(`.treadmill/backlog/`)는 비워 둬도 된다. 계획 에이전트가 첫 항목을 만든다.
+3. **확인한다.** `treadmill config check`가 실행기의 최종 명령줄을 보여 준다. 그 명령이 셸에서 손으로도 도는지 본다. 그다음 `treadmill doctor`.
+4. **한 바퀴만 돌린다.** `treadmill tick --max-iterations 1`. 다른 터미널에서 `treadmill status`로 어느 단계인지 본다. 이상하면 `treadmill stop`.
+5. **결과를 본다.** `runs/i000001/` 아래의 프롬프트와 출력, `report.md`, 넘어온 변경. 그리고 `treadmill status --json`의 `state.budget.total`에서 걸린 시간, 토큰, 비용, 호출 수를 읽는다.
+
+봐 둘 것은 세 가지다. 토큰과 비용이 0이 아닌 값으로 잡히는가(0이면 사용량 추출이 그 CLI 버전의 출력과 맞지 않는 것이다). 에이전트가 권한 질문에 막혀 멈추지 않았는가(`stalled`나 `timed_out`으로 끝난 호출). 한 바퀴에 실제로 든 시간과 비용이 얼마인가. 마지막 값이 예산 기본값의 근거가 된다. 어긋난 점이 있으면 이슈로 남겨 주면 프리셋을 고친다.
+
 ## 종료 코드
 
 | 코드 | 뜻 |
 |---|---|
-| 0 | 성공. `gate run`에서는 필수 게이트가 모두 통과 |
-| 1 | 그 밖의 실패(입출력 오류 등). `gate run`에서는 게이트가 통과하지 못했거나 중간에 멈춤 |
-| 2 | 사용법이나 환경이 잘못됨. 설정 파일이 없거나 받아들일 수 없는 경우 포함 |
+| 0 | 성공. `gate run`에서는 필수 게이트가 모두 통과. `tick`에서는 캠페인이 쉴 자리에 닿았거나 다른 틱이 일하는 중 |
+| 1 | 그 밖의 실패(입출력 오류 등). `gate run`에서는 게이트가 통과하지 못했거나 중간에 멈춤. `tick`에서는 스텝이 실패했고 나중에 다시 함. `doctor`에서는 점검이 실패 |
+| 2 | 사용법, 환경, 설정이 잘못됨. 설정 파일이 없거나 받아들일 수 없는 경우 포함 |
 | 3 | 원장이 손상됐거나, 기록이 사라졌거나, 더 새 버전이 필요함 |
-| 4 | 예약. 틱이 정지된 캠페인을 만났을 때 쓴다(M2) |
+| 4 | `tick`: 캠페인이 정지(halted)돼 있고 `resume`을 기다림 |
 | 5 | 다른 treadmill 프로세스가 캠페인을 쓰는 중 |
-| 6 | 캠페인의 상태가 그 명령을 허용하지 않음 |
+| 6 | 캠페인의 상태가 그 명령을 허용하지 않음. 레포에 붙지 않은 캠페인의 `tick` 포함 |
+
+타이머로 틱을 돌릴 때는 4와 1을 구분해 알림을 건다. 1은 대개 저절로 풀린다(원격에 닿지 않음 같은 것). 4는 사람이 원인을 보고 `resume`해야 풀린다.
 
 ## 원장에 문제가 생겼을 때
 
