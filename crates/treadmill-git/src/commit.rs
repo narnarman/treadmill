@@ -39,7 +39,7 @@ pub enum Merged {
 
 impl Git {
     /// Writes `message` to a file of its own in the scratch directory.
-    fn message_file(&self, message: &str) -> Result<MessageFile, Error> {
+    pub(crate) fn message_file(&self, message: &str) -> Result<MessageFile, Error> {
         let scratch = &self.options().scratch;
         let io = |what: &'static str, path: &Path| {
             let path = path.to_owned();
@@ -434,7 +434,7 @@ impl Git {
 }
 
 /// A message file that is removed when it is no longer needed.
-struct MessageFile(PathBuf);
+pub(crate) struct MessageFile(pub(crate) PathBuf);
 
 impl Drop for MessageFile {
     fn drop(&mut self) {

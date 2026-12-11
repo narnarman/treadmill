@@ -135,7 +135,7 @@ impl Git {
 
     /// Reads one line with an object id, or `None` when git said "no such
     /// thing" with exit code 1.
-    fn optional_oid(&self, dir: &Path, args: &[&str]) -> Result<Option<Oid>, Error> {
+    pub(crate) fn optional_oid(&self, dir: &Path, args: &[&str]) -> Result<Option<Oid>, Error> {
         let output = self.run(dir, args, Reach::Local)?;
         match output.code {
             0 => output
