@@ -58,7 +58,8 @@ pub use budget::{
 };
 pub use config::{
     AGENT_PHASES, CONFIG_VERSION, CampaignConfig, Config, ConfigError, DEFAULT_AGENT_ATTEMPTS,
-    ExecutorConfig, ForgeKind, GateConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_GATE_RETRIES,
+    DEFAULT_FORGE_TOKEN_ENV, DEFAULT_GITHUB_API_URL, ExecutorConfig, ForgeConfig, ForgeKind,
+    GateConfig, GithubConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_GATE_RETRIES,
     MAX_LIMIT_PATTERN_LEN, MAX_LIMIT_PATTERNS, MAX_NAME_LEN, MAX_PROTECTED_PATTERNS,
     PROMPT_FILE_PLACEHOLDER, PhaseExecutors, Problem, PromptVia, SandboxConfig, SandboxKind, Stage,
     UsageParser, is_valid_campaign_name, is_valid_gate_name, parse_duration, parse_size,
@@ -67,7 +68,7 @@ pub use config::{
 pub use decide::{Action, IdleReason, Policy, decide, rest};
 pub use event::{
     Disposition, Event, EventCodecError, FailureKind, HaltReason, IterationOutcome, PhaseOutcome,
-    WAIT_BACKOFF, WAIT_DAILY_BUDGET, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVIEW,
+    WAIT_BACKOFF, WAIT_CHECKS, WAIT_DAILY_BUDGET, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVIEW,
 };
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
 pub use merge::{

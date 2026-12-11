@@ -77,12 +77,27 @@ pub(crate) enum Act {
     /// The forge cannot be reached for the first merge, and by the time the
     /// engine tries again a person has put the change on hold.
     HeldWhileMergeWaits,
+    /// The forge's own checks take their time: nothing at first, then
+    /// running, then passed.
+    ChecksSlow,
+    /// One of the forge's own checks fails.
+    ChecksFail,
+    /// The forge's own checks never report anything.
+    ChecksNeverReport,
+    /// One of the forge's own checks never finishes.
+    ChecksHang,
+    /// The forge takes no more requests when the merge is first asked for.
+    ForgeLimitedOnce,
+    /// The work is good and is merged. When the engine next looks at the
+    /// change, on its way into the following iteration, the forge takes no
+    /// more requests for a while.
+    ForgeLimitedBetween,
 }
 
 impl Act {
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 23] = [
+    pub(crate) const ORDINARY: [Self; 29] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -106,6 +121,12 @@ impl Act {
         Self::FeedbackRemovesWork,
         Self::BaseMoves,
         Self::BaseConflicts,
+        Self::ChecksSlow,
+        Self::ChecksFail,
+        Self::ChecksNeverReport,
+        Self::ChecksHang,
+        Self::ForgeLimitedOnce,
+        Self::ForgeLimitedBetween,
     ];
 }
 

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use treadmill_core::{
     CampaignStatus, Config, Event, FailureKind, IdleReason, IterationOutcome, Phase, PhaseOutcome,
-    WAIT_REVIEW,
+    Timestamp, WAIT_CHECKS, WAIT_RATE_LIMIT, WAIT_REVIEW,
 };
 use treadmill_engine::ports::{Host, Ledger};
 use treadmill_engine::{EngineError, TickEnd, TickOptions, TickReport, World, tick};
@@ -69,6 +69,11 @@ argv = ["fake-agent"]
 
 [merge]
 mode = "auto"
+ci_timeout = "30m"
+
+# The simulated forge has checks of its own, as GitHub does.
+[forge]
+kind = "github"
 {extra}
 "#
     )
@@ -159,7 +164,7 @@ impl Run {
                 ledger: &mut self.ledger,
                 workspace: &self.sim,
                 runner: &self.sim,
-                forge: &self.sim,
+                forges: &self.sim,
                 cancel: &cancel,
             },
             &self.options,
@@ -717,6 +722,196 @@ fn a_hold_placed_while_a_merge_waits_to_be_tried_again_is_kept() {
     assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
 }
 
+/// The waits of the given kind that iteration `iter` went through, as the
+/// time each was set and the time it was to end.
+fn waits(run: &Run, iter: u64, reason: &str) -> Vec<(Timestamp, Timestamp)> {
+    let mut found = Vec::new();
+    let mut current = 0;
+    for (at, event) in run.ledger.timed_events() {
+        match event {
+            Event::IterationStarted { iter } => current = *iter,
+            Event::WaitSet {
+                until: Some(until),
+                reason: set,
+            } if current == iter && set == reason => found.push((at, *until)),
+            _ => {}
+        }
+    }
+    found
+}
+
+#[test]
+fn the_forges_checks_are_waited_for_before_a_merge() {
+    let run = around(Act::ChecksSlow);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(
+        run.step_result(2, "feedback.checks.1").unwrap()["state"],
+        "passed"
+    );
+    // Nothing had reported at the first look, which is not a pass.
+    let waits = waits(&run, 2, WAIT_CHECKS);
+    assert!(waits.len() >= 3, "{waits:?}");
+    // The engine asks again after half a minute at first, and less often
+    // the longer it has waited.
+    let seconds =
+        |(from, to): &(Timestamp, Timestamp)| (to.as_micros() - from.as_micros()) / 1_000_000;
+    assert_eq!(seconds(&waits[0]), 30);
+    assert!(
+        waits
+            .windows(2)
+            .all(|pair| seconds(&pair[0]) <= seconds(&pair[1])),
+        "{waits:?}"
+    );
+    let waited = waits.last().unwrap().1.as_micros() - waits[0].0.as_micros();
+    assert!(waited >= i64::try_from(world::SLOW_CHECKS.as_micros()).unwrap());
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 3);
+}
+
+#[test]
+fn a_check_of_the_forge_that_fails_closes_the_change() {
+    let run = around(Act::ChecksFail);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    assert_eq!(
+        run.step_result(2, "feedback.close").unwrap()["reason"],
+        "the forge's checks failed on the final commit: ci / test"
+    );
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+    assert!(!base_has(&run, &agents::work_file("task-000002")));
+}
+
+#[test]
+fn checks_that_never_report_leave_the_change_to_a_person() {
+    let run = around(Act::ChecksNeverReport);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    let reason = run.step_result(2, "feedback.comment").unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        reason,
+        "the forge's checks did not finish within 30m (no check has reported on the commit); if \
+         the repository has no checks, set merge.require_ci = false"
+    );
+    // The whole of the time allowed was waited, and not more than one
+    // look beyond it.
+    let waits = waits(&run, 2, WAIT_CHECKS);
+    let waited = waits.last().unwrap().1.as_micros() - waits[0].0.as_micros();
+    assert!(
+        (1_800_000_000..1_800_000_000 + 1_000_000).contains(&waited),
+        "{waited}"
+    );
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+#[test]
+fn a_check_that_hangs_leaves_the_change_to_a_person() {
+    let run = around(Act::ChecksHang);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    assert_eq!(
+        run.step_result(2, "feedback.comment").unwrap()["reason"],
+        "the forge's checks did not finish within 30m (still running: ci / test)"
+    );
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+#[test]
+fn a_forge_that_takes_no_more_requests_is_left_alone_and_asked_again() {
+    let run = around(Act::ForgeLimitedOnce);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    let waits = waits(&run, 2, WAIT_RATE_LIMIT);
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    let seconds = (waits[0].1.as_micros() - waits[0].0.as_micros()) / 1_000_000;
+    // What the forge asked for, and a little more.
+    assert_eq!(
+        seconds,
+        i64::try_from(world::LIMITED_FOR.as_secs()).unwrap() + 5
+    );
+    // A limit is not a failure: nothing was counted against the step.
+    assert!(run.ledger.state().totals.iterations == 3);
+    assert!(
+        !run.ledger
+            .timed_events()
+            .any(|(_, event)| matches!(event, Event::StepFailed { .. })),
+        "{}",
+        run.story(40)
+    );
+}
+
+#[test]
+fn a_forge_out_of_requests_between_two_iterations_is_waited_for() {
+    // `around` fails on a tick that ends in an error, which is what a limit
+    // met between two iterations must not be.
+    let run = around(Act::ForgeLimitedBetween);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    // The wait is on record, so no tick asks the forge before its end.
+    let waits = waits(&run, 2, WAIT_RATE_LIMIT);
+    assert_eq!(waits.len(), 1, "{waits:?}\n{}", run.story(40));
+    let seconds = (waits[0].1.as_micros() - waits[0].0.as_micros()) / 1_000_000;
+    assert_eq!(
+        seconds,
+        i64::try_from(world::LIMITED_FOR.as_secs()).unwrap() + 5
+    );
+}
+
+#[test]
+fn a_forge_out_of_requests_during_a_review_is_left_alone_and_nothing_is_forgotten() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 1 {
+            Act::BuildDeletesTest
+        } else {
+            Act::Good
+        }
+    });
+    // The first look after the iteration finds the change open. The second,
+    // the one of the wait for a person, finds the forge out of requests.
+    run.sim.limit_look_after_the_end(1, 2);
+    let until = loop {
+        match run.tick().unwrap().end {
+            TickEnd::Waiting {
+                until: Some(until),
+                reason,
+            } if reason == WAIT_REVIEW => break until,
+            TickEnd::Waiting {
+                until: Some(until), ..
+            } => run.sim.wait_until(until),
+            TickEnd::IterationLimit => {}
+            other => panic!("{other:?}\n{}", run.story(30)),
+        }
+    };
+    assert_eq!(run.outcomes(), [IterationOutcome::Escalated]);
+    let seconds = (until.as_micros() - run.sim.now().as_micros()) / 1_000_000;
+    assert_eq!(
+        seconds,
+        i64::try_from(world::LIMITED_FOR.as_secs()).unwrap() + 5
+    );
+
+    // Whatever a timer does, a tick before that time asks nobody.
+    let (looks, recorded) = (run.sim.inner.borrow().forge_looks, run.ledger.recorded);
+    for _ in 0..3 {
+        run.sim.advance(Duration::from_secs(10));
+        let end = run.tick().unwrap().end;
+        assert!(
+            matches!(&end, TickEnd::Waiting { until: Some(same), reason }
+                if *same == until && reason == WAIT_REVIEW),
+            "{end:?}"
+        );
+    }
+    assert_eq!(run.sim.inner.borrow().forge_looks, looks);
+    assert_eq!(run.ledger.recorded, recorded);
+
+    // The person decides in the meantime. After that time the engine looks
+    // again, finds the decision and clears the change away as it would
+    // have without the limit.
+    run.sim.person_merges(1);
+    run.sim.wait_until(until);
+    assert_eq!(run.drive(2), End::Finished, "{}", run.story(40));
+    assert_eq!(
+        run.outcomes(),
+        [IterationOutcome::Escalated, IterationOutcome::Merged]
+    );
+    run.assert_tidy();
+}
+
 // ---------------------------------------------------------------------------
 // Dying everywhere
 // ---------------------------------------------------------------------------
@@ -798,6 +993,13 @@ die_everywhere! {
     dying_anywhere_while_the_base_branch_conflicts_changes_nothing: BaseConflicts,
     dying_anywhere_while_a_change_is_held_changes_nothing: Held,
     dying_anywhere_while_a_merge_waits_and_is_held_changes_nothing: HeldWhileMergeWaits,
+    dying_anywhere_while_checks_are_waited_for_changes_nothing: ChecksSlow,
+    dying_anywhere_while_a_failed_check_closes_a_change_changes_nothing: ChecksFail,
+    dying_anywhere_while_checks_never_report_changes_nothing: ChecksNeverReport,
+    dying_anywhere_while_a_check_hangs_changes_nothing: ChecksHang,
+    dying_anywhere_while_the_forge_is_out_of_requests_changes_nothing: ForgeLimitedOnce,
+    dying_anywhere_while_the_forge_is_out_of_requests_between_iterations_changes_nothing:
+        ForgeLimitedBetween,
 }
 
 /// A small generator of numbers that depend on a seed and nothing else.

@@ -62,6 +62,9 @@ pub const DEFAULT_AGENT_ATTEMPTS: u32 = 4;
 pub const MAX_PROTECTED_PATTERNS: usize = 100;
 
 const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Longest wait for the forge's checks that a campaign may ask for.
+const MAX_CI_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const DEFAULT_GATE_MAX_OUTPUT: u64 = 256 * 1024 * 1024;
 
 /// A checked configuration.
@@ -87,10 +90,17 @@ pub struct Config {
     /// executor: such a configuration can run gates and nothing more.
     pub phases: Option<PhaseExecutors>,
     /// Where changes are proposed and merged.
-    pub forge: ForgeKind,
+    pub forge: ForgeConfig,
     /// What is merged without a person, and what is not.
     pub merge: MergeConfig,
 }
+
+/// The name of the environment variable the forge's token is read from
+/// when the file names no other.
+pub const DEFAULT_FORGE_TOKEN_ENV: &str = "TREADMILL_FORGE_TOKEN";
+
+/// The REST interface of github.com.
+pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 
 /// The kind of forge a campaign uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -99,6 +109,8 @@ pub enum ForgeKind {
     /// state directory, and a merge is one commit pushed to the base branch.
     #[default]
     Local,
+    /// GitHub: a change is a pull request.
+    Github,
 }
 
 impl ForgeKind {
@@ -107,8 +119,43 @@ impl ForgeKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
+            Self::Github => "github",
         }
     }
+}
+
+/// The `[forge]` table, checked: where changes are proposed and merged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ForgeConfig {
+    /// See [`ForgeKind::Local`].
+    #[default]
+    Local,
+    /// See [`ForgeKind::Github`].
+    Github(GithubConfig),
+}
+
+impl ForgeConfig {
+    /// Which kind it is.
+    #[must_use]
+    pub const fn kind(&self) -> ForgeKind {
+        match self {
+            Self::Local => ForgeKind::Local,
+            Self::Github(_) => ForgeKind::Github,
+        }
+    }
+}
+
+/// What the file says about a repository at GitHub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubConfig {
+    /// The repository as `owner/name`. `None` means: the one the address
+    /// of the campaign's repository points at.
+    pub repo: Option<String>,
+    /// The name of the environment variable that holds the token. The
+    /// token itself is never in the file.
+    pub token_env: String,
+    /// The root of the REST interface, without a slash at the end.
+    pub api_url: String,
 }
 
 /// The `[campaign]` table.
@@ -481,6 +528,9 @@ enum Number {
 #[serde(deny_unknown_fields)]
 struct RawForge {
     kind: Option<String>,
+    repo: Option<String>,
+    token_env: Option<String>,
+    api_url: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -491,6 +541,8 @@ struct RawMerge {
     max_changed_files: Option<i64>,
     protected_paths: Option<Vec<String>>,
     test_removal_limit: Option<i64>,
+    require_ci: Option<bool>,
+    ci_timeout: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -603,7 +655,7 @@ impl RawConfig {
         let sandbox = self.sandbox.check(problems);
         let (executors, phases) = executor::check(self.executors, self.phases, problems);
         let forge = self.forge.check(problems);
-        let merge = self.merge.check(problems);
+        let merge = self.merge.check(forge.kind(), problems);
         // Merging unattended needs something that can say no.
         if merge.mode == MergeMode::Auto && !gates.iter().any(|gate| gate.required) {
             problems.add(
@@ -1006,26 +1058,171 @@ impl RawSandbox {
     }
 }
 
+/// Whether `text` names a repository at GitHub: `owner/name`.
+fn is_github_repository(text: &str) -> bool {
+    let part = |part: &str, dots: bool| {
+        !part.is_empty()
+            && part.len() <= 100
+            && part != "."
+            && part != ".."
+            && part.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'-' | b'_')
+                    || (dots && byte == b'.')
+            })
+    };
+    text.split_once('/')
+        .is_some_and(|(owner, name)| part(owner, false) && part(name, true))
+}
+
+/// Whether `text` can be the root of a forge's web interface: `https://`
+/// and a host, or plain `http://` to this machine itself, which is what a
+/// stand-in server in a test is reached by.
+fn is_forge_url(text: &str) -> bool {
+    let rest = match text.strip_prefix("https://") {
+        Some(rest) => rest,
+        None => match text.strip_prefix("http://") {
+            Some(rest)
+                if ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+                    rest.strip_prefix(host)
+                        .is_some_and(|after| after.is_empty() || after.starts_with([':', '/']))
+                }) =>
+            {
+                rest
+            }
+            _ => return false,
+        },
+    };
+    !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, '?' | '#' | '@' | '"' | '\\')
+        })
+}
+
 impl RawForge {
-    fn check(self, problems: &mut Problems) -> ForgeKind {
-        match self.kind.as_deref() {
-            None | Some("local") => {}
-            Some(later @ ("github" | "gitlab" | "forgejo")) => problems.add(
-                "forge.kind",
-                format!("{later:?} is not supported by this version yet; use \"local\""),
-            ),
-            Some(other) => problems.add(
-                "forge.kind",
-                format!("{other:?} is not a kind of forge; use \"local\""),
-            ),
+    fn check(self, problems: &mut Problems) -> ForgeConfig {
+        let github = match self.kind.as_deref() {
+            None | Some("local") => false,
+            Some("github") => true,
+            Some(later @ ("gitlab" | "forgejo")) => {
+                problems.add(
+                    "forge.kind",
+                    format!(
+                        "{later:?} is not supported by this version yet; use \"local\" or \
+                         \"github\""
+                    ),
+                );
+                false
+            }
+            Some(other) => {
+                problems.add(
+                    "forge.kind",
+                    format!("{other:?} is not a kind of forge; use \"local\" or \"github\""),
+                );
+                false
+            }
+        };
+        if !github {
+            for (key, given) in [
+                ("forge.repo", self.repo.is_some()),
+                ("forge.token_env", self.token_env.is_some()),
+                ("forge.api_url", self.api_url.is_some()),
+            ] {
+                if given {
+                    problems.add(key, "is used with kind = \"github\" only");
+                }
+            }
+            return ForgeConfig::Local;
         }
-        ForgeKind::Local
+
+        let repo = self.repo.filter(|repo| {
+            let valid = is_github_repository(repo);
+            if !valid {
+                problems.add(
+                    "forge.repo",
+                    format!("{repo:?} is not a repository at GitHub; the form is \"owner/name\""),
+                );
+            }
+            valid
+        });
+        let token_env = match self.token_env {
+            None => DEFAULT_FORGE_TOKEN_ENV.to_owned(),
+            Some(name) if is_valid_env_name(&name) => name,
+            // The value is not repeated: somebody may have put the token
+            // itself here.
+            Some(_) => {
+                problems.add(
+                    "forge.token_env",
+                    "is not the name of an environment variable (letters, digits and _). The \
+                     token itself does not belong in this file",
+                );
+                DEFAULT_FORGE_TOKEN_ENV.to_owned()
+            }
+        };
+        let api_url = match self.api_url {
+            None => DEFAULT_GITHUB_API_URL.to_owned(),
+            Some(url) if is_forge_url(&url) => url.trim_end_matches('/').to_owned(),
+            // Not repeated: what stands before the `@` may be a credential.
+            Some(url) if url.contains('@') => {
+                problems.add(
+                    "forge.api_url",
+                    "has a user or a password in it. A credential does not belong in this \
+                     file; the token comes from the environment (forge.token_env)",
+                );
+                DEFAULT_GITHUB_API_URL.to_owned()
+            }
+            Some(url) => {
+                problems.add(
+                    "forge.api_url",
+                    format!(
+                        "{url:?} is not the address of a GitHub interface; the form is \
+                         \"https://api.github.com\", or \"https://<host>/api/v3\" for GitHub \
+                         Enterprise Server"
+                    ),
+                );
+                DEFAULT_GITHUB_API_URL.to_owned()
+            }
+        };
+        ForgeConfig::Github(GithubConfig {
+            repo,
+            token_env,
+            api_url,
+        })
     }
 }
 
 impl RawMerge {
-    fn check(self, problems: &mut Problems) -> MergeConfig {
+    fn check(self, forge: ForgeKind, problems: &mut Problems) -> MergeConfig {
         let defaults = MergeConfig::default();
+
+        // A forge with checks of its own is waited for unless the file says
+        // otherwise; the local forge has none to wait for.
+        let has_checks = forge != ForgeKind::Local;
+        let require_ci = match self.require_ci {
+            None => has_checks,
+            Some(true) if !has_checks => {
+                problems.add(
+                    "merge.require_ci",
+                    "the local forge has no checks to wait for; leave this out or set it to false",
+                );
+                false
+            }
+            Some(value) => value,
+        };
+        let ci_timeout = match self.ci_timeout {
+            None => defaults.ci_timeout,
+            Some(text) => match positive_duration("merge.ci_timeout", &text, problems) {
+                Some(duration) if duration > MAX_CI_TIMEOUT => {
+                    problems.add("merge.ci_timeout", "must be seven days at most");
+                    defaults.ci_timeout
+                }
+                Some(duration) => duration,
+                None => defaults.ci_timeout,
+            },
+        };
 
         let mode = match self.mode.as_deref() {
             None => defaults.mode,
@@ -1101,6 +1298,8 @@ impl RawMerge {
             max_changed_files,
             protected_paths,
             test_removal_limit,
+            require_ci,
+            ci_timeout,
         }
     }
 }
@@ -1237,7 +1436,7 @@ mod tests {
         assert!(config.executors.is_empty());
         assert_eq!(config.phases, None);
         assert_eq!(config.max_agent_attempts, DEFAULT_AGENT_ATTEMPTS);
-        assert_eq!(config.forge, ForgeKind::Local);
+        assert_eq!(config.forge, ForgeConfig::Local);
         assert_eq!(config.merge, MergeConfig::default());
     }
 
@@ -1412,7 +1611,7 @@ mod tests {
             "[[gate]]\nname = \"a\"\nrun = \"true\"\ncommand = \"true\"\n",
             "[sandbox]\nnetwork = \"deny\"\n",
             "[merge]\nmethod = \"squash\"\n",
-            "[forge]\ntoken_env = \"X\"\n",
+            "[forge]\ncontrol_issue = 1\n",
             // Sections that later milestones add are unknown until then.
             "[[experiment]]\nname = \"playthrough\"\n",
             "[notify]\nwebhook_env = \"X\"\n",
@@ -1871,23 +2070,178 @@ mod tests {
     }
 
     #[test]
-    fn the_forge_is_local_and_other_kinds_say_when_they_come() {
-        assert_eq!(parse(MINIMAL).forge, ForgeKind::Local);
+    fn the_forge_is_local_unless_the_file_says_github() {
+        assert_eq!(parse(MINIMAL).forge, ForgeConfig::Local);
         assert_eq!(
             parse(&format!("{MINIMAL}[forge]\nkind = \"local\"\n")).forge,
-            ForgeKind::Local
+            ForgeConfig::Local
         );
+        assert_eq!(ForgeConfig::Local.kind(), ForgeKind::Local);
         assert_eq!(ForgeKind::Local.as_str(), "local");
-        assert_problem("[forge]\nkind = \"github\"\n", "forge.kind", "yet");
+        assert_eq!(ForgeKind::Github.as_str(), "github");
+        assert_problem("[forge]\nkind = \"gitlab\"\n", "forge.kind", "yet");
         assert_problem(
             "[forge]\nkind = \"cvs\"\n",
             "forge.kind",
             "not a kind of forge",
         );
-        assert!(matches!(
-            Config::from_toml_str(&format!("{MINIMAL}[forge]\nrepo = \"a/b\"\n")),
-            Err(ConfigError::Syntax(_))
+        // What belongs to GitHub is an error without it, not ignored.
+        for key in [
+            "repo = \"a/b\"",
+            "token_env = \"X\"",
+            "api_url = \"https://x.test\"",
+        ] {
+            let name = key.split(' ').next().unwrap();
+            assert_problem(
+                &format!("[forge]\n{key}\n"),
+                &format!("forge.{name}"),
+                "github",
+            );
+        }
+    }
+
+    #[test]
+    fn github_gets_its_defaults_and_its_values_are_checked() {
+        let config = parse(&format!("{MINIMAL}[forge]\nkind = \"github\"\n"));
+        assert_eq!(config.forge.kind(), ForgeKind::Github);
+        assert_eq!(
+            config.forge,
+            ForgeConfig::Github(GithubConfig {
+                repo: None,
+                token_env: "TREADMILL_FORGE_TOKEN".into(),
+                api_url: "https://api.github.com".into(),
+            })
+        );
+
+        let config = parse(&format!(
+            "{MINIMAL}[forge]\nkind = \"github\"\nrepo = \"acme/wid.gets\"\ntoken_env = \
+             \"GH_TOKEN\"\napi_url = \"https://ghe.example/api/v3/\"\n"
         ));
+        assert_eq!(
+            config.forge,
+            ForgeConfig::Github(GithubConfig {
+                repo: Some("acme/wid.gets".into()),
+                token_env: "GH_TOKEN".into(),
+                api_url: "https://ghe.example/api/v3".into(),
+            })
+        );
+
+        let github = |extra: &str| format!("[forge]\nkind = \"github\"\n{extra}\n");
+        for repo in [
+            "widgets",
+            "acme/",
+            "/widgets",
+            "acme/wid gets",
+            "a/b/c",
+            "acme/..",
+            "ac.me/x",
+        ] {
+            assert_problem(
+                &github(&format!("repo = {repo:?}")),
+                "forge.repo",
+                "owner/name",
+            );
+        }
+        for url in [
+            "api.github.com",
+            "http://api.github.com",
+            "http://127.0.0.1.example",
+            "https://",
+            "https://api.github.com/?x=1",
+            "https://api.git hub.com",
+            "ftp://api.github.com",
+        ] {
+            assert_problem(
+                &github(&format!("api_url = {url:?}")),
+                "forge.api_url",
+                "not the address",
+            );
+        }
+        // An address with a credential in it is refused without being
+        // repeated.
+        let problems = problems_of(&github(
+            "api_url = \"https://someone:something@api.github.com\"",
+        ));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].key, "forge.api_url");
+        assert!(problems[0].message.contains("does not belong in this file"));
+        assert!(!problems[0].message.contains("something"), "{problems:?}");
+
+        // A server on this machine stands in for GitHub in a test.
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost/api/v3",
+            "http://[::1]:9",
+        ] {
+            let config = parse(&format!(
+                "{MINIMAL}{}",
+                github(&format!("api_url = {url:?}"))
+            ));
+            assert!(
+                matches!(&config.forge, ForgeConfig::Github(github) if github.api_url == url),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_put_where_its_name_belongs_is_not_repeated() {
+        let github = |name: &str| format!("[forge]\nkind = \"github\"\ntoken_env = {name:?}\n");
+        let problems = problems_of(&github("not a name"));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].key, "forge.token_env");
+        assert!(problems[0].message.contains("does not belong in this file"));
+        assert!(!problems[0].message.contains("not a name"));
+
+        // Something with the shape of a token is caught as one, and its
+        // text is in no message.
+        // Assembled at run time so that this source file does not itself
+        // look like it contains credentials.
+        let pasted = format!("github_pat_{}", "a1B2".repeat(11));
+        let problems = problems_of(&github(&pasted));
+        assert!(!problems.is_empty());
+        assert!(
+            problems
+                .iter()
+                .all(|problem| !problem.message.contains(&pasted)),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn the_forges_checks_are_waited_for_where_there_are_any() {
+        let local = parse(MINIMAL);
+        assert!(!local.merge.require_ci);
+        assert_eq!(local.merge.ci_timeout, Duration::from_secs(3600));
+        assert_problem(
+            "[merge]\nrequire_ci = true\n",
+            "merge.require_ci",
+            "local forge",
+        );
+        assert!(
+            !parse(&format!("{MINIMAL}[merge]\nrequire_ci = false\n"))
+                .merge
+                .require_ci
+        );
+
+        let github = |extra: &str| parse(&format!("{MINIMAL}[forge]\nkind = \"github\"\n{extra}"));
+        assert!(github("").merge.require_ci);
+        assert!(github("[merge]\nrequire_ci = true\n").merge.require_ci);
+        let off = github("[merge]\nrequire_ci = false\nci_timeout = \"20m\"\n");
+        assert!(!off.merge.require_ci);
+        assert_eq!(off.merge.ci_timeout, Duration::from_secs(1200));
+
+        assert_problem(
+            "[merge]\nci_timeout = \"0s\"\n",
+            "merge.ci_timeout",
+            "longer than zero",
+        );
+        assert_problem(
+            "[merge]\nci_timeout = \"8d\"\n",
+            "merge.ci_timeout",
+            "seven days",
+        );
+        assert_problem("[merge]\nci_timeout = \"soon\"\n", "merge.ci_timeout", "");
     }
 
     #[test]
@@ -1913,6 +2267,8 @@ mod tests {
                 max_changed_files: 7,
                 protected_paths: vec!["db/migrations/**".into(), "*.lock".into()],
                 test_removal_limit: 2,
+                require_ci: false,
+                ci_timeout: Duration::from_secs(3600),
             }
         );
     }

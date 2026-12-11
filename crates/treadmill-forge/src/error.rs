@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::ChangeId;
 
@@ -59,6 +60,39 @@ pub enum ForgeError {
         /// The branch.
         branch: String,
     },
+    /// No answer came from the forge: the network, the name service, TLS,
+    /// a proxy, or the program that makes the request.
+    #[error("the forge could not be reached: {reason}")]
+    Unreachable {
+        /// What went wrong on the way.
+        reason: String,
+    },
+    /// The request was cut short because the engine was asked to stop.
+    #[error("the request to the forge was interrupted")]
+    Interrupted,
+    /// The forge answered, and the answer is a refusal the engine cannot
+    /// act on: the credential is not accepted, a permission is missing, the
+    /// repository is not there.
+    #[error("the forge answered {status}: {reason}")]
+    Refused {
+        /// The status code of the answer.
+        status: u16,
+        /// What the forge said.
+        reason: String,
+    },
+    /// The forge takes no more requests for now. Nothing is wrong; the
+    /// same request can be made again later.
+    #[error("the forge takes no more requests for now")]
+    RateLimited {
+        /// How long the forge asked to be left alone, when it said so.
+        retry_after: Option<Duration>,
+        /// When requests are taken again, in seconds since 1970, when the
+        /// forge said so.
+        reset_at: Option<u64>,
+    },
+    /// The forge answered with something this program does not understand.
+    #[error("the forge's answer cannot be used: {0}")]
+    Unexpected(String),
     /// The head branch has no commit that the base lacks, so there is
     /// nothing to propose.
     #[error("the branch {head} has nothing that {base} lacks")]
@@ -78,6 +112,7 @@ impl ForgeError {
     pub const fn is_interruption(&self) -> bool {
         match self {
             Self::Git(error) => error.is_interruption(),
+            Self::Interrupted => true,
             _ => false,
         }
     }

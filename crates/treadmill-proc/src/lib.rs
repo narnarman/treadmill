@@ -22,7 +22,7 @@
 //!
 //! ```
 //! use std::time::Duration;
-//! use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, run};
+//! use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, Stdin, run};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let dir = tempfile::tempdir()?;
@@ -30,7 +30,7 @@
 //!     program: "/bin/sh".into(),
 //!     args: vec!["-c".into(), "echo hello; sleep 600".into()],
 //!     cwd: None,
-//!     stdin: None,
+//!     stdin: Stdin::Empty,
 //!     env: Env::default(),
 //!     limits: Limits {
 //!         timeout: Duration::from_millis(300),
@@ -62,5 +62,6 @@ mod supervise;
 
 pub use capture::StreamReport;
 pub use supervise::{
-    BASE_ENVIRONMENT, Cancel, Capture, End, Env, Error, Limits, Outcome, Spec, run,
+    BASE_ENVIRONMENT, Cancel, Capture, End, Env, Error, Input, Limits, MAX_INPUT_BYTES, Outcome,
+    Spec, Stdin, run,
 };

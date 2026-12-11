@@ -64,7 +64,7 @@ LoadCredential=forge-token:/etc/treadmill/credentials/%i.token
 ## 3. 빌드
 
 - **재현 가능한 빌드.** `Cargo.lock`을 커밋하고 `--locked`로 빌드한다. 빌드 환경(도구 체인 버전)을 릴리즈 노트에 적는다.
-- **정적 링크.** TLS는 rustls를 써서 시스템 OpenSSL 의존을 없앤다. git은 런타임 의존으로 남는다(RPM의 `Requires: git`).
+- **정적 링크.** 바이너리에 TLS 구현을 넣지 않는다. HTTP는 시스템의 curl이 보낸다([01](01-architecture.md) 9.1절). git과 curl은 런타임 의존으로 남는다(RPM의 `Requires: git, curl`). curl은 `github` 포지를 쓸 때만 필요하다.
 - **최소 Rust 버전.** `rust-version`으로 선언하고 CI에서 그 버전으로 빌드한다. 올릴 때는 부 버전 릴리즈에서 하고 변경 기록에 적는다. 현재 1.89다(에디션 2024와 표준 라이브러리의 파일 락).
 - **기능 플래그.** 기본 기능만으로 모든 문서의 기능이 동작한다. 선택 기능은 최소화한다.
 

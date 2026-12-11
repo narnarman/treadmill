@@ -39,7 +39,7 @@ fn load(path: &Path) -> Result<Config, CliError> {
 }
 
 /// `2h`, `1h30m`, `45s`, `500ms`: the form the configuration file uses.
-fn human_duration(duration: Duration) -> String {
+pub(crate) fn human_duration(duration: Duration) -> String {
     let mut millis = duration.as_millis();
     if millis == 0 {
         return "0s".to_owned();

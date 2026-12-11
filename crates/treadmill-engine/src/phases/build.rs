@@ -134,7 +134,7 @@ impl Run<'_> {
             draft: true,
         };
         self.step(iter, "build.change", json!({"head": spec.head}), |run| {
-            let change = run.world.forge.open_change(&spec)?;
+            let change = run.forge()?.open_change(&spec)?;
             Ok(json!({"id": change.id.as_str(), "url": change.url}))
         })?;
         Ok(PhaseOutcome::Passed)

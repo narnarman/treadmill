@@ -25,7 +25,7 @@ use treadmill_core::{
     FailedGate, Fingerprint, GateConfig, GateOutcome, GateStatus, Verdict, failure_fingerprint,
     gate_verdict,
 };
-use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, StreamReport};
+use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, Stdin, StreamReport};
 
 /// Environment variables every gate may see, if the engine has them: the
 /// ones every command gets. Anything else has to be named in the
@@ -384,7 +384,7 @@ fn run_gate(
             program: "/bin/sh".into(),
             args: vec!["-c".into(), OsString::from(&gate.run)],
             cwd: Some(run.workdir.to_owned()),
-            stdin: None,
+            stdin: Stdin::Empty,
             env: Env {
                 inherit: BASE_ENVIRONMENT
                     .iter()
