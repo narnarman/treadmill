@@ -11,14 +11,13 @@ publish.workspace = true
 treadmill-failpoint = { workspace = true }
 treadmill-git = { workspace = true }
 treadmill-ledger = { workspace = true }
+treadmill-proc = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-treadmill-proc = { workspace = true }
-
 tempfile = { workspace = true }
 
 [lints]

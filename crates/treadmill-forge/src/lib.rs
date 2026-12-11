@@ -34,11 +34,14 @@
 //! and the gates run again.
 
 mod error;
+mod github;
+pub mod http;
 mod local;
 
 use std::fmt;
 
 pub use error::ForgeError;
+pub use github::{GithubForge, GithubOptions, HOLD_LABEL, RepositoryView};
 pub use local::{LocalForge, MERGE_FAILPOINTS};
 pub use treadmill_git::Oid;
 
