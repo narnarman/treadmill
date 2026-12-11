@@ -28,6 +28,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use treadmill_agent::{AgentError, AgentFiles, AgentOutcome, AgentRequest, AgentUsage, End};
+use treadmill_core::ForgeConfig;
 use treadmill_core::{
     CampaignState, Event, ExecutorConfig, FailedGate, GateOutcome, GateStatus, MergeConfig,
     PathChange, Timestamp, failure_fingerprint, gate_verdict, looks_like_test,
@@ -35,11 +36,11 @@ use treadmill_core::{
 use treadmill_engine::gates::{GateAttempt, GateError, GateReport, GateResult, GateRun};
 use treadmill_engine::names;
 use treadmill_engine::ports::{
-    Changed, Host, Ledger, PortError, RecordError, Runner, StopRequest, TakeIn, Workspace,
+    Changed, Forges, Host, Ledger, PortError, RecordError, Runner, StopRequest, TakeIn, Workspace,
 };
 use treadmill_forge::{
-    Change, ChangeId, ChangeSpec, ChangeState, CheckSummary, ControlSignals, Forge, ForgeError,
-    MergeRequest, MergeResult, Oid,
+    Change, ChangeId, ChangeSpec, ChangeState, CheckState, CheckSummary, ControlSignals, Forge,
+    ForgeError, MergeRequest, MergeResult, Oid,
 };
 use treadmill_proc::Cancel;
 
@@ -146,6 +147,8 @@ pub(crate) struct SimLedger {
     checker: Checker,
     /// Every event recorded, when the test wants them kept.
     pub(crate) events: Option<Vec<Event>>,
+    /// When each of them was recorded.
+    times: Vec<Timestamp>,
     pub(crate) recorded: u64,
 }
 
@@ -158,6 +161,7 @@ impl SimLedger {
             state: CampaignState::new(),
             checker: Checker::new(breaker_threshold),
             events: keep_events.then(Vec::new),
+            times: Vec::new(),
             recorded: 0,
         };
         let start = Timestamp::UNIX_EPOCH;
@@ -174,6 +178,11 @@ impl SimLedger {
             ledger.state.apply(start, &event).unwrap();
         }
         ledger
+    }
+
+    /// The events that were kept, each with the time it was recorded.
+    pub(crate) fn timed_events(&self) -> impl Iterator<Item = (Timestamp, &Event)> {
+        self.times.iter().copied().zip(self.events.iter().flatten())
     }
 
     pub(crate) fn checker(&self) -> &Checker {
@@ -204,6 +213,7 @@ impl Ledger for SimLedger {
             })?;
         if let Some(events) = &mut self.events {
             events.push(event.clone());
+            self.times.push(now);
         }
         self.recorded += 1;
         // Dying here is dying after the record was made durable and before
@@ -393,6 +403,10 @@ pub(crate) struct Inner {
     /// else. The world remembers them across the death of an engine.
     pub(crate) happened: BTreeSet<(u64, &'static str)>,
     gate_runs: u64,
+    /// When the forge was first asked about the checks of a branch.
+    checks_first_asked: BTreeMap<String, i64>,
+    /// What the forge last said about the checks of a commit.
+    pub(crate) checks_said: BTreeMap<Oid, CheckState>,
 }
 
 impl Inner {
@@ -1267,6 +1281,27 @@ impl Sim {
 }
 
 impl Sim {
+    /// The forge that takes no more requests, once, when the script of the
+    /// iteration says so.
+    fn limited_once(&self, head: &str) -> Result<(), ForgeError> {
+        let Some(iter) = iteration_of(head) else {
+            return Ok(());
+        };
+        if self.act(iter) != Act::ForgeLimitedOnce
+            || !self
+                .inner
+                .borrow_mut()
+                .happened
+                .insert((iter, "the forge took no more requests"))
+        {
+            return Ok(());
+        }
+        Err(ForgeError::RateLimited {
+            retry_after: Some(LIMITED_FOR),
+            reset_at: None,
+        })
+    }
+
     /// The forge that cannot be reached once, when the script of the
     /// iteration says so, and the person who puts the change on hold while
     /// the engine waits to try again.
@@ -1290,6 +1325,18 @@ impl Sim {
         Err(PortError::new("the forge could not be reached"))
     }
 }
+
+impl Forges for Sim {
+    fn select(&self, _config: &ForgeConfig) -> Result<&dyn Forge, PortError> {
+        Ok(self)
+    }
+}
+
+/// How long the checks of [`Act::ChecksSlow`] run.
+pub(crate) const SLOW_CHECKS: Duration = Duration::from_secs(4 * 60);
+
+/// How long the forge of [`Act::ForgeLimitedOnce`] asks to be left alone.
+pub(crate) const LIMITED_FOR: Duration = Duration::from_secs(90);
 
 impl Forge for Sim {
     fn kind(&self) -> &'static str {
@@ -1367,8 +1414,44 @@ impl Forge for Sim {
         .map_err(forge_error)
     }
 
-    fn checks(&self, _id: &ChangeId) -> Result<CheckSummary, ForgeError> {
-        Ok(CheckSummary::default())
+    fn checks(&self, id: &ChangeId) -> Result<CheckSummary, ForgeError> {
+        let head_branch = id.as_str();
+        let act = iteration_of(head_branch).map(|iter| self.act(iter));
+        let now = self.clock.get();
+        self.look(|inner| {
+            let Some(head) = inner.remote.get(head_branch).cloned() else {
+                return Err(PortError::new("the branch of the change is gone"));
+            };
+            let first = *inner
+                .checks_first_asked
+                .entry(head_branch.to_owned())
+                .or_insert(now);
+            let waited = Duration::from_micros(u64::try_from(now - first).unwrap());
+            let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+            let mut summary = CheckSummary::default();
+            match act {
+                Some(Act::ChecksNeverReport) => {}
+                Some(Act::ChecksHang) => {
+                    summary.passed = names(&["ci / build"]);
+                    summary.pending = names(&["ci / test"]);
+                }
+                Some(Act::ChecksSlow) if waited.is_zero() => {}
+                Some(Act::ChecksSlow) if waited < SLOW_CHECKS => {
+                    summary.pending = names(&["ci / build", "ci / test"]);
+                }
+                Some(Act::ChecksFail) if waited.is_zero() => {
+                    summary.pending = names(&["ci / build", "ci / test"]);
+                }
+                Some(Act::ChecksFail) => {
+                    summary.passed = names(&["ci / build"]);
+                    summary.failed = names(&["ci / test"]);
+                }
+                _ => summary.passed = names(&["ci / build", "ci / test"]),
+            }
+            inner.checks_said.insert(head, summary.state());
+            Ok(summary)
+        })
+        .map_err(forge_error)
     }
 
     fn merge(&self, id: &ChangeId, request: &MergeRequest) -> Result<MergeResult, ForgeError> {
@@ -1377,6 +1460,7 @@ impl Forge for Sim {
         self.others_before_merge(head_branch);
         self.unreachable_once_and_then_held(head_branch)
             .map_err(forge_error)?;
+        self.limited_once(head_branch)?;
 
         // The checks, and the commit that is to become the new base.
         let prepared = self
@@ -1509,6 +1593,14 @@ impl Sim {
         assert!(
             judged,
             "I7: iteration {iter} is being merged at {head}, and no full run of the gates passed on that content"
+        );
+
+        // The forge's own checks passed on the very commit that is merged.
+        assert_eq!(
+            inner.checks_said.get(head),
+            Some(&CheckState::Passed),
+            "iteration {iter} is being merged at {head}, and the forge's checks have not passed \
+             on that commit"
         );
 
         // I8: nothing protected, and no test removed, without a person.

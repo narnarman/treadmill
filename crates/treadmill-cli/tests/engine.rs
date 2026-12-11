@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use treadmill_core::Timestamp;
 
+mod hub;
+
 const OK: i32 = 0;
 const FAILURE: i32 = 1;
 const USAGE: i32 = 2;
@@ -457,6 +459,12 @@ impl Bench {
             .iter()
             .filter(|name| name.starts_with(phase) && name.ends_with(".prompt.md"))
             .count()
+    }
+
+    /// How many directories of runs there are: none before the first
+    /// agent or gate has been started.
+    fn calls_of_any_agent(&self) -> usize {
+        fs::read_dir(self.state().join("runs")).map_or(0, Iterator::count)
     }
 
     /// Nothing of a finished iteration lies around: no working tree, no
@@ -1804,4 +1812,223 @@ fn a_step_that_kills_every_engine_is_given_up_and_the_breaker_halts() {
     );
     bench.ok(&["ledger", "verify"]);
     bench.assert_ledger_is_sound();
+}
+
+// ---------------------------------------------------------------------------
+// GitHub
+// ---------------------------------------------------------------------------
+
+/// A token made at run time, so that nothing in this file has the shape of
+/// a credential.
+fn forge_token() -> String {
+    ["stand", "in", "token", "0123456789"].join("-")
+}
+
+/// A campaign whose configuration asks for the GitHub forge, and the
+/// stand-in for GitHub it talks to. The repository itself stays the bare
+/// one on this machine: the stand-in looks into it and merges there.
+fn github_bench() -> (Bench, hub::Hub) {
+    let cast = Cast::all("good");
+    let bench = Bench::unattached(&cast);
+    let hub = hub::Hub::start(&bench.remote(), &bench.home(), &forge_token());
+    let seed = bench.path("seed");
+    let config = format!(
+        "{}\n[forge]\nkind = \"github\"\nrepo = \"acme/widgets\"\napi_url = \"{}\"\n",
+        cast.config().replace(
+            "[merge]\nmode = \"auto\"\n",
+            "[merge]\nmode = \"auto\"\nci_timeout = \"5m\"\n"
+        ),
+        hub.address
+    );
+    fs::write(seed.join("treadmill.toml"), config).unwrap();
+    bench.git(
+        &seed,
+        &["commit", "--quiet", "--all", "--message", "use github"],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+    let remote = bench.remote();
+    bench.ok(&[
+        "init",
+        "--campaign",
+        "demo",
+        "--mission",
+        MISSION,
+        "--repo",
+        remote.to_str().unwrap(),
+    ]);
+    (bench, hub)
+}
+
+#[test]
+fn a_campaign_on_github_waits_for_the_checks_and_merges_through_the_forge() {
+    let (bench, hub) = github_bench();
+    let token = forge_token();
+    let env = [("TREADMILL_FORGE_TOKEN", token.as_str())];
+    let with_token = |args: &[&str]| {
+        let run = bench.run_with(&env, args);
+        assert_eq!(run.code, OK, "{args:?}: {}\n{}", run.stderr, run.stdout);
+        run.stdout
+    };
+
+    let doctor = with_token(&["doctor"]);
+    assert!(
+        doctor.contains(
+            "ok    forge       github: acme/widgets, token from TREADMILL_FORGE_TOKEN, may write"
+        ),
+        "{doctor}"
+    );
+    assert!(
+        doctor.contains("ok    checks      a change is merged after GitHub's checks"),
+        "{doctor}"
+    );
+    assert!(doctor.contains("waits up to 5m"), "{doctor}");
+
+    // The checks are still running at the first look.
+    hub.state().checks = ["pending", "success"].into();
+    let commits = || bench.git(&bench.remote(), &["rev-list", "--count", "main"]);
+    let before = commits();
+    let tick = with_token(&["tick", "--max-iterations", "1"]);
+    assert!(
+        tick.contains("waiting for the forge's checks on the change of iteration 1"),
+        "{tick}"
+    );
+    let status = bench.status();
+    assert_eq!(status["state"]["wait"]["reason"], "checks", "{status}");
+    {
+        let state = hub.state();
+        assert_eq!(state.pulls.len(), 1);
+        let pull = &state.pulls[0];
+        assert_eq!(
+            (pull.head.as_str(), pull.base.as_str()),
+            ("treadmill/i000001", "main")
+        );
+        assert!(pull.open && !pull.draft && pull.merged.is_none());
+    }
+    assert_eq!(commits(), before, "nothing is merged while the checks run");
+    // A tick during the wait asks nobody.
+    let requests = hub.state().requests.len();
+    let again = with_token(&["tick", "--max-iterations", "1"]);
+    assert!(again.contains("0 records written"), "{again}");
+    assert_eq!(hub.state().requests.len(), requests);
+
+    // The wait has an end, half a minute off at most. After it the checks
+    // have passed, and the change is merged where GitHub merges.
+    let until: Timestamp = status["state"]["wait"]["until"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Timestamp::try_from(std::time::SystemTime::now()).unwrap() <= until {
+        assert!(
+            Instant::now() < deadline,
+            "the wait is longer than half a minute"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    with_token(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged"]);
+    let merged = hub.state().pulls[0].merged.clone().unwrap();
+    assert_eq!(bench.git(&bench.remote(), &["rev-parse", "main"]), merged);
+    assert_eq!(
+        bench.on_base("src/task-000001.txt").unwrap(),
+        "the work of task-000001, done in iteration 000001\n"
+    );
+    // One commit for the whole change, with the engine's message.
+    let message = bench.git(&bench.remote(), &["log", "-1", "--format=%s%n%b", "main"]);
+    assert!(message.contains("(iteration 1)"), "{message}");
+    assert!(message.contains("Campaign: demo"), "{message}");
+    assert_eq!(
+        bench.git(&bench.remote(), &["rev-list", "--count", "main"]),
+        "3"
+    );
+    assert!(
+        hub.state().comments.iter().any(|(pull, text)| *pull == 1
+            && text.starts_with("<!-- treadmill:i000001:experiment -->\n")),
+        "the experiment is reported on the pull request"
+    );
+    bench.assert_tidy(&[], &[]);
+
+    // A check that fails closes the next change, with the reason on it.
+    hub.state().checks = ["failure"].into();
+    with_token(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged", "rejected"]);
+    {
+        let state = hub.state();
+        let pull = &state.pulls[1];
+        assert!(!pull.open && pull.merged.is_none());
+        assert!(
+            state.comments.iter().any(|(pull, text)| *pull == 2
+                && text
+                    == "<!-- treadmill:closed -->\nClosed without merging: the forge's checks \
+                        failed on the final commit: ci"),
+            "{:?}",
+            state.comments
+        );
+    }
+    assert_eq!(bench.git(&bench.remote(), &["rev-parse", "main"]), merged);
+    assert!(bench.on_base("src/task-000002.txt").is_none());
+
+    // The token was in no output and is in no file of the campaign.
+    assert!(!format!("{doctor}{tick}").contains(&token));
+    let grep = Command::new("grep")
+        .args(["-rl", &token])
+        .arg(bench.state())
+        .output()
+        .unwrap();
+    assert!(
+        grep.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&grep.stdout)
+    );
+}
+
+#[test]
+fn a_token_that_is_missing_or_wrong_stops_everything_before_any_work() {
+    let (bench, hub) = github_bench();
+
+    let tick = bench.run(&["tick", "--max-iterations", "1"]);
+    assert_eq!(tick.code, FAILURE, "{}", tick.stdout);
+    assert!(
+        tick.stderr.contains(
+            "the environment variable TREADMILL_FORGE_TOKEN is not set; it holds the token for \
+             GitHub ([forge] token_env)"
+        ),
+        "{}",
+        tick.stderr
+    );
+    // No iteration was started, no agent called, GitHub not asked.
+    assert!(bench.events("iteration.started").is_empty());
+    assert!(hub.state().requests.is_empty());
+
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, FAILURE);
+    assert!(
+        doctor.stdout.contains(
+            "FAIL  forge       github: the environment variable TREADMILL_FORGE_TOKEN is not set"
+        ),
+        "{}",
+        doctor.stdout
+    );
+
+    let other = ["another", "token", "9876543210"].join("-");
+    let doctor = bench.run_with(&[("TREADMILL_FORGE_TOKEN", other.as_str())], &["doctor"]);
+    assert_eq!(doctor.code, FAILURE);
+    assert!(
+        doctor
+            .stdout
+            .contains("the forge answered 401: the token was not accepted (Bad credentials)"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(!format!("{}{}", doctor.stdout, doctor.stderr).contains(&other));
+    let tick = bench.run_with(&[("TREADMILL_FORGE_TOKEN", other.as_str())], &["tick"]);
+    assert_eq!(tick.code, FAILURE, "{}", tick.stdout);
+    assert!(
+        tick.stderr.contains("the token was not accepted"),
+        "{}",
+        tick.stderr
+    );
+    assert!(bench.events("iteration.started").is_empty());
+    assert_eq!(bench.calls_of_any_agent(), 0);
 }

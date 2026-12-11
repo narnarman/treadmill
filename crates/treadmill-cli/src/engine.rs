@@ -1,5 +1,6 @@
 //! The commands that set the engine to work: `attach`, `tick`, `doctor`.
 
+use std::cell::OnceCell;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -10,16 +11,20 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::json;
 use treadmill_core::{
-    CampaignState, CampaignStatus, Config, Event, IdleReason, MergeMode, Source, Timestamp,
-    WAIT_REVIEW, parse_duration,
+    CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
+    GithubConfig, IdleReason, MergeMode, Source, Timestamp, WAIT_CHECKS, WAIT_REVIEW,
+    parse_duration,
 };
-use treadmill_engine::ports::{PortError, RecordError, StopAction, StopRequest, Workspace as _};
+use treadmill_engine::ports::{
+    Forges, PortError, RecordError, StopAction, StopRequest, Workspace as _,
+};
 use treadmill_engine::world::{FORGE_DIR, GitWorkspace, ProcessRunner, SCRATCH_DIR, SystemHost};
 use treadmill_engine::{
     EngineError, TickEnd, TickOptions, TickReport, World, control, names, read_configuration,
 };
-use treadmill_forge::LocalForge;
-use treadmill_git::{Git, Options as GitOptions, is_valid_branch_name};
+use treadmill_forge::http::{CurlOptions, CurlTransport, NETWORK_ENVIRONMENT, Secret};
+use treadmill_forge::{Forge, GithubForge, GithubOptions, LocalForge};
+use treadmill_git::{Credential, Git, Options as GitOptions, is_valid_branch_name};
 use treadmill_proc::Cancel;
 
 use crate::campaign::{AnchorPolicy, Campaign, Layout};
@@ -141,12 +146,109 @@ fn open(
     Ok(campaign)
 }
 
-/// The real world of one campaign: its repository, its forge, its machine.
+/// The user name git presents with a token. GitHub looks at the token only.
+const TOKEN_USERNAME: &str = "x-access-token";
+
+/// What git presents to the remote of the campaign, when the remote is an
+/// `https` address and the environment holds a token under the default
+/// name.
+///
+/// The name is fixed here and not read from the configuration, because the
+/// configuration is in the repository and the repository has to be fetched
+/// first.
+fn git_credential(remote: &str) -> Option<Credential> {
+    let origin = Credential::origin_of(remote)?;
+    let token = std::env::var(DEFAULT_FORGE_TOKEN_ENV).ok()?;
+    Credential::new(&origin, TOKEN_USERNAME, token.trim())
+}
+
+/// The forges of one campaign.
+struct CliForges {
+    local: LocalForge,
+    /// The GitHub forge, made when a configuration first asks for it, and
+    /// the table it was made from.
+    github: OnceCell<(GithubConfig, GithubForge)>,
+    /// The address of the campaign's repository.
+    remote: String,
+    scratch: PathBuf,
+    cancel: Cancel,
+}
+
+impl CliForges {
+    fn make_github(&self, config: &GithubConfig) -> Result<GithubForge, PortError> {
+        let named = config
+            .repo
+            .as_deref()
+            .and_then(|repo| repo.split_once('/'))
+            .map(|(owner, name)| (owner.to_owned(), name.to_owned()));
+        let Some((owner, name)) =
+            named.or_else(|| GithubOptions::repository_of_remote(&self.remote))
+        else {
+            return Err(PortError::new(format!(
+                "the address of the repository ({}) does not say which repository at GitHub is \
+                 meant; set [forge] repo = \"owner/name\" in {}",
+                self.remote,
+                names::CONFIG_FILE
+            )));
+        };
+        let token = match std::env::var(&config.token_env) {
+            Ok(token) if !token.trim().is_empty() => token,
+            Ok(_) | Err(std::env::VarError::NotPresent) => {
+                return Err(PortError::new(format!(
+                    "the environment variable {} is not set; it holds the token for GitHub \
+                     ([forge] token_env)",
+                    config.token_env
+                )));
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(PortError::new(format!(
+                    "the environment variable {} does not hold text",
+                    config.token_env
+                )));
+            }
+        };
+        let options = GithubOptions {
+            api_url: config.api_url.clone(),
+            ..GithubOptions::new(owner, name, Secret::new(token))
+        };
+        let transport = CurlTransport::new(CurlOptions::new(&self.scratch), self.cancel.clone());
+        GithubForge::new(options, Box::new(transport))
+            .map_err(|error| PortError::from_error(&error))
+    }
+
+    /// The GitHub forge for `config`.
+    fn github(&self, config: &GithubConfig) -> Result<&GithubForge, PortError> {
+        if self.github.get().is_none() {
+            let forge = self.make_github(config)?;
+            let _ = self.github.set((config.clone(), forge));
+        }
+        match self.github.get() {
+            Some((made_for, forge)) if made_for == config => Ok(forge),
+            // One process, one GitHub: the next tick starts with the new
+            // table.
+            _ => Err(PortError::new(
+                "the [forge] table changed from one iteration to the next; the next tick works \
+                 with the new one",
+            )),
+        }
+    }
+}
+
+impl Forges for CliForges {
+    fn select(&self, config: &ForgeConfig) -> Result<&dyn Forge, PortError> {
+        match config {
+            ForgeConfig::Local => Ok(&self.local),
+            ForgeConfig::Github(github) => Ok(self.github(github)?),
+        }
+    }
+}
+
+/// The real world of one campaign: its repository, its forges, its machine.
 struct Parts {
     source: Source,
     git: Arc<Git>,
     workspace: GitWorkspace,
-    forge: LocalForge,
+    forges: CliForges,
     host: SystemHost,
 }
 
@@ -158,19 +260,35 @@ impl Parts {
             .and_then(|info| info.source.clone())
             .ok_or_else(|| CliError::NotAllowed(NOT_ATTACHED.to_owned()))?;
         let root = layout.root();
-        let git = Arc::new(Git::new(GitOptions::new(root.join(SCRATCH_DIR)), cancel));
+        let scratch = root.join(SCRATCH_DIR);
+        let mut options = GitOptions::new(&scratch);
+        // How this machine reaches the network, and the agent that holds
+        // its ssh keys.
+        options.env_allow = NETWORK_ENVIRONMENT
+            .iter()
+            .chain(&["SSH_AUTH_SOCK", "GIT_SSL_CAINFO"])
+            .map(|name| (*name).to_owned())
+            .collect();
+        options.credential = git_credential(&source.repo);
+        let git = Arc::new(Git::new(options, cancel.clone()));
         let workspace = GitWorkspace::in_state_dir(Arc::clone(&git), root, source.base.clone());
-        let forge = LocalForge::new(
+        let local = LocalForge::new(
             Arc::clone(&git),
             workspace.repo(),
             names::REMOTE,
             root.join(FORGE_DIR),
         );
         Ok(Self {
+            forges: CliForges {
+                local,
+                github: OnceCell::new(),
+                remote: source.repo.clone(),
+                scratch,
+                cancel,
+            },
             source,
             git,
             workspace,
-            forge,
             host: SystemHost::new(root),
         })
     }
@@ -273,6 +391,17 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
         TickEnd::Waiting {
             until: Some(until),
             reason,
+        } if reason == WAIT_CHECKS => format!(
+            "waiting for the forge's checks on the change of iteration {}; the next look is due \
+             at {until}",
+            state
+                .current
+                .as_ref()
+                .map_or(state.next_iter, |iteration| iteration.iter)
+        ),
+        TickEnd::Waiting {
+            until: Some(until),
+            reason,
         } => format!("waiting until {until} ({reason})"),
         TickEnd::Waiting {
             until: None,
@@ -356,7 +485,7 @@ pub(crate) fn tick(
                 ledger: &mut campaign,
                 workspace: &parts.workspace,
                 runner: &ProcessRunner,
-                forge: &parts.forge,
+                forges: &parts.forges,
                 cancel: &cancel,
             },
             &TickOptions {
@@ -688,9 +817,136 @@ fn check_world(parts: &Parts, state: &CampaignState, findings: &mut Findings) {
                 format!("{} on that commit", names::CONFIG_FILE),
             );
             check_configuration(&config, findings);
+            check_forge(parts, &config, findings);
         }
         Err(EngineError::Config(text)) => findings.add("config", Level::Fail, text),
         Err(error) => findings.add("repository", Level::Fail, from_engine(error).to_string()),
+    }
+}
+
+/// Whether the forge the configuration asks for can be used from here.
+fn check_forge(parts: &Parts, config: &Config, findings: &mut Findings) {
+    let github = match &config.forge {
+        ForgeConfig::Local => {
+            findings.add(
+                "forge",
+                Level::Ok,
+                "local: a change is a branch and a record in the state directory, and a merge \
+                 is a push to the base branch",
+            );
+            return;
+        }
+        ForgeConfig::Github(github) => github,
+    };
+    if find_program("curl", std::env::var_os("PATH").as_deref()).is_none() {
+        findings.add(
+            "forge",
+            Level::Fail,
+            "github: the program \"curl\" is not on the PATH of this process; the requests to \
+             GitHub are made with it",
+        );
+        return;
+    }
+    let forge = match parts.forges.github(github) {
+        Ok(forge) => forge,
+        Err(error) => {
+            findings.add("forge", Level::Fail, format!("github: {}", error.message));
+            return;
+        }
+    };
+    match forge.view() {
+        Err(error) => findings.add(
+            "forge",
+            Level::Fail,
+            format!(
+                "github: {} cannot be asked about {}: {}",
+                github.api_url,
+                forge.repository(),
+                PortError::from_error(&error).message
+            ),
+        ),
+        Ok(view) if view.archived => findings.add(
+            "forge",
+            Level::Fail,
+            format!(
+                "github: {} is archived and takes no changes",
+                view.full_name
+            ),
+        ),
+        Ok(view) if view.can_push == Some(false) => findings.add(
+            "forge",
+            Level::Fail,
+            format!(
+                "github: the token in {} may read {} and not write to it. It needs write \
+                 access to contents and pull requests",
+                github.token_env, view.full_name
+            ),
+        ),
+        Ok(view) if view.squash_allowed == Some(false) => findings.add(
+            "forge",
+            Level::Fail,
+            format!(
+                "github: squash merging is switched off for {}, and that is how the engine \
+                 merges. Allow it in the settings of the repository",
+                view.full_name
+            ),
+        ),
+        Ok(view) => findings.add(
+            "forge",
+            if view.can_push.is_some() {
+                Level::Ok
+            } else {
+                Level::Warn
+            },
+            format!(
+                "github: {}, token from {}{}",
+                view.full_name,
+                github.token_env,
+                match view.can_push {
+                    Some(_) => ", may write",
+                    None => "; GitHub did not say what the token may do",
+                }
+            ),
+        ),
+    }
+
+    if Credential::origin_of(&parts.source.repo).is_some() {
+        match &parts.git.options().credential {
+            Some(_) => findings.add(
+                "git access",
+                Level::Ok,
+                format!("git presents the token in {DEFAULT_FORGE_TOKEN_ENV} to the remote"),
+            ),
+            None => findings.add(
+                "git access",
+                Level::Warn,
+                format!(
+                    "{DEFAULT_FORGE_TOKEN_ENV} is not set, so fetching and pushing is left to \
+                     the git configuration of this machine (a credential helper)"
+                ),
+            ),
+        }
+    }
+
+    if config.merge.mode == MergeMode::Auto {
+        if config.merge.require_ci {
+            findings.add(
+                "checks",
+                Level::Ok,
+                format!(
+                    "a change is merged after GitHub's checks have passed on it; the engine \
+                     waits up to {} for them",
+                    crate::checks::human_duration(config.merge.ci_timeout)
+                ),
+            );
+        } else {
+            findings.add(
+                "checks",
+                Level::Warn,
+                "merge.require_ci is off: changes are merged without waiting for the \
+                 repository's own checks",
+            );
+        }
     }
 }
 

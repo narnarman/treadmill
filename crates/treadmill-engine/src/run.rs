@@ -27,7 +27,7 @@ use treadmill_core::{
     StepState, Timestamp, Usage, WAIT_ERROR, WAIT_RATE_LIMIT,
 };
 use treadmill_failpoint::failpoint;
-use treadmill_forge::ForgeError;
+use treadmill_forge::{Forge, ForgeError};
 use treadmill_git::Oid;
 
 use crate::error::EngineError;
@@ -52,6 +52,14 @@ pub const DEFAULT_RATE_LIMIT_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// The longest wait for a usage limit the engine takes an agent's word for.
 pub const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long the engine leaves a forge alone that takes no more requests
+/// and does not say for how long.
+pub const DEFAULT_FORGE_LIMIT_WAIT: Duration = Duration::from_secs(2 * 60);
+
+/// Added to the moment a forge names for taking requests again, so that
+/// the next request is not the one that arrives a moment too early.
+const FORGE_LIMIT_SLACK: Duration = Duration::from_secs(5);
 
 /// Longest text of an error or a summary that goes into a ledger record, in
 /// bytes.
@@ -88,6 +96,12 @@ pub(crate) enum Flow {
         until: Option<Timestamp>,
         reason: &'static str,
         note: String,
+    },
+    /// The forge takes no more requests for now. Nothing failed: it becomes
+    /// a wait, and what was being done is done again afterwards.
+    Limited {
+        retry_after: Option<Duration>,
+        reset_at: Option<u64>,
     },
     /// Something outside the work failed. Becomes a failed step and a wait,
     /// or the end of the phase when it has happened too often.
@@ -132,9 +146,17 @@ impl From<PortError> for Flow {
 impl From<ForgeError> for Flow {
     fn from(error: ForgeError) -> Self {
         if error.is_interruption() {
-            Self::Interrupted("the engine was asked to stop".to_owned())
-        } else {
-            Self::trouble(PortError::from_error(&error).message)
+            return Self::Interrupted("the engine was asked to stop".to_owned());
+        }
+        match error {
+            ForgeError::RateLimited {
+                retry_after,
+                reset_at,
+            } => Self::Limited {
+                retry_after,
+                reset_at,
+            },
+            other => Self::trouble(PortError::from_error(&other).message),
         }
     }
 }
@@ -171,9 +193,54 @@ pub(crate) struct Run<'a> {
     pub(crate) trouble: Option<String>,
 }
 
+impl<'a> Run<'a> {
+    /// The forge the configuration of this iteration asks for.
+    pub(crate) fn forge(&self) -> Result<&'a dyn Forge, Flow> {
+        let config = &self.loaded()?.config.forge;
+        self.world
+            .forges
+            .select(config)
+            .map_err(|error| Flow::Fatal(EngineError::Port(error)))
+    }
+}
+
 impl Run<'_> {
     pub(crate) fn now(&self) -> Timestamp {
         self.world.host.now()
+    }
+
+    /// Turns a forge that takes no more requests into the wait it asks
+    /// for. Every other way of leaving a phase stays what it is.
+    pub(crate) fn settled(&self, flow: Flow) -> Flow {
+        let Flow::Limited {
+            retry_after,
+            reset_at,
+        } = flow
+        else {
+            return flow;
+        };
+        let now = self.now();
+        let latest = now
+            .checked_add(MAX_RATE_LIMIT_WAIT)
+            .unwrap_or(Timestamp::MAX);
+        let named = match (retry_after, reset_at) {
+            (Some(wait), _) => now.checked_add(wait),
+            (None, Some(seconds)) => i64::try_from(seconds)
+                .ok()
+                .and_then(|seconds| seconds.checked_mul(1_000_000))
+                .and_then(Timestamp::from_micros),
+            (None, None) => None,
+        };
+        let until = named
+            .filter(|until| *until > now)
+            .and_then(|until| until.checked_add(FORGE_LIMIT_SLACK))
+            .or_else(|| now.checked_add(DEFAULT_FORGE_LIMIT_WAIT))
+            .map_or(latest, |until| until.min(latest));
+        Flow::Wait {
+            until: Some(until),
+            reason: WAIT_RATE_LIMIT,
+            note: "the forge takes no more requests for now".to_owned(),
+        }
     }
 
     pub(crate) fn state(&self) -> &CampaignState {
@@ -277,7 +344,8 @@ impl Run<'_> {
                 detail,
             })?;
         }
-        match act(self) {
+        let acted = act(self).map_err(|flow| self.settled(flow));
+        match acted {
             Ok(result) => {
                 failpoint(STEP_EFFECT_FAILPOINT);
                 self.record(&Event::StepDone {

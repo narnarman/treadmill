@@ -10,13 +10,18 @@
 //! a crash at any point is rehearsed thousands of times a second.
 //!
 //! The forge is reached through [`treadmill_forge::Forge`], which already
-//! is such an interface.
+//! is such an interface. Which forge that is depends on the configuration,
+//! and the configuration is read anew for every iteration, so the engine
+//! is given all of them: [`Forges`].
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use treadmill_agent::{AgentError, AgentOutcome, AgentRequest};
-use treadmill_core::{CampaignState, ChangedPath, Event, ExecutorConfig, PathChange, Timestamp};
+use treadmill_core::{
+    CampaignState, ChangedPath, Event, ExecutorConfig, ForgeConfig, PathChange, Timestamp,
+};
+use treadmill_forge::Forge;
 use treadmill_git::Oid;
 use treadmill_proc::Cancel;
 
@@ -406,6 +411,19 @@ pub trait Runner {
         request: &AgentRequest<'_>,
         cancel: &Cancel,
     ) -> Result<AgentOutcome, AgentError>;
+}
+
+/// The forges a campaign can use.
+pub trait Forges {
+    /// The forge a configuration asks for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when that forge cannot be set up on this machine:
+    /// its token is not in the environment, or the address of the
+    /// campaign's repository does not say which repository at the forge is
+    /// meant.
+    fn select(&self, config: &ForgeConfig) -> Result<&dyn Forge, PortError>;
 }
 
 /// Where a relative path below the state directory is.

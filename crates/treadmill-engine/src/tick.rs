@@ -34,8 +34,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use treadmill_core::{
-    Action, CampaignState, CampaignStatus, Config, Event, IdleReason, Phase, StepState, Timestamp,
-    WAIT_ERROR, WAIT_REVIEW, decide, rest,
+    Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
+    IdleReason, Phase, StepState, Timestamp, WAIT_ERROR, WAIT_REVIEW, decide, rest,
 };
 use treadmill_forge::{ChangeState, Forge};
 use treadmill_git::Oid;
@@ -43,7 +43,7 @@ use treadmill_proc::Cancel;
 
 use crate::error::EngineError;
 use crate::names::{self, CONFIG_FILE};
-use crate::ports::{Host, Ledger, Runner, StopRequest, Workspace};
+use crate::ports::{Forges, Host, Ledger, Runner, StopRequest, Workspace};
 use crate::prompts::Prompts;
 use crate::run::{Flow, Loaded, Run, clip};
 
@@ -60,8 +60,9 @@ pub struct World<'a> {
     pub workspace: &'a dyn Workspace,
     /// The gates and the agents.
     pub runner: &'a dyn Runner,
-    /// Where changes are proposed and merged.
-    pub forge: &'a dyn Forge,
+    /// Where changes are proposed and merged, for every kind of forge a
+    /// configuration can ask for.
+    pub forges: &'a dyn Forges,
     /// Set from outside to make the tick end what it is running and stop.
     pub cancel: &'a Cancel,
 }
@@ -167,6 +168,12 @@ fn known_secrets(config: &Config, host: &dyn Host) -> Vec<Vec<u8>> {
             MARKS.iter().any(|mark| upper.contains(mark))
         })
         .collect();
+    // The forge's token is the engine's own, and no agent or gate is given
+    // it; a change that holds it all the same has no business being pushed.
+    names.push(DEFAULT_FORGE_TOKEN_ENV);
+    if let ForgeConfig::Github(github) = &config.forge {
+        names.push(&github.token_env);
+    }
     names.sort_unstable();
     names.dedup();
     names
@@ -197,6 +204,10 @@ impl Run<'_> {
                     until: None,
                     reason,
                 }) if reason == WAIT_REVIEW => {
+                    // Which forge to ask is in the configuration.
+                    if self.loaded.is_none() {
+                        self.loaded = Some(self.load()?);
+                    }
                     if !self.review_is_over()? {
                         return Ok(TickEnd::Waiting {
                             until: None,
@@ -226,6 +237,9 @@ impl Run<'_> {
 
             if self.loaded.is_none() {
                 self.loaded = Some(self.load()?);
+                // A forge that cannot be set up is found out now, and not
+                // after an agent has worked for an hour.
+                self.forge_between()?;
             }
             let policy = match &self.loaded {
                 Some(loaded) => loaded.config.policy,
@@ -297,7 +311,7 @@ impl Run<'_> {
             Phase::Experiment => self.experiment(iter),
             Phase::Feedback => self.feedback(iter),
         };
-        match result {
+        match result.map_err(|flow| self.settled(flow)) {
             Ok(outcome) | Err(Flow::Finished(outcome)) => {
                 self.record(&Event::PhaseFinished {
                     iter,
@@ -307,6 +321,8 @@ impl Run<'_> {
                 Ok(None)
             }
             Err(Flow::Fatal(error)) => Err(error),
+            // `settled` has turned this into a wait.
+            Err(Flow::Limited { .. }) => Ok(None),
             Err(Flow::Trouble { error, .. }) => {
                 // Trouble outside a step: nothing to count, so it is only
                 // written down, and the next tick tries again.
@@ -363,9 +379,16 @@ impl Run<'_> {
     /// change, so it does not start.
     fn previous_change_is_open(&self, iter: u64) -> Result<bool, EngineError> {
         if iter <= 1 {
+            // Nothing came before. The forge is asked all the same, about
+            // the branch this iteration will use: a campaign whose forge
+            // cannot be reached, or does not accept its token, finds that
+            // out here and not after its first agent has done its work.
+            self.forge_between()?.find_change(&names::branch(iter))?;
             return Ok(false);
         }
-        let change = self.world.forge.find_change(&names::branch(iter - 1))?;
+        let change = self
+            .forge_between()?
+            .find_change(&names::branch(iter - 1))?;
         Ok(change.is_some_and(|change| change.state == ChangeState::Open))
     }
 
@@ -376,7 +399,10 @@ impl Run<'_> {
         if previous == 0 {
             return Ok(true);
         }
-        let Some(change) = self.world.forge.find_change(&names::branch(previous))? else {
+        let Some(change) = self
+            .forge_between()?
+            .find_change(&names::branch(previous))?
+        else {
             return Ok(true);
         };
         match change.state {
@@ -397,6 +423,17 @@ impl Run<'_> {
 
     fn load(&self) -> Result<Loaded, EngineError> {
         load(self.state(), self.world.host, self.world.workspace)
+    }
+}
+
+impl<'a> Run<'a> {
+    /// The forge of the configuration that is loaded, for what the tick
+    /// does between two phases.
+    fn forge_between(&self) -> Result<&'a dyn Forge, EngineError> {
+        let loaded = self.loaded.as_ref().ok_or_else(|| {
+            EngineError::Config("the configuration was not loaded before the forge".to_owned())
+        })?;
+        Ok(self.world.forges.select(&loaded.config.forge)?)
     }
 }
 

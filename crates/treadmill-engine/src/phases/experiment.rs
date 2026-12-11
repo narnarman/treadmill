@@ -51,8 +51,7 @@ impl Run<'_> {
             judgement_text(&judged)
         );
         self.step(iter, "experiment.comment", json!({}), |run| {
-            run.world
-                .forge
+            run.forge()?
                 .upsert_comment(&change, &names::marker(iter, "experiment"), &body)?;
             Ok(json!({}))
         })?;

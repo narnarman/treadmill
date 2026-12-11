@@ -15,6 +15,8 @@
 //!                        judgement that is on record
 //!   feedback.policy.<r>  merge, leave to a person, or close
 //!   feedback.ready       the change is no longer a draft
+//!   feedback.checks.<r>  the forge's own checks have passed on the head
+//!                        (only with `merge.require_ci`)
 //!   feedback.merge.<r>   the forge merges, or says why not
 //!   feedback.sync.<r>    the base branch moved: it is taken into the
 //!                        branch, and the next round judges the result
@@ -32,6 +34,23 @@
 //! `feedback.cleanup`, which removes the working tree and the branches that
 //! are no longer needed.
 //!
+//! # Waiting for the forge's checks
+//!
+//! The engine's gates are not the only judges of a change: a forge may run
+//! checks of its own (continuous integration). With `merge.require_ci` the
+//! engine merges only what those have passed. They take time, and nothing
+//! tells the engine when they are done, so it asks, and while the answer
+//! is "not yet" it lets go of the phase with a wait and asks again later.
+//!
+//! * All checks passed: the merge goes on.
+//! * A check failed: the change is closed, as after a gate that failed.
+//! * Nothing is settled when `merge.ci_timeout` has passed since the first
+//!   look: the change is left to a person. Checks that hang say nothing
+//!   about the work, so the work is not thrown away for them.
+//!
+//! No check at all counts as "not yet": checks appear a moment after a
+//! push, and a change merged in that moment would be merged unjudged.
+//!
 //! # What counts as judged
 //!
 //! A merge needs a passing judgement of the commit that is merged. The
@@ -42,11 +61,14 @@
 //! the head.
 
 use serde_json::{Value, json};
+use std::time::Duration;
+
 use treadmill_core::{
     Concern, Disposition, Event, FailureKind, ItemStatus, MAX_ITEM_BYTES, MergeDecision,
-    MergeInput, Phase, PhaseOutcome, PhaseState, StepState, evaluate, set_status,
+    MergeInput, Phase, PhaseOutcome, PhaseState, StepState, Timestamp, WAIT_CHECKS, evaluate,
+    set_status,
 };
-use treadmill_forge::{ChangeId, ChangeState, MergeRequest, MergeResult};
+use treadmill_forge::{ChangeId, ChangeState, CheckState, MergeRequest, MergeResult};
 use treadmill_git::Oid;
 
 use super::{Accepted, MAX_DOC_BYTES, findings_text, judgement_text, unmet_criteria};
@@ -59,8 +81,42 @@ use crate::run::{Flow, Run, clip};
 /// before it is left to a person.
 pub const MAX_MERGE_ROUNDS: u32 = 3;
 
+/// How long to leave the forge's checks alone before asking again, when
+/// the engine has been waiting for `waited` already: half a minute at
+/// first, then a quarter of the time waited so far, five minutes at most.
+fn checks_poll_delay(waited: Duration) -> Duration {
+    (waited / 4).clamp(Duration::from_secs(30), Duration::from_secs(5 * 60))
+}
+
+/// Up to ten names of checks in one line.
+fn check_names(names: &[String]) -> String {
+    let mut text = names
+        .iter()
+        .take(10)
+        .map(|name| clip(name, 80))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > 10 {
+        text.push_str(&format!(" and {} more", names.len() - 10));
+    }
+    text
+}
+
 fn oid_of(value: &Value, field: &str) -> Option<Oid> {
     value.get(field)?.as_str()?.parse().ok()
+}
+
+/// A length of time the way a configuration file writes it: `1h`, `20m`,
+/// `90s`.
+fn humantime(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 3600 && seconds.is_multiple_of(3600) {
+        format!("{}h", seconds / 3600)
+    } else if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 fn snake(value: &impl serde::Serialize) -> String {
@@ -146,7 +202,7 @@ impl Run<'_> {
     /// What a person did to the change while the engine was not looking.
     /// `None` when the change is open.
     fn decided_outside(&self, branch: &str) -> Result<Option<Disposition>, Flow> {
-        let Some(change) = self.world.forge.find_change(branch)? else {
+        let Some(change) = self.forge()?.find_change(branch)? else {
             return Err(Flow::failed(
                 FailureKind::Internal,
                 format!("the forge has no change for the branch {branch} any more"),
@@ -162,7 +218,7 @@ impl Run<'_> {
     fn close(&mut self, iter: u64, id: &ChangeId, reason: &str) -> Result<Disposition, Flow> {
         let reason = clip(reason, 500);
         self.step(iter, "feedback.close", json!({"reason": reason}), |run| {
-            run.world.forge.close(id, &reason)?;
+            run.forge()?.close(id, &reason)?;
             Ok(json!({"reason": reason}))
         })?;
         Ok(Disposition::Closed)
@@ -177,7 +233,7 @@ impl Run<'_> {
         concerns: &[String],
     ) -> Result<Disposition, Flow> {
         self.step(iter, "feedback.ready", json!({}), |run| {
-            run.world.forge.set_draft(id, false)?;
+            run.forge()?.set_draft(id, false)?;
             Ok(json!({}))
         })?;
         let reason = clip(&concerns.join("; "), 500);
@@ -187,8 +243,7 @@ impl Run<'_> {
             bullet_list(concerns, 20)
         );
         self.step(iter, "feedback.comment", json!({}), |run| {
-            run.world
-                .forge
+            run.forge()?
                 .upsert_comment(id, &names::marker(iter, "review"), &body)?;
             Ok(json!({"reason": reason}))
         })?;
@@ -376,6 +431,92 @@ impl Run<'_> {
         Ok(false)
     }
 
+    /// Asks the forge what its own checks say about the change, until they
+    /// say something final or `merge.ci_timeout` has passed. The result
+    /// has a `state`: `passed`, `failed` or `timed_out`.
+    fn await_checks(
+        &mut self,
+        iter: u64,
+        id: &ChangeId,
+        round: u32,
+        head: &Oid,
+    ) -> Result<Value, Flow> {
+        let timeout = self.loaded()?.config.merge.ci_timeout;
+        // The clock of the wait starts with the first look, and the ledger
+        // is where a later tick finds out when that was.
+        let started = self.step(
+            iter,
+            &format!("feedback.checks.{round}.start"),
+            json!({"head": head.as_str()}),
+            |run| Ok(json!({"since": run.now().to_rfc3339()})),
+        )?;
+        let Some(since) = started["since"]
+            .as_str()
+            .and_then(|text| Timestamp::parse_rfc3339(text).ok())
+        else {
+            return Err(Flow::failed(
+                FailureKind::Internal,
+                "the wait for the forge's checks has no start on record",
+            ));
+        };
+        self.step(
+            iter,
+            &format!("feedback.checks.{round}"),
+            json!({"head": head.as_str()}),
+            |run| {
+                let summary = run.forge()?.checks(id)?;
+                let state = summary.state();
+                match state {
+                    CheckState::Passed => {
+                        return Ok(json!({"state": "passed", "checks": summary.passed.len()}));
+                    }
+                    CheckState::Failed => {
+                        return Ok(json!({
+                            "state": "failed",
+                            "failed": check_names(&summary.failed),
+                        }));
+                    }
+                    CheckState::Pending | CheckState::None => {}
+                }
+                let now = run.now();
+                let waited = Duration::from_micros(
+                    u64::try_from(now.as_micros().saturating_sub(since.as_micros())).unwrap_or(0),
+                );
+                let what = if state == CheckState::None {
+                    "no check has reported on the commit".to_owned()
+                } else {
+                    format!("still running: {}", check_names(&summary.pending))
+                };
+                if waited >= timeout {
+                    let hint = if state == CheckState::None {
+                        "; if the repository has no checks, set merge.require_ci = false"
+                    } else {
+                        ""
+                    };
+                    return Ok(json!({
+                        "state": "timed_out",
+                        "concern": format!(
+                            "the forge's checks did not finish within {} ({what}){hint}",
+                            humantime(timeout)
+                        ),
+                    }));
+                }
+                let delay = checks_poll_delay(waited).min(timeout - waited);
+                Err(Flow::Wait {
+                    until: now.checked_add(delay),
+                    reason: WAIT_CHECKS,
+                    note: clip(
+                        &format!(
+                            "waiting for the forge's checks on {}: {what}",
+                            head.short(12)
+                        ),
+                        crate::run::MAX_NOTE_BYTES,
+                    ),
+                })
+            },
+        )
+    }
+
     fn merge_rounds(
         &mut self,
         iter: u64,
@@ -443,8 +584,7 @@ impl Run<'_> {
                 json!({"base": base.as_str(), "head": head.as_str()}),
                 |run| {
                     let held = run
-                        .world
-                        .forge
+                        .forge()?
                         .find_change(branch)?
                         .is_some_and(|change| change.held);
                     let changed = run.world.workspace.diff(&base, &head)?;
@@ -488,19 +628,45 @@ impl Run<'_> {
             }
 
             self.step(iter, "feedback.ready", json!({}), |run| {
-                run.world.forge.set_draft(id, false)?;
+                run.forge()?.set_draft(id, false)?;
                 Ok(json!({}))
             })?;
+            if self.loaded()?.config.merge.require_ci {
+                let checked = self.await_checks(iter, id, round, &head)?;
+                match checked["state"].as_str() {
+                    Some("passed") => {}
+                    Some("failed") => {
+                        return self.close(
+                            iter,
+                            id,
+                            &format!(
+                                "the forge's checks failed on the final commit: {}",
+                                checked["failed"].as_str().unwrap_or("")
+                            ),
+                        );
+                    }
+                    _ => {
+                        return self.escalate(
+                            iter,
+                            id,
+                            &[checked["concern"]
+                                .as_str()
+                                .unwrap_or("the forge's checks did not finish in time")
+                                .to_owned()],
+                        );
+                    }
+                }
+            }
             let merged = self.step(iter, &merge_key, json!({"head": head.as_str()}), |run| {
                 // The policy looked at the hold once, and its answer is on
                 // record. This step can be done again much later, after a
                 // failure and a wait, and a person may have put the change
                 // on hold in between. A change that is merged already is
                 // past holding: the forge answers for it below.
-                let held_now =
-                    run.world.forge.find_change(branch)?.is_some_and(|change| {
-                        change.held && matches!(change.state, ChangeState::Open)
-                    });
+                let held_now = run
+                    .forge()?
+                    .find_change(branch)?
+                    .is_some_and(|change| change.held && matches!(change.state, ChangeState::Open));
                 if held_now {
                     return Ok(json!({"result": "held"}));
                 }
@@ -508,7 +674,7 @@ impl Run<'_> {
                     expected_head: head.clone(),
                     message: message.clone(),
                 };
-                Ok(match run.world.forge.merge(id, &request)? {
+                Ok(match run.forge()?.merge(id, &request)? {
                     MergeResult::Merged { commit } => json!({
                         "result": "merged",
                         "commit": commit.as_ref().map(Oid::as_str),
@@ -634,7 +800,7 @@ impl Run<'_> {
     fn give_up(&mut self, iter: u64) -> Result<Option<Disposition>, Flow> {
         let branch = names::branch(iter);
         let why = self.failure_line();
-        let disposition = match self.world.forge.find_change(&branch)? {
+        let disposition = match self.forge()?.find_change(&branch)? {
             None => None,
             Some(change) => match change.state {
                 ChangeState::Merged { .. } => Some(Disposition::Merged),
