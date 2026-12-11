@@ -318,12 +318,24 @@ impl Git {
             });
         }
         let tree = self.tree_of(repo, head)?;
+        self.commit_onto(repo, &tree, base, message)
+    }
+
+    /// Makes a commit with the content `tree` on top of `parent`. Nothing
+    /// points at it.
+    fn commit_onto(
+        &self,
+        repo: &Path,
+        tree: &Oid,
+        parent: &Oid,
+        message: &str,
+    ) -> Result<Oid, Error> {
         let file = self.message_file(message)?;
         let args: [&OsStr; 6] = [
             "commit-tree".as_ref(),
             tree.as_str().as_ref(),
             "-p".as_ref(),
-            base.as_str().as_ref(),
+            parent.as_str().as_ref(),
             "-F".as_ref(),
             file.0.as_os_str(),
         ];
@@ -332,6 +344,92 @@ impl Git {
             .text()
             .parse()
             .map_err(|_| output.unexpected("not an object id"))
+    }
+
+    /// The commits `commit` was made on top of: none for the first commit
+    /// of a history, one for an ordinary commit, two or more for a merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the commit is not in the repository or git
+    /// fails.
+    pub fn parents(&self, repo: &Path, commit: &Oid) -> Result<Vec<Oid>, Error> {
+        let rev = format!("{commit}^@");
+        // Not `--verify`: that wants exactly one answer, and a commit can
+        // have any number of parents.
+        let output = self.run_ok(repo, &["rev-parse", &rev], Reach::Local)?;
+        output
+            .text()
+            .lines()
+            .map(|line| {
+                line.trim()
+                    .parse()
+                    .map_err(|_| output.unexpected("not an object id"))
+            })
+            .collect()
+    }
+
+    /// The first line of the message of `commit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the commit is not in the repository or git
+    /// fails.
+    pub fn subject(&self, repo: &Path, commit: &Oid) -> Result<String, Error> {
+        let output = self.run_ok(
+            repo,
+            &["log", "--max-count=1", "--format=%s", commit.as_str()],
+            Reach::Local,
+        )?;
+        Ok(output.text().trim().to_owned())
+    }
+
+    /// Makes the commit that undoes `commit`: it comes right after `commit`
+    /// and holds exactly what the commit before `commit` held. This is the
+    /// exact inverse of one commit and nothing else, and it cannot
+    /// conflict, because nothing is joined: the old content is put back
+    /// whole. No branch and no working tree is touched; nothing points at
+    /// the new commit yet.
+    ///
+    /// Returns `None` when `commit` has not exactly one commit before it.
+    /// The first commit of a history has no "before", and a merge has more
+    /// than one.
+    ///
+    /// Every call makes a new commit; the caller keeps the one it uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the commit is not in the repository or git
+    /// fails.
+    pub fn undo(&self, repo: &Path, commit: &Oid, message: &str) -> Result<Option<Oid>, Error> {
+        let parents = self.parents(repo, commit)?;
+        let [before] = parents.as_slice() else {
+            return Ok(None);
+        };
+        let tree = self.tree_of(repo, before)?;
+        self.commit_onto(repo, &tree, commit, message).map(Some)
+    }
+
+    /// Whether `candidate` is a commit [`undo`](Self::undo) would make for
+    /// `commit`: its only parent is `commit`, and its content is that of
+    /// the commit before `commit`. A commit the repository does not have
+    /// undoes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git fails.
+    pub fn undoes(&self, repo: &Path, candidate: &Oid, commit: &Oid) -> Result<bool, Error> {
+        if !self.has_object(repo, candidate)? || !self.has_object(repo, commit)? {
+            return Ok(false);
+        }
+        if self.parents(repo, candidate)?.as_slice() != std::slice::from_ref(commit) {
+            return Ok(false);
+        }
+        let parents = self.parents(repo, commit)?;
+        let [before] = parents.as_slice() else {
+            return Ok(false);
+        };
+        Ok(self.tree_of(repo, candidate)? == self.tree_of(repo, before)?)
     }
 }
 

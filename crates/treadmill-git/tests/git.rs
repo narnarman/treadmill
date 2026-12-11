@@ -1387,6 +1387,132 @@ fn uncommitted_changes_stop_a_merge_before_it_starts() {
 }
 
 #[test]
+fn undoing_a_commit_puts_back_exactly_what_was_there_before_it() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let (tree, _) = fixture.worktree();
+    write(&tree, "a.txt", "a\n");
+    let first = fixture.git.commit_all(&tree, "Add a\n").unwrap().commit;
+    write(&tree, "a.txt", "changed\n");
+    write(&tree, "b.txt", "b\n");
+    fs::remove_file(tree.join("README.md")).unwrap();
+    let second = fixture
+        .git
+        .commit_all(&tree, "Change much\n")
+        .unwrap()
+        .commit;
+
+    assert_eq!(
+        fixture.git.parents(&repo, &second).unwrap(),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(fixture.git.subject(&repo, &second).unwrap(), "Change much");
+
+    let message = "Revert \"Change much\"\n\nIt broke the gates.\n";
+    let undone = fixture
+        .git
+        .undo(&repo, &second, message)
+        .unwrap()
+        .expect("an ordinary commit can be undone");
+    // It comes after the commit it undoes, so it can be pushed on top of
+    // it, and it holds what the commit before held: nothing more or less.
+    assert_eq!(
+        fixture.git.parents(&repo, &undone).unwrap(),
+        std::slice::from_ref(&second)
+    );
+    assert_eq!(
+        fixture.git.tree_of(&repo, &undone).unwrap(),
+        fixture.git.tree_of(&repo, &first).unwrap()
+    );
+    assert_eq!(
+        fixture.raw(&repo, &["log", "-1", "--format=%B", undone.as_str()]),
+        message.trim_end()
+    );
+    assert_eq!(
+        fixture.git.subject(&repo, &undone).unwrap(),
+        "Revert \"Change much\""
+    );
+    assert!(
+        fixture
+            .git
+            .diff(&repo, &first, &undone)
+            .unwrap()
+            .files
+            .is_empty()
+    );
+    // Nothing moved: the commit is there and nothing points at it.
+    assert_eq!(
+        fixture.git.branch_head(&repo, BRANCH).unwrap(),
+        Some(second.clone())
+    );
+
+    // The engine recognises such a commit when it finds one, and takes
+    // nothing else for one.
+    assert!(fixture.git.undoes(&repo, &undone, &second).unwrap());
+    assert!(!fixture.git.undoes(&repo, &undone, &first).unwrap());
+    assert!(!fixture.git.undoes(&repo, &second, &first).unwrap());
+    assert!(!fixture.git.undoes(&repo, &first, &second).unwrap());
+    let unknown: Oid = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+    assert!(!fixture.git.undoes(&repo, &unknown, &second).unwrap());
+    assert!(!fixture.git.undoes(&repo, &undone, &unknown).unwrap());
+    // A commit on top of it with other content is not its undoing.
+    let other = fixture
+        .git
+        .squash(&repo, &second, &second, "Same\n")
+        .unwrap();
+    assert!(!fixture.git.undoes(&repo, &other, &second).unwrap());
+
+    // Undoing the undoing brings the content back.
+    let redone = fixture
+        .git
+        .undo(&repo, &undone, "Again\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture.git.tree_of(&repo, &redone).unwrap(),
+        fixture.git.tree_of(&repo, &second).unwrap()
+    );
+}
+
+#[test]
+fn a_commit_without_exactly_one_commit_before_it_is_not_undone() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let (tree, base) = fixture.worktree();
+
+    // The first commit of a history has nothing before it.
+    let root: Oid = fixture
+        .raw(&repo, &["rev-list", "--max-parents=0", base.as_str()])
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(fixture.git.parents(&repo, &root).unwrap().is_empty());
+    assert_eq!(fixture.git.undo(&repo, &root, "Undo\n").unwrap(), None);
+
+    // A merge has two commits before it, and "before" means neither.
+    write(&tree, "ours.txt", "ours\n");
+    fixture.git.commit_all(&tree, "Ours\n").unwrap();
+    let theirs = fixture.others_push("theirs.txt", "theirs\n");
+    fixture.base();
+    let Merged::Merged { commit: merge } = fixture
+        .git
+        .merge_into_worktree(&tree, &theirs, "Sync\n")
+        .unwrap()
+    else {
+        panic!("the merge did not happen");
+    };
+    assert_eq!(fixture.git.parents(&repo, &merge).unwrap().len(), 2);
+    assert_eq!(fixture.git.undo(&repo, &merge, "Undo\n").unwrap(), None);
+
+    // A commit the repository does not have is an error, not "no".
+    let unknown: Oid = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+    assert!(fixture.git.parents(&repo, &unknown).is_err());
+    assert!(fixture.git.undo(&repo, &unknown, "Undo\n").is_err());
+}
+
+#[test]
 fn a_squash_is_one_commit_on_the_base_with_the_content_of_the_head() {
     let fixture = Fixture::new();
     let repo = fixture.repo();

@@ -271,8 +271,8 @@ impl Git {
             .map_err(|_| output.unexpected("not an object id"))
     }
 
-    /// Whether the repository has the object.
-    fn has_object(&self, repo: &Path, oid: &Oid) -> Result<bool, Error> {
+    /// Whether the repository has the commit.
+    pub(crate) fn has_object(&self, repo: &Path, oid: &Oid) -> Result<bool, Error> {
         let rev = format!("{oid}^{{commit}}");
         let output = self.run(repo, &["cat-file", "-e", &rev], Reach::Local)?;
         Ok(output.code == 0)
