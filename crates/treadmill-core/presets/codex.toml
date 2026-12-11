@@ -1,0 +1,30 @@
+# Codex CLI, run without a terminal.
+#
+# Checked against the documentation on the day below, not against a running
+# program. `treadmill doctor` compares it with the installed version.
+#
+#   https://developers.openai.com/codex/noninteractive
+version = 1
+checked = "2026-12-11"
+
+[executor]
+kind = "command"
+# exec                         run once and exit
+# --json                       one JSON object per line; `turn.completed`
+#                              carries the token counts
+# --sandbox workspace-write    the agent may write inside the working tree.
+#                              (`--full-auto` is no longer supported.)
+# --ephemeral                  keep no session files: every run starts fresh
+# -o {last_message_file}       the final message, for the log
+# -                            the prompt comes on standard input
+argv = ["codex", "exec", "--json", "--sandbox", "workspace-write", "--ephemeral", "-o", "{last_message_file}", "-"]
+prompt_via = "stdin"
+usage_parser = "codex-jsonl"
+# Only needed with an API key. A saved login is read from the home directory.
+env_allow = ["CODEX_API_KEY"]
+timeout = "45m"
+idle_timeout = "15m"
+# The documentation does not say how a usage limit shows in this mode. These
+# are guesses and may never match; a run that fails for a limit is then
+# counted as an ordinary failure.
+limit_patterns = ["usage limit", "rate limit"]

@@ -16,10 +16,13 @@
 //! * A value that looks like a credential is an error. Configuration names
 //!   the environment variable that holds a secret, never the secret.
 //!
-//! This is the first cut of the format: it covers the campaign, budgets,
-//! loop control, gates and the environment passed to gates. Sections for
-//! executors, the forge, merging and the rest arrive with the milestones
-//! that implement them, and until then they are unknown keys.
+//! The format grows with the engine: it covers the campaign, budgets, loop
+//! control, gates, the environment passed to gates, and the agent programs
+//! with the phases they serve. Sections for the forge, merging and the rest
+//! arrive with the milestones that implement them, and until then they are
+//! unknown keys.
+
+mod executor;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -32,6 +35,13 @@ use crate::budget::{BudgetPolicy, Limits};
 use crate::decide::Policy;
 use crate::phase::Phase;
 use crate::progress::NoProgressPolicy;
+
+pub use executor::{
+    AGENT_PHASES, ExecutorConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_LIMIT_PATTERN_LEN,
+    MAX_LIMIT_PATTERNS, PROMPT_FILE_PLACEHOLDER, PhaseExecutors, PromptVia, UsageParser,
+    preset_names, preset_text,
+};
+use executor::{RawExecutor, RawPhase};
 
 /// The format version this engine reads.
 pub const CONFIG_VERSION: u32 = 1;
@@ -59,6 +69,11 @@ pub struct Config {
     pub gates: Vec<GateConfig>,
     /// How gates and experiments are confined.
     pub sandbox: SandboxConfig,
+    /// The agent programs, in name order.
+    pub executors: Vec<ExecutorConfig>,
+    /// Which executor each agent phase uses. `None` when the file has no
+    /// executor: such a configuration can run gates and nothing more.
+    pub phases: Option<PhaseExecutors>,
 }
 
 /// The `[campaign]` table.
@@ -217,6 +232,15 @@ impl Config {
     pub fn gates_for(&self, stage: Stage) -> impl Iterator<Item = &GateConfig> {
         self.gates.iter().filter(move |gate| gate.stage == stage)
     }
+
+    /// The executor that does the work of `phase`. `None` for the
+    /// experiment phase, which calls no agent, and when the file has no
+    /// executor.
+    #[must_use]
+    pub fn executor_for(&self, phase: Phase) -> Option<&ExecutorConfig> {
+        let name = self.phases.as_ref()?.get(phase)?;
+        self.executors.iter().find(|executor| executor.name == name)
+    }
 }
 
 /// Whether `name` can name a campaign: `[a-z0-9][a-z0-9-]*`, at most
@@ -372,6 +396,10 @@ struct RawConfig {
     gates: Vec<RawGate>,
     #[serde(default)]
     sandbox: RawSandbox,
+    #[serde(default, rename = "executor")]
+    executors: BTreeMap<String, RawExecutor>,
+    #[serde(default, rename = "phase")]
+    phases: BTreeMap<String, RawPhase>,
 }
 
 #[derive(Deserialize)]
@@ -503,12 +531,17 @@ impl RawConfig {
             })
             .collect();
 
+        let sandbox = self.sandbox.check(problems);
+        let (executors, phases) = executor::check(self.executors, self.phases, problems);
+
         Config {
             campaign,
             policy,
             no_progress,
             gates,
-            sandbox: self.sandbox.check(problems),
+            sandbox,
+            executors,
+            phases,
         }
     }
 }
@@ -689,6 +722,15 @@ fn positive_duration(key: &str, text: &str, problems: &mut Problems) -> Option<D
     }
 }
 
+/// Whether `name` can name an environment variable: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 /// Reads a small non-negative count, reporting anything else.
 fn small_count(key: &str, value: Option<i64>, default: u32, problems: &mut Problems) -> u32 {
     match value {
@@ -865,12 +907,7 @@ impl RawSandbox {
 
         let mut env_allow = Vec::new();
         for (index, name) in self.env_allow.unwrap_or_default().into_iter().enumerate() {
-            let mut bytes = name.bytes();
-            let valid = bytes
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-            if !valid {
+            if !is_valid_env_name(&name) {
                 problems.add(
                     format!("sandbox.env_allow[{index}]"),
                     format!("{name:?} is not the name of an environment variable"),
@@ -1016,6 +1053,8 @@ mod tests {
         assert_eq!(config.no_progress, NoProgressPolicy::default());
         assert!(config.gates.is_empty());
         assert_eq!(config.sandbox, SandboxConfig::default());
+        assert!(config.executors.is_empty());
+        assert_eq!(config.phases, None);
     }
 
     #[test]
