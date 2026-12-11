@@ -30,6 +30,7 @@
 //!     program: "/bin/sh".into(),
 //!     args: vec!["-c".into(), "echo hello; sleep 600".into()],
 //!     cwd: None,
+//!     stdin: None,
 //!     env: Env::default(),
 //!     limits: Limits {
 //!         timeout: Duration::from_millis(300),
@@ -60,4 +61,6 @@ mod group;
 mod supervise;
 
 pub use capture::StreamReport;
-pub use supervise::{Cancel, Capture, End, Env, Error, Limits, Outcome, Spec, run};
+pub use supervise::{
+    BASE_ENVIRONMENT, Cancel, Capture, End, Env, Error, Limits, Outcome, Spec, run,
+};

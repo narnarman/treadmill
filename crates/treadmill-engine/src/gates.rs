@@ -27,12 +27,10 @@ use treadmill_core::{
 };
 use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, StreamReport};
 
-/// Environment variables every gate may see, if the engine has them. They
-/// are what ordinary tools need to work at all; none of them is a secret.
-/// Anything else has to be named in the configuration.
-pub const BASE_ENVIRONMENT: [&str; 10] = [
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
-];
+/// Environment variables every gate may see, if the engine has them: the
+/// ones every command gets. Anything else has to be named in the
+/// configuration.
+pub use treadmill_proc::BASE_ENVIRONMENT;
 
 /// The variable that tells a command which gate it is running as.
 pub const GATE_VARIABLE: &str = "TREADMILL_GATE";
@@ -386,6 +384,7 @@ fn run_gate(
             program: "/bin/sh".into(),
             args: vec!["-c".into(), OsString::from(&gate.run)],
             cwd: Some(run.workdir.to_owned()),
+            stdin: None,
             env: Env {
                 inherit: BASE_ENVIRONMENT
                     .iter()

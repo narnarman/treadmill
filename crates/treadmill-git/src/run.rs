@@ -336,6 +336,7 @@ impl Git {
             program: options.program.clone(),
             args: full,
             cwd: Some(dir.to_owned()),
+            stdin: None,
             env: Env { inherit, set },
             limits: Limits {
                 timeout: match reach {
