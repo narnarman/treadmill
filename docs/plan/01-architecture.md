@@ -48,8 +48,8 @@ Cargo 워크스페이스로 구성한다. 경계는 입출력의 종류로 나�
 | `treadmill-core` | 도메인 타입, 이벤트, 상태 투영, 전이 결정, 예산, 무진전 탐지, 설정 해석과 검증, 머지 정책 판정 | 없음(순수) | M0, M1 |
 | `treadmill-ledger` | 저널 추가와 재생, 해시 체인, 찢긴 꼬리 복구, 락, 원자적 파일 쓰기 | 파일 | M0 |
 | `treadmill-proc` | 자식 프로세스 감독: 타임아웃, 유휴 감시, 출력 상한, 프로세스 그룹 종료, 샌드박스 래핑 | 프로세스 | M1 |
-| `treadmill-git` | git CLI 래퍼: 워크트리, 브랜치, 커밋, 푸시, 트리 해시 | 프로세스 | M2 |
-| `treadmill-forge` | `Forge` 트레이트와 구현(`local`, `github`) | 네트워크 | M2, M3 |
+| `treadmill-git` | git CLI 래퍼: 엔진 전용 저장소, 워크트리, 브랜치, 커밋, 푸시, 병합, 스쿼시, 트리 해시, 차이 요약 | 프로세스 | M2 |
+| `treadmill-forge` | `Forge` 트레이트와 구현(`local`, `github`) | 파일과 프로세스(`local`), 네트워크(`github`) | M2, M3 |
 | `treadmill-agent` | `Executor` 트레이트와 구현(`command`, `openai-compat`), 프롬프트 렌더링 | 프로세스, 네트워크 | M2, M5 |
 | `treadmill-engine` | 게이트 실행기, 틱 실행, 단계 러너, 스텝 대사, 하트비트, 알림 | 위 전부 조합 | M1(게이트 실행기), M2, M4 |
 | `treadmill-cli` | 바이너리 `treadmill`. 인자 해석과 출력 | 터미널 | M0 |
@@ -58,8 +58,13 @@ Cargo 워크스페이스로 구성한다. 경계는 입출력의 종류로 나�
 
 ```
 cli → engine → { core, ledger, proc, git, forge, agent }
-그 외 크레이트는 서로 의존하지 않는다.
+git   → proc             git 명령도 감독기를 거쳐 실행한다
+forge → git, ledger      local 포지가 git으로 병합하고, 기록 파일을 원자적으로 쓴다
+agent → proc
+core와 ledger는 워크스페이스의 다른 크레이트에 의존하지 않는다.
 ```
+
+초안은 "그 외 크레이트는 서로 의존하지 않는다"였다. M2에서 위 세 줄을 허용했다. git 명령에 타임아웃과 프로세스 그룹 정리가 필요하고(`proc`), 포지 없이 병합하려면 git이 필요하며(`git`), 기록 파일은 원장이 쓰는 것과 같은 방식으로 써야 하기 때문이다(`ledger`의 원자적 파일 쓰기). 방향은 여전히 한쪽이고, 순환은 없다.
 
 `core`는 `std` 외에 직렬화 라이브러리(serde, serde_json, toml)와 해시(sha2)만 쓴다. 둘 다 입력만으로 결과가 정해지는 계산이다. 파일, 프로세스, 네트워크, 시계, 난수는 쓰지 않는다. 시각과 씨앗은 인자로 받는다. 그래야 결정론 시뮬레이션이 가능하다([09 테스트 전략](09-testing.md)).
 
@@ -108,26 +113,30 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action;
 ```
 
 ```rust
-// treadmill-agent
-#[async_trait]
+// treadmill-agent (M2 2부에서 확정)
 pub trait Executor {
-    async fn run(&self, req: AgentRequest) -> Result<AgentOutcome, ExecError>;
+    fn run(&self, req: AgentRequest) -> Result<AgentOutcome, ExecError>;
 }
 
-// treadmill-forge
-#[async_trait]
+// treadmill-forge (M2 1부에서 확정)
 pub trait Forge {
-    async fn find_change(&self, head: &BranchName) -> Result<Option<Change>>;
-    async fn open_change(&self, spec: &ChangeSpec) -> Result<Change>;
-    async fn checks(&self, change: &ChangeId) -> Result<CheckSummary>;
-    async fn merge(&self, change: &ChangeId, method: MergeMethod) -> Result<MergeResult>;
-    async fn close(&self, change: &ChangeId, reason: &str) -> Result<()>;
-    async fn upsert_comment(&self, change: &ChangeId, marker: &str, body: &str) -> Result<()>;
-    async fn control_signals(&self) -> Result<ControlSignals>;   // 정지 라벨 등
+    fn kind(&self) -> &'static str;
+    fn find_change(&self, head: &str) -> Result<Option<Change>, ForgeError>;       // 탐침
+    fn open_change(&self, spec: &ChangeSpec) -> Result<Change, ForgeError>;
+    fn set_draft(&self, id: &ChangeId, draft: bool) -> Result<(), ForgeError>;
+    fn checks(&self, id: &ChangeId) -> Result<CheckSummary, ForgeError>;
+    fn merge(&self, id: &ChangeId, req: &MergeRequest) -> Result<MergeResult, ForgeError>;
+    fn close(&self, id: &ChangeId, reason: &str) -> Result<(), ForgeError>;
+    fn upsert_comment(&self, id: &ChangeId, marker: &str, body: &str) -> Result<(), ForgeError>;
+    fn control_signals(&self) -> Result<ControlSignals, ForgeError>;               // 정지 라벨 등
 }
 ```
 
-정확한 정의는 구현 PR에서 확정한다. 이 문서는 책임 범위만 고정한다.
+초안과 달라진 점은 셋이다.
+
+1. **동기 트레이트다.** 초안은 `async`였다. M2의 구현은 둘 다 자식 프로세스를 감독기로 돌리는 일이고 감독기는 동기다(8절). 지금 비동기로 감싸면 런타임 의존만 생긴다. 네트워크 입출력이 처음 들어오는 M3(`github` 포지)에서 다시 판단한다.
+2. **병합은 기대하는 커밋을 받는다.** `MergeRequest`에 게이트가 통과한 head 커밋(`expected_head`)과 병합 커밋 메시지가 들어간다. 포지는 그 커밋을 병합하거나 아무것도 병합하지 않는다. 병합 방식 인자는 뺐다. 방식은 squash 하나다([05](05-git-forge-merge.md) 5.4절).
+3. **엔진이 대응할 수 있는 거절은 오류가 아니라 값이다.** `MergeResult`는 `Merged`, `HeadMoved`, `Behind`, `NotMergeable` 넷이다. 오류(`ForgeError`)는 포지 자체나 포지까지의 길에 문제가 있을 때만 쓴다. 오류 뒤에는 병합됐는지 알 수 없으므로 탐침(`find_change`)으로 확인한다.
 
 ## 5. 한 이터레이션의 데이터 흐름
 
@@ -189,14 +198,19 @@ lock                                   # 실행 락(flock 대상)
 heartbeat.json                         # 생존 신호
 control/                               # 정지, 일시정지 요청
 runs/i000007/build/a02/                # 프로세스별 stdout, stderr, 사용량
-worktrees/i000007/                     # git 워크트리
+repo/                                  # 엔진 전용 bare 저장소. 원격 origin이 대상 레포를 가리킨다.
+worktrees/i000007/                     # git 워크트리. repo/에 매달린다.
+forge/                                 # local 포지의 기록(변경 하나에 파일 하나)
+tmp/                                   # git 출력과 커밋 메시지 임시 파일
 ```
+
+엔진은 사용자의 체크아웃에 워크트리를 매달지 않는다. 상태 디렉터리에 자기 저장소를 따로 두고 거기서 fetch, 커밋, 푸시를 한다. 사용자의 작업 트리, 인덱스, 훅, 로컬 설정과 섞이지 않고, 엔진이 죽어도 사용자의 저장소에 반쯤 만든 워크트리 등록이 남지 않는다([05](05-git-forge-merge.md) 2절).
 
 상태 디렉터리는 로컬 파일 시스템이어야 한다. NFS에서는 `flock`과 `fsync`의 보장이 약하다.
 
 ## 8. 동시성 모델
 
-- 네트워크 입출력(LLM 스트리밍, 포지 API)이 들어오는 층은 `tokio` 다중 스레드 런타임을 쓴다(M3, M5).
+- 네트워크 입출력(LLM 스트리밍, 포지 API)이 들어오는 층은 `tokio` 다중 스레드 런타임을 쓴다(M3, M5). 그 전까지는 런타임이 없다. M2의 `git`, `forge`(`local`), `agent`(명령형)는 모두 자식 프로세스를 감독기로 돌리는 동기 코드다.
 - **프로세스 감독(`treadmill-proc`)은 런타임 없이 스레드로 구현한다.** 초안은 여기도 `tokio`였지만 M1에서 바꿨다. 이유는 셋이다.
   1. 감독의 정확성은 "리더의 종료를 알아챈다, 그룹을 죽인다, 리더를 거둔다"의 **순서**에 달려 있다([03](03-loop-control.md) 3.1절). 런타임의 자식 프로세스 처리는 종료를 알아채는 즉시 거두므로 그 사이에 끼어들 수 없다. `waitid(WNOWAIT)`를 직접 불러야 한다.
   2. 감독 하나에 필요한 것은 돕는 스레드 셋(종료 대기, 출력 두 줄기)과 감시를 맡는 호출 스레드다. 동시에 도는 자식은 설정으로 제한되는 소수이므로 스레드 비용은 문제가 아니다.
@@ -217,7 +231,7 @@ worktrees/i000007/                     # git 워크트리
 | 비동기 런타임 | tokio(네트워크가 들어오는 M3, M5부터) | 스트리밍과 타이머, 동시 요청을 한 런타임으로 처리. 프로세스 감독은 스레드로 한다(8절). |
 | 시스템 호출 | rustix | `waitid`, 프로세스 그룹 신호, `poll`을 `unsafe` 없이 쓴다. 워크스페이스는 `unsafe_code = forbid`다. |
 | 시그널 | signal-hook | 핸들러에서 원자 플래그만 세운다. 나머지는 평범한 코드가 플래그를 읽는다. |
-| git 연동 | `git` CLI 호출 | 워크트리와 인증 동작이 사용자의 git과 같다. 라이브러리 바인딩의 빌드 의존을 피한다. 최소 git 버전은 M2에서 지원 배포판의 기본 git을 조사해 정하고 CI에서 확인한다. |
+| git 연동 | `git` CLI 호출 | 워크트리와 인증 동작이 사용자의 git과 같다. 라이브러리 바인딩의 빌드 의존을 피한다. 최소 git 버전은 2.34다([05](05-git-forge-merge.md) 8절). |
 | HTTP | reqwest + rustls | 시스템 OpenSSL 의존을 없애 정적 빌드를 쉽게 한다. |
 | 직렬화 | serde, serde_json, toml | 저널은 JSONL, 설정은 TOML. |
 | CLI | clap | 자동 완성과 man 페이지 생성. |
