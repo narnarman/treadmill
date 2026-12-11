@@ -88,12 +88,16 @@ pub(crate) enum Act {
     ChecksHang,
     /// The forge takes no more requests when the merge is first asked for.
     ForgeLimitedOnce,
+    /// The work is good and is merged. When the engine next looks at the
+    /// change, on its way into the following iteration, the forge takes no
+    /// more requests for a while.
+    ForgeLimitedBetween,
 }
 
 impl Act {
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 28] = [
+    pub(crate) const ORDINARY: [Self; 29] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -122,6 +126,7 @@ impl Act {
         Self::ChecksNeverReport,
         Self::ChecksHang,
         Self::ForgeLimitedOnce,
+        Self::ForgeLimitedBetween,
     ];
 }
 

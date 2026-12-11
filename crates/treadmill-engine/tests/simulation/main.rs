@@ -837,6 +837,81 @@ fn a_forge_that_takes_no_more_requests_is_left_alone_and_asked_again() {
     );
 }
 
+#[test]
+fn a_forge_out_of_requests_between_two_iterations_is_waited_for() {
+    // `around` fails on a tick that ends in an error, which is what a limit
+    // met between two iterations must not be.
+    let run = around(Act::ForgeLimitedBetween);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    // The wait is on record, so no tick asks the forge before its end.
+    let waits = waits(&run, 2, WAIT_RATE_LIMIT);
+    assert_eq!(waits.len(), 1, "{waits:?}\n{}", run.story(40));
+    let seconds = (waits[0].1.as_micros() - waits[0].0.as_micros()) / 1_000_000;
+    assert_eq!(
+        seconds,
+        i64::try_from(world::LIMITED_FOR.as_secs()).unwrap() + 5
+    );
+}
+
+#[test]
+fn a_forge_out_of_requests_during_a_review_is_left_alone_and_nothing_is_forgotten() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 1 {
+            Act::BuildDeletesTest
+        } else {
+            Act::Good
+        }
+    });
+    // The first look after the iteration finds the change open. The second,
+    // the one of the wait for a person, finds the forge out of requests.
+    run.sim.limit_look_after_the_end(1, 2);
+    let until = loop {
+        match run.tick().unwrap().end {
+            TickEnd::Waiting {
+                until: Some(until),
+                reason,
+            } if reason == WAIT_REVIEW => break until,
+            TickEnd::Waiting {
+                until: Some(until), ..
+            } => run.sim.wait_until(until),
+            TickEnd::IterationLimit => {}
+            other => panic!("{other:?}\n{}", run.story(30)),
+        }
+    };
+    assert_eq!(run.outcomes(), [IterationOutcome::Escalated]);
+    let seconds = (until.as_micros() - run.sim.now().as_micros()) / 1_000_000;
+    assert_eq!(
+        seconds,
+        i64::try_from(world::LIMITED_FOR.as_secs()).unwrap() + 5
+    );
+
+    // Whatever a timer does, a tick before that time asks nobody.
+    let (looks, recorded) = (run.sim.inner.borrow().forge_looks, run.ledger.recorded);
+    for _ in 0..3 {
+        run.sim.advance(Duration::from_secs(10));
+        let end = run.tick().unwrap().end;
+        assert!(
+            matches!(&end, TickEnd::Waiting { until: Some(same), reason }
+                if *same == until && reason == WAIT_REVIEW),
+            "{end:?}"
+        );
+    }
+    assert_eq!(run.sim.inner.borrow().forge_looks, looks);
+    assert_eq!(run.ledger.recorded, recorded);
+
+    // The person decides in the meantime. After that time the engine looks
+    // again, finds the decision and clears the change away as it would
+    // have without the limit.
+    run.sim.person_merges(1);
+    run.sim.wait_until(until);
+    assert_eq!(run.drive(2), End::Finished, "{}", run.story(40));
+    assert_eq!(
+        run.outcomes(),
+        [IterationOutcome::Escalated, IterationOutcome::Merged]
+    );
+    run.assert_tidy();
+}
+
 // ---------------------------------------------------------------------------
 // Dying everywhere
 // ---------------------------------------------------------------------------
@@ -923,6 +998,8 @@ die_everywhere! {
     dying_anywhere_while_checks_never_report_changes_nothing: ChecksNeverReport,
     dying_anywhere_while_a_check_hangs_changes_nothing: ChecksHang,
     dying_anywhere_while_the_forge_is_out_of_requests_changes_nothing: ForgeLimitedOnce,
+    dying_anywhere_while_the_forge_is_out_of_requests_between_iterations_changes_nothing:
+        ForgeLimitedBetween,
 }
 
 /// A small generator of numbers that depend on a seed and nothing else.

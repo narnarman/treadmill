@@ -219,6 +219,22 @@ impl Run<'_> {
         else {
             return flow;
         };
+        Flow::Wait {
+            until: Some(self.forge_limit_ends(retry_after, reset_at)),
+            reason: WAIT_RATE_LIMIT,
+            note: "the forge takes no more requests for now".to_owned(),
+        }
+    }
+
+    /// When a forge that takes no more requests is asked again: after the
+    /// time it named and a little more, after
+    /// [`DEFAULT_FORGE_LIMIT_WAIT`] when it named none, and within
+    /// [`MAX_RATE_LIMIT_WAIT`] whatever it named.
+    pub(crate) fn forge_limit_ends(
+        &self,
+        retry_after: Option<Duration>,
+        reset_at: Option<u64>,
+    ) -> Timestamp {
         let now = self.now();
         let latest = now
             .checked_add(MAX_RATE_LIMIT_WAIT)
@@ -231,16 +247,11 @@ impl Run<'_> {
                 .and_then(Timestamp::from_micros),
             (None, None) => None,
         };
-        let until = named
+        named
             .filter(|until| *until > now)
             .and_then(|until| until.checked_add(FORGE_LIMIT_SLACK))
             .or_else(|| now.checked_add(DEFAULT_FORGE_LIMIT_WAIT))
-            .map_or(latest, |until| until.min(latest));
-        Flow::Wait {
-            until: Some(until),
-            reason: WAIT_RATE_LIMIT,
-            note: "the forge takes no more requests for now".to_owned(),
-        }
+            .map_or(latest, |until| until.min(latest))
     }
 
     pub(crate) fn state(&self) -> &CampaignState {

@@ -407,6 +407,14 @@ pub(crate) struct Inner {
     checks_first_asked: BTreeMap<String, i64>,
     /// What the forge last said about the checks of a commit.
     pub(crate) checks_said: BTreeMap<Oid, CheckState>,
+    /// Looks at the change of an iteration that came after the iteration
+    /// was over, by iteration.
+    looks_after_the_end: BTreeMap<u64, u64>,
+    /// Which of those looks finds the forge out of requests, where a test
+    /// asked for one.
+    limited_looks: BTreeMap<u64, u64>,
+    /// How often the forge was asked for a change.
+    pub(crate) forge_looks: u64,
     /// Commits that exist on the remote only: the ones other people pushed
     /// and the ones the forge made by merging. The engine's repository gets
     /// them with a fetch of the base branch, and can do nothing with them
@@ -1334,6 +1342,39 @@ impl Sim {
         })
     }
 
+    /// A test's wish: the `nth` look at the change of `iter` that comes
+    /// after that iteration is over finds the forge out of requests.
+    pub(crate) fn limit_look_after_the_end(&self, iter: u64, nth: u64) {
+        self.inner.borrow_mut().limited_looks.insert(iter, nth);
+    }
+
+    /// The forge that takes no more requests at one of the looks the engine
+    /// takes at a change between two phases: on its way into the next
+    /// iteration, and while the change waits for a person.
+    fn limited_after_the_end(&self, head: &str) -> Result<(), ForgeError> {
+        let Some(iter) = iteration_of(head) else {
+            return Ok(());
+        };
+        let scripted = (self.act(iter) == Act::ForgeLimitedBetween).then_some(1);
+        let mut inner = self.inner.borrow_mut();
+        inner.forge_looks += 1;
+        // The iteration is over once its working tree is gone and its
+        // change exists.
+        if inner.worktrees.contains_key(&iter) || !inner.changes.contains_key(head) {
+            return Ok(());
+        }
+        let nth = scripted.or_else(|| inner.limited_looks.get(&iter).copied());
+        let looks = inner.looks_after_the_end.entry(iter).or_insert(0);
+        *looks += 1;
+        if Some(*looks) == nth {
+            return Err(ForgeError::RateLimited {
+                retry_after: Some(LIMITED_FOR),
+                reset_at: None,
+            });
+        }
+        Ok(())
+    }
+
     /// The forge that cannot be reached once, when the script of the
     /// iteration says so, and the person who puts the change on hold while
     /// the engine waits to try again.
@@ -1367,7 +1408,7 @@ impl Forges for Sim {
 /// How long the checks of [`Act::ChecksSlow`] run.
 pub(crate) const SLOW_CHECKS: Duration = Duration::from_secs(4 * 60);
 
-/// How long the forge of [`Act::ForgeLimitedOnce`] asks to be left alone.
+/// How long a forge that takes no more requests asks to be left alone.
 pub(crate) const LIMITED_FOR: Duration = Duration::from_secs(90);
 
 impl Forge for Sim {
@@ -1376,6 +1417,7 @@ impl Forge for Sim {
     }
 
     fn find_change(&self, head: &str) -> Result<Option<Change>, ForgeError> {
+        self.limited_after_the_end(head)?;
         self.look(|inner| {
             inner.refresh(head);
             Ok(inner.change(head))

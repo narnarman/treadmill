@@ -35,9 +35,10 @@ use std::time::Duration;
 use serde::Serialize;
 use treadmill_core::{
     Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    IdleReason, Phase, StepState, Timestamp, WAIT_ERROR, WAIT_REVIEW, decide, rest,
+    IdleReason, Phase, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVIEW, decide,
+    rest,
 };
-use treadmill_forge::{ChangeState, Forge};
+use treadmill_forge::{ChangeState, Forge, ForgeError};
 use treadmill_git::Oid;
 use treadmill_proc::Cancel;
 
@@ -183,6 +184,14 @@ fn known_secrets(config: &Config, host: &dyn Host) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// What a look at the forge between two phases came to.
+enum Asked<T> {
+    /// The forge answered.
+    Answer(T),
+    /// The forge takes no more requests before this time.
+    LimitedUntil(Timestamp),
+}
+
 impl Run<'_> {
     fn work(&mut self) -> Result<TickEnd, EngineError> {
         loop {
@@ -195,7 +204,22 @@ impl Run<'_> {
             match rest(self.state(), self.now()) {
                 Some(Action::Idle { reason }) => return Ok(TickEnd::Idle { reason }),
                 Some(Action::ClearWait) => {
-                    self.record(&Event::WaitCleared {})?;
+                    let for_a_person = self
+                        .state()
+                        .wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.reason == WAIT_REVIEW);
+                    if for_a_person {
+                        // The campaign still waits for a person. What ran
+                        // out is the time the forge asked to be left alone
+                        // for, so the look at the change is due again.
+                        self.record(&Event::WaitSet {
+                            until: None,
+                            reason: WAIT_REVIEW.to_owned(),
+                        })?;
+                    } else {
+                        self.record(&Event::WaitCleared {})?;
+                    }
                     // Time has passed; the base branch may have moved.
                     self.loaded = None;
                     continue;
@@ -208,14 +232,26 @@ impl Run<'_> {
                     if self.loaded.is_none() {
                         self.loaded = Some(self.load()?);
                     }
-                    if !self.review_is_over()? {
-                        return Ok(TickEnd::Waiting {
-                            until: None,
+                    match self.unless_limited(self.review_is_over())? {
+                        Asked::Answer(true) => {
+                            self.record(&Event::WaitCleared {})?;
+                            self.loaded = None;
+                        }
+                        Asked::Answer(false) => {
+                            return Ok(TickEnd::Waiting {
+                                until: None,
+                                reason,
+                            });
+                        }
+                        // The wait is for the person still, and it now says
+                        // when the forge may be asked again. A wait for the
+                        // limit alone would forget that there is a change
+                        // to clear away once the person has decided.
+                        Asked::LimitedUntil(until) => self.record(&Event::WaitSet {
+                            until: Some(until),
                             reason,
-                        });
+                        })?,
                     }
-                    self.record(&Event::WaitCleared {})?;
-                    self.loaded = None;
                     continue;
                 }
                 Some(Action::Wait { until, reason }) => {
@@ -250,13 +286,20 @@ impl Run<'_> {
                 // `rest` has the first word on these at the top of the loop.
                 Action::Idle { .. } | Action::Wait { .. } | Action::ClearWait => {}
                 Action::StartIteration { iter } => {
-                    if self.previous_change_is_open(*iter)? {
-                        self.record(&Event::WaitSet {
+                    match self.unless_limited(self.previous_change_is_open(*iter))? {
+                        Asked::Answer(true) => self.record(&Event::WaitSet {
                             until: None,
                             reason: WAIT_REVIEW.to_owned(),
-                        })?;
-                    } else {
-                        self.record(&Event::IterationStarted { iter: *iter })?;
+                        })?,
+                        Asked::Answer(false) => {
+                            self.record(&Event::IterationStarted { iter: *iter })?;
+                        }
+                        // The top of the loop finds the wait and ends the
+                        // tick; the iteration starts after it.
+                        Asked::LimitedUntil(until) => self.record(&Event::WaitSet {
+                            until: Some(until),
+                            reason: WAIT_RATE_LIMIT.to_owned(),
+                        })?,
                     }
                 }
                 Action::StartPhase { iter, phase } | Action::ResumePhase { iter, phase, .. } => {
@@ -371,6 +414,23 @@ impl Run<'_> {
                     TickEnd::Interrupted
                 }))
             }
+        }
+    }
+
+    /// Tells a forge that takes no more requests from every other way a look
+    /// at the forge between two phases can go. A limit is not a failure of
+    /// the tick: the caller puts it on record as a wait, so that a tick a
+    /// timer starts does not ask again before the forge said it may.
+    fn unless_limited<T>(&self, asked: Result<T, EngineError>) -> Result<Asked<T>, EngineError> {
+        match asked {
+            Ok(answer) => Ok(Asked::Answer(answer)),
+            Err(EngineError::Forge(ForgeError::RateLimited {
+                retry_after,
+                reset_at,
+            })) => Ok(Asked::LimitedUntil(
+                self.forge_limit_ends(retry_after, reset_at),
+            )),
+            Err(other) => Err(other),
         }
     }
 

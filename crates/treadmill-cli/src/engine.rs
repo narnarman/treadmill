@@ -402,6 +402,18 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
         TickEnd::Waiting {
             until: Some(until),
             reason,
+        } if reason == WAIT_REVIEW => {
+            let iter = state.next_iter.saturating_sub(1);
+            format!(
+                "waiting for a person to decide the change of iteration {iter} (branch {}); the \
+                 forge takes no more requests for now, and the next look at the change is due \
+                 at {until}",
+                names::branch(iter)
+            )
+        }
+        TickEnd::Waiting {
+            until: Some(until),
+            reason,
         } => format!("waiting until {until} ({reason})"),
         TickEnd::Waiting {
             until: None,
@@ -1017,6 +1029,42 @@ mod tests {
             repository(file.to_str().unwrap()),
             Err(CliError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn a_wait_says_what_it_is_for() {
+        let state = CampaignState {
+            next_iter: 4,
+            ..CampaignState::default()
+        };
+        let until = Timestamp::from_micros(1_800_000_000_000_000).unwrap();
+        let waiting = |until: Option<Timestamp>, reason: &str| {
+            describe_end(
+                &TickEnd::Waiting {
+                    until,
+                    reason: reason.to_owned(),
+                },
+                &state,
+            )
+        };
+        assert_eq!(
+            waiting(None, WAIT_REVIEW),
+            "waiting for a person to decide the change of iteration 3 (branch \
+             treadmill/i000003): merge it into the base branch, or delete the branch to turn it \
+             down"
+        );
+        // The forge asked to be left alone while a change waits for a
+        // person: what the campaign waits for is still the person.
+        assert_eq!(
+            waiting(Some(until), WAIT_REVIEW),
+            "waiting for a person to decide the change of iteration 3 (branch \
+             treadmill/i000003); the forge takes no more requests for now, and the next look at \
+             the change is due at 2027-01-15T08:00:00.000000Z"
+        );
+        assert_eq!(
+            waiting(Some(until), "rate_limit"),
+            "waiting until 2027-01-15T08:00:00.000000Z (rate_limit)"
+        );
     }
 
     #[test]
