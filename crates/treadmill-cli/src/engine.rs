@@ -13,21 +13,27 @@ use serde_json::json;
 use treadmill_core::{
     CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, DependencyPolicy, Event,
     ForgeConfig, GithubConfig, IdleReason, MergeMode, Source, Timestamp, WAIT_CHECKS, WAIT_REVERT,
-    WAIT_REVIEW, parse_duration,
+    WAIT_REVIEW, address_holds_credential, is_valid_mirror_branch, parse_duration,
 };
+use treadmill_engine::mirror::{MirrorError, Mirrored};
 use treadmill_engine::ports::{
-    Forges, PortError, RecordError, StopAction, StopRequest, Workspace as _,
+    Forges, JournalMirror as _, MirrorState, PortError, RecordError, StopAction, StopRequest,
+    Workspace as _,
 };
-use treadmill_engine::world::{FORGE_DIR, GitWorkspace, ProcessRunner, SCRATCH_DIR, SystemHost};
+use treadmill_engine::world::{
+    FORGE_DIR, GitMirror, GitWorkspace, ProcessRunner, REPO_DIR, SCRATCH_DIR, SystemHost,
+    mirror_error,
+};
 use treadmill_engine::{
     EngineError, TickEnd, TickOptions, TickReport, World, control, names, read_configuration,
 };
 use treadmill_forge::http::{CurlOptions, CurlTransport, NETWORK_ENVIRONMENT, Secret};
 use treadmill_forge::{Forge, GithubForge, GithubOptions, LocalForge};
 use treadmill_git::{Credential, Git, Options as GitOptions, is_valid_branch_name};
+use treadmill_ledger::RunLock;
 use treadmill_proc::Cancel;
 
-use crate::campaign::{AnchorPolicy, Campaign, Layout};
+use crate::campaign::{AnchorPolicy, Campaign, Layout, replay_into};
 use crate::cli::TickArgs;
 use crate::commands::{Io, check_name, describe_halt, plural, report_open_notes};
 use crate::error::CliError;
@@ -53,6 +59,16 @@ pub(crate) fn repository(text: &str) -> Result<String, CliError> {
         return Err(CliError::Usage(
             "--repo must not contain control characters".to_owned(),
         ));
+    }
+    // An address is written down as it is: in the journal, in the engine's
+    // repository, in messages. A credential has no place in it, and the
+    // refusal does not repeat the address for the same reason.
+    if address_holds_credential(text) {
+        return Err(CliError::Usage(format!(
+            "--repo: the address carries a user name or a password of its own. Give it without, \
+             and put the token for an https remote into the environment variable \
+             {DEFAULT_FORGE_TOKEN_ENV}"
+        )));
     }
     // `https://host/x`, `ssh://host/x`, and the short form `user@host:x`.
     let before_slash = text.split('/').next().unwrap_or(text);
@@ -243,12 +259,28 @@ impl Forges for CliForges {
     }
 }
 
+/// Git as the engine runs it for the repository at `remote`, with its
+/// short-lived files below the state directory `root`.
+fn engine_git(root: &Path, remote: &str, cancel: Cancel) -> Arc<Git> {
+    let mut options = GitOptions::new(root.join(SCRATCH_DIR));
+    // How this machine reaches the network, and the agent that holds its
+    // ssh keys.
+    options.env_allow = NETWORK_ENVIRONMENT
+        .iter()
+        .chain(&["SSH_AUTH_SOCK", "GIT_SSL_CAINFO"])
+        .map(|name| (*name).to_owned())
+        .collect();
+    options.credential = git_credential(remote);
+    Arc::new(Git::new(options, cancel))
+}
+
 /// The real world of one campaign: its repository, its forges, its machine.
 struct Parts {
     source: Source,
     git: Arc<Git>,
     workspace: GitWorkspace,
     forges: CliForges,
+    mirror: GitMirror,
     host: SystemHost,
 }
 
@@ -261,17 +293,14 @@ impl Parts {
             .ok_or_else(|| CliError::NotAllowed(NOT_ATTACHED.to_owned()))?;
         let root = layout.root();
         let scratch = root.join(SCRATCH_DIR);
-        let mut options = GitOptions::new(&scratch);
-        // How this machine reaches the network, and the agent that holds
-        // its ssh keys.
-        options.env_allow = NETWORK_ENVIRONMENT
-            .iter()
-            .chain(&["SSH_AUTH_SOCK", "GIT_SSL_CAINFO"])
-            .map(|name| (*name).to_owned())
-            .collect();
-        options.credential = git_credential(&source.repo);
-        let git = Arc::new(Git::new(options, cancel.clone()));
+        let git = engine_git(root, &source.repo, cancel.clone());
         let workspace = GitWorkspace::in_state_dir(Arc::clone(&git), root, source.base.clone());
+        let mirror = GitMirror::new(
+            Arc::clone(&git),
+            workspace.repo(),
+            layout.ledger_dir(),
+            &scratch,
+        );
         let local = LocalForge::new(
             Arc::clone(&git),
             workspace.repo(),
@@ -289,6 +318,7 @@ impl Parts {
             source,
             git,
             workspace,
+            mirror,
             host: SystemHost::new(root),
         })
     }
@@ -523,6 +553,7 @@ pub(crate) fn tick(
                 workspace: &parts.workspace,
                 runner: &ProcessRunner,
                 forges: &parts.forges,
+                mirror: &parts.mirror,
                 cancel: &cancel,
             },
             &TickOptions {
@@ -533,6 +564,10 @@ pub(crate) fn tick(
     };
     let report = result.map_err(from_engine)?;
     show_tick(&report, campaign.state(), args.json, io)?;
+    // Said on standard error either way: a timer's log keeps it.
+    for warning in &report.warnings {
+        io.note(format_args!("warning: {warning}"));
+    }
 
     if let Some(trouble) = report.trouble {
         return Err(CliError::Trouble(trouble));
@@ -561,6 +596,7 @@ fn show_tick(
             "iterations": report.iterations,
             "records": report.records,
             "trouble": report.trouble,
+            "warnings": report.warnings,
             "status": state.status,
             "totals": state.totals,
             "next_iteration": state.next_iter,
@@ -572,6 +608,219 @@ fn show_tick(
         plural(report.records, "record", "records"),
     ))?;
     io.say(format_args!("now:  {}", describe_end(&report.end, state)))
+}
+
+// ---------------------------------------------------------------------------
+// ledger restore
+// ---------------------------------------------------------------------------
+
+/// The reason of the pause a restored campaign is left in.
+const RESTORED_PAUSE: &str = "restored from the copy of the journal; resume when the engine that \
+                              wrote the copy is stopped for good";
+
+/// What the copy of the journal does not hold, and a restore therefore
+/// does not bring back.
+const NOT_RESTORED: &str = "not restored, because the copy holds the journal and nothing else: \
+                            working trees, the output of earlier runs, measurements, and the \
+                            change records of the local forge";
+
+/// What a failure to read the journal back means on the command line.
+fn restore_error(error: &MirrorError) -> CliError {
+    match error {
+        MirrorError::NoMirror(_)
+        | MirrorError::NotAJournal { .. }
+        | MirrorError::Refused { .. }
+        | MirrorError::Occupied(_) => CliError::NotAllowed(error.to_string()),
+        other => CliError::World(mirror_error(other).message),
+    }
+}
+
+/// Whether the journal in `staged` is one this command puts in place: a
+/// campaign, the one that was asked for, at rest between two iterations.
+fn acceptable(staged: &Path, expected: Option<&str>) -> Result<(), String> {
+    let mut state = CampaignState::new();
+    treadmill_ledger::scan(staged, replay_into(&mut state)).map_err(|error| error.to_string())?;
+    let Some(info) = &state.campaign else {
+        return Err("it holds no campaign".to_owned());
+    };
+    if let Some(expected) = expected
+        && info.name != expected
+    {
+        return Err(format!(
+            "it is the journal of the campaign {:?}, not of {expected:?}",
+            info.name
+        ));
+    }
+    if info.source.is_none() {
+        return Err("its campaign was never attached to a repository".to_owned());
+    }
+    if let Some(open) = &state.current {
+        // The engine copies its journal between two iterations only.
+        return Err(format!(
+            "it ends in the middle of iteration {}, and the working tree of that iteration is \
+             not in the copy",
+            open.iter
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn restore(
+    layout: &Layout,
+    expected: Option<&str>,
+    repo: &str,
+    branch: &str,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let repo = repository(repo)?;
+    let branch = branch.trim();
+    if !is_valid_mirror_branch(branch) {
+        return Err(CliError::Usage(format!(
+            "--branch: {branch:?} is not a branch a journal is copied to; such a branch is \
+             below treadmill/ and is not the branch of an iteration"
+        )));
+    }
+    let root = layout.root();
+    let ledger_dir = layout.ledger_dir();
+    let occupied = || {
+        CliError::NotAllowed(format!(
+            "{} already holds a campaign's ledger; a journal is restored into a state \
+             directory that has none",
+            root.display()
+        ))
+    };
+    // Asked before the remote is: this is the mistake that is made most.
+    if std::fs::read_dir(&ledger_dir).is_ok_and(|mut entries| entries.next().is_some()) {
+        return Err(occupied());
+    }
+    std::fs::create_dir_all(root)
+        .map_err(CliError::io(format!("cannot create {}", root.display())))?;
+    let lock = RunLock::try_acquire(root)
+        .map_err(CliError::io(format!("cannot lock {}", root.display())))?
+        .ok_or_else(|| CliError::Busy {
+            dir: root.to_owned(),
+            holder: RunLock::holder_hint(root),
+        })?;
+
+    let cancel = cancel_on_termination()?;
+    let git = engine_git(root, &repo, cancel);
+    git.check_version()
+        .map_err(|error| CliError::Usage(PortError::from_error(&error).message))?;
+    let engine_repo = root.join(REPO_DIR);
+    git.ensure_repository(&engine_repo, names::REMOTE, &repo)
+        .map_err(|error| world_error(&error))?;
+    let mirror = GitMirror::new(
+        Arc::clone(&git),
+        &engine_repo,
+        &ledger_dir,
+        root.join(SCRATCH_DIR),
+    );
+    let restored = mirror
+        .on(branch, &[])
+        .restore(|staged| acceptable(staged, expected))
+        .map_err(|error| match error {
+            MirrorError::Occupied(_) => occupied(),
+            other => restore_error(&other),
+        })?;
+    // The campaign is opened as every command opens it, lock and all.
+    drop(lock);
+
+    let (mut campaign, notes) = Campaign::open(layout, now, false, AnchorPolicy::Enforce)?;
+    report_open_notes(&notes, io);
+    let Some((name, source)) = campaign
+        .state()
+        .campaign
+        .as_ref()
+        .and_then(|info| Some((info.name.clone(), info.source.clone()?)))
+    else {
+        return Err(CliError::Internal(
+            "the restored journal holds no attached campaign".to_owned(),
+        ));
+    };
+    let head_seq = restored.head.map_or(0, |head| head.seq);
+    campaign.record(
+        now,
+        &Event::LedgerRestored {
+            branch: branch.to_owned(),
+            commit: restored.commit.to_string(),
+            head_seq,
+        },
+    )?;
+    io.say(format_args!(
+        "restored campaign {name} into {} from the branch {branch} of {repo}: {}, up to record \
+         {head_seq} (commit {} of that branch)",
+        root.display(),
+        plural(restored.records, "record", "records"),
+        restored.commit.short(12)
+    ))?;
+
+    // The campaign works on the repository it was restored from, under
+    // whatever address this machine has for it.
+    if source.repo != repo {
+        campaign.record(
+            now,
+            &Event::CampaignAttached {
+                repo: repo.clone(),
+                base: source.base.clone(),
+            },
+        )?;
+        io.say(format_args!(
+            "attached to {repo}, branch {} (was {})",
+            source.base, source.repo
+        ))?;
+    }
+    // Nothing starts before a person has said that the other engine is
+    // gone.
+    if matches!(campaign.state().status, CampaignStatus::Active) {
+        campaign.record(
+            now,
+            &Event::CampaignPaused {
+                reason: RESTORED_PAUSE.to_owned(),
+            },
+        )?;
+    }
+
+    // The copy moves on with the records just made. An engine that still
+    // works from the old state directory finds a copy that is not its
+    // journal's any more, and halts.
+    let after = match mirror.on(branch, &[]).publish() {
+        Ok(Mirrored::Published { head_seq, .. } | Mirrored::UpToDate { head_seq }) => io.say(
+            format_args!("the branch {branch} now ends at record {head_seq}, written from here"),
+        ),
+        Ok(Mirrored::Diverged { detail }) => Err(CliError::NotAllowed(format!(
+            "the journal was restored, and in the meantime {detail}. The engine that writes \
+             that branch is still at work. Stop it, remove {} and restore again",
+            root.display()
+        ))),
+        Err(error) => {
+            io.note(format_args!(
+                "warning: the restored journal could not be pushed to the branch {branch}: {}. \
+                 The first tick after `treadmill resume` tries again",
+                mirror_error(&error).message
+            ));
+            Ok(())
+        }
+    };
+    after?;
+
+    io.say(format_args!("{NOT_RESTORED}"))?;
+    match &campaign.state().status {
+        CampaignStatus::Paused { reason, .. } if reason == RESTORED_PAUSE => io.say(format_args!(
+            "the campaign is paused. Make sure the engine that wrote the copy is stopped for \
+             good, then run `treadmill resume`"
+        )),
+        CampaignStatus::Paused { reason, .. } => io.say(format_args!(
+            "the campaign is paused, as it was when the copy was made ({reason}); `treadmill \
+             resume` lets it continue"
+        )),
+        CampaignStatus::Halted { reason, .. } => io.say(format_args!(
+            "the campaign is halted, as it was when the copy was made ({}); `treadmill resume` \
+             lets it continue",
+            describe_halt(reason)
+        )),
+        CampaignStatus::Active => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -752,9 +1001,10 @@ pub(crate) fn doctor(
         );
     }
 
+    let head_seq = campaign.head().map_or(0, |head| head.seq);
     match Parts::new(layout, state, Cancel::new()) {
         Err(error) => findings.add("repository", Level::Fail, error.to_string()),
-        Ok(parts) => check_world(&parts, state, &mut findings),
+        Ok(parts) => check_world(&parts, state, head_seq, &mut findings),
     }
 
     let (failed, warned) = (findings.count(Level::Fail), findings.count(Level::Warn));
@@ -806,7 +1056,7 @@ pub(crate) fn doctor(
     Ok(())
 }
 
-fn check_world(parts: &Parts, state: &CampaignState, findings: &mut Findings) {
+fn check_world(parts: &Parts, state: &CampaignState, head_seq: u64, findings: &mut Findings) {
     match parts.git.check_version() {
         Ok(version) => findings.add("git", Level::Ok, format!("version {version}")),
         Err(error) => {
@@ -877,9 +1127,61 @@ fn check_world(parts: &Parts, state: &CampaignState, findings: &mut Findings) {
             );
             check_configuration(&config, findings);
             check_forge(parts, &config, findings);
+            check_mirror(parts, &config, head_seq, findings);
         }
         Err(EngineError::Config(text)) => findings.add("config", Level::Fail, text),
         Err(error) => findings.add("repository", Level::Fail, from_engine(error).to_string()),
+    }
+}
+
+/// How the copy of the journal at the remote stands. Nothing is pushed:
+/// `doctor` only looks.
+fn check_mirror(parts: &Parts, config: &Config, head_seq: u64, findings: &mut Findings) {
+    let Some(branch) = &config.ledger.mirror_branch else {
+        findings.add(
+            "mirror",
+            Level::Ok,
+            "none: the journal is in this state directory only. [ledger] mirror = \"branch\" \
+             keeps a copy of it at the remote",
+        );
+        return;
+    };
+    match parts.mirror.look(branch) {
+        Ok(MirrorState::Follows { head_seq: copied }) if copied == head_seq => findings.add(
+            "mirror",
+            Level::Ok,
+            format!("the branch {branch} holds all {head_seq} records of the journal"),
+        ),
+        Ok(MirrorState::Follows { head_seq: 0 }) => findings.add(
+            "mirror",
+            Level::Ok,
+            format!(
+                "the branch {branch} does not exist yet; the next tick that finds no iteration \
+                 open makes it"
+            ),
+        ),
+        Ok(MirrorState::Follows { head_seq: copied }) => findings.add(
+            "mirror",
+            Level::Ok,
+            format!(
+                "the branch {branch} holds the journal up to record {copied} of {head_seq}; it \
+                 moves on when no iteration is open"
+            ),
+        ),
+        Ok(MirrorState::Diverged { detail }) => findings.add(
+            "mirror",
+            Level::Fail,
+            format!("{detail}.\nA tick halts the campaign over this and starts nothing"),
+        ),
+        Err(error) => findings.add(
+            "mirror",
+            Level::Warn,
+            format!(
+                "the branch {branch} cannot be looked at: {}. A tick goes on without the copy \
+                 and says so",
+                error.message
+            ),
+        ),
     }
 }
 
@@ -1076,6 +1378,21 @@ mod tests {
             repository(file.to_str().unwrap()),
             Err(CliError::Usage(_))
         ));
+
+        // An address with a credential of its own is not taken, and the
+        // refusal does not repeat it. Put together here: no file of this
+        // repository holds such an address.
+        let password = ["correct-horse", "-battery-staple"].concat();
+        for bad in [
+            format!("https://builder:{password}@example.org/team/project.git"),
+            format!("https://{password}@example.org/team/project.git"),
+            format!("ssh://builder:{password}@example.org/project.git"),
+        ] {
+            match repository(&bad) {
+                Err(CliError::Usage(message)) => assert!(!message.contains(&password)),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

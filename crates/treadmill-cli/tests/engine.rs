@@ -2621,3 +2621,470 @@ fn a_token_that_is_missing_or_wrong_stops_everything_before_any_work() {
     assert!(bench.events("iteration.started").is_empty());
     assert_eq!(bench.calls_of_any_agent(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// The copy of the journal
+// ---------------------------------------------------------------------------
+
+/// The branch a campaign keeps the copy of its journal on.
+const MIRROR: &str = "treadmill/ledger";
+
+/// The variable that says where the campaign's state is.
+const STATE_DIR: &str = "TREADMILL_STATE_DIR";
+
+/// A campaign that keeps a copy of its journal at the remote.
+fn mirrored_cast() -> Cast {
+    Cast {
+        merge: "[merge]\nmode = \"auto\"\n\n[ledger]\nmirror = \"branch\"\n",
+        ..Cast::all("good")
+    }
+}
+
+/// The records a branch of the remote holds, read with plain git.
+fn records_on(bench: &Bench, branch: &str) -> Vec<Value> {
+    bench
+        .lines(&bench.remote(), &["ls-tree", "--name-only", branch])
+        .iter()
+        .flat_map(|name| {
+            bench
+                .git(&bench.remote(), &["show", &format!("{branch}:{name}")])
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<Value>>()
+        })
+        .collect()
+}
+
+/// The machine of the bench is lost: its state directory is put aside, and
+/// the place where it was is empty. Returns where it went.
+fn lose_the_state(bench: &Bench) -> String {
+    let aside = bench.path("state-of-the-lost-machine");
+    fs::rename(bench.state(), &aside).unwrap();
+    aside.into_os_string().into_string().unwrap()
+}
+
+#[test]
+fn a_campaign_that_lost_its_state_directory_goes_on_from_the_copy_of_its_journal() {
+    let bench = Bench::new(&mirrored_cast());
+    bench.tick_until(2);
+    let remote = bench.remote();
+    let repo = remote.to_str().unwrap();
+
+    // The copy is the journal, record for record.
+    let lost = bench.records();
+    assert_eq!(records_on(&bench, MIRROR), lost);
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.contains(&format!(
+            "ok    mirror      the branch {MIRROR} holds all {} records of the journal",
+            lost.len()
+        )),
+        "{doctor}"
+    );
+
+    let old = lose_the_state(&bench);
+    assert_eq!(bench.run(&["status"]).code, NOT_ALLOWED);
+
+    let restore = bench.ok(&["ledger", "restore", "--campaign", "demo", "--repo", repo]);
+    assert!(
+        restore.stdout.contains("restored campaign demo into ")
+            && restore.stdout.contains(&format!(
+                "{} records, up to record {}",
+                lost.len(),
+                lost.len()
+            )),
+        "{}",
+        restore.stdout
+    );
+    assert!(
+        restore.stdout.contains("the campaign is paused"),
+        "{}",
+        restore.stdout
+    );
+    assert!(
+        restore.stdout.contains("not restored"),
+        "{}",
+        restore.stdout
+    );
+    assert_eq!(restore.stderr, "");
+
+    // The journal is the one that was lost, and two records say what was
+    // done with it. The copy has them already.
+    let records = bench.records();
+    assert_eq!(records[..lost.len()], lost[..]);
+    let added: Vec<&str> = records[lost.len()..]
+        .iter()
+        .map(|record| record["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(added, ["ledger.restored", "campaign.paused"]);
+    let restored = &bench.events("ledger.restored")[0];
+    assert_eq!(restored["branch"], MIRROR);
+    assert_eq!(restored["head_seq"], lost.len());
+    bench.ok(&["ledger", "verify"]);
+    assert_eq!(records_on(&bench, MIRROR), records);
+
+    // Nothing starts before a person has said so.
+    let tick = bench.ok(&["tick", "--max-iterations", "1"]);
+    assert!(tick.stdout.contains("paused"), "{}", tick.stdout);
+    assert_eq!(bench.totals()["iterations"], 2);
+
+    bench.ok(&["resume"]);
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged", "merged", "merged"]);
+    assert!(bench.on_base("src/task-000003.txt").is_some());
+    assert_eq!(records_on(&bench, MIRROR), bench.records());
+
+    // The machine that was thought lost comes back, and its timer ticks.
+    // It halts before it starts anything, and it leaves the remote alone.
+    let main = bench.git(&remote, &["rev-parse", "main"]);
+    let copy = bench.git(&remote, &["rev-parse", MIRROR]);
+    let tick = bench.run_with(&[(STATE_DIR, &old)], &["tick", "--max-iterations", "1"]);
+    assert_eq!(tick.code, HALTED, "{}\n{}", tick.stdout, tick.stderr);
+    assert!(
+        tick.stderr.contains("is not a copy of this journal")
+            && tick.stderr.contains("another state directory"),
+        "{}",
+        tick.stderr
+    );
+    assert_eq!(bench.git(&remote, &["rev-parse", "main"]), main);
+    assert_eq!(bench.git(&remote, &["rev-parse", MIRROR]), copy);
+    let status: Value = serde_json::from_str(
+        &bench
+            .run_with(&[(STATE_DIR, &old)], &["status", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(status["state"]["status"]["state"], "halted");
+    assert_eq!(status["state"]["totals"]["iterations"], 2);
+    assert!(status["state"]["current"].is_null());
+
+    // The doctor says the same there, and changes nothing.
+    let doctor = bench.run_with(&[(STATE_DIR, &old)], &["doctor"]);
+    assert_eq!(doctor.code, FAILURE, "{}", doctor.stdout);
+    assert!(
+        doctor.stdout.contains("FAIL  mirror") && doctor.stdout.contains("A tick halts"),
+        "{}",
+        doctor.stdout
+    );
+    assert_eq!(bench.git(&remote, &["rev-parse", MIRROR]), copy);
+}
+
+#[test]
+fn a_journal_is_restored_only_into_an_empty_place_and_only_from_a_copy_of_the_campaign() {
+    let bench = Bench::new(&mirrored_cast());
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    let remote = bench.remote();
+    let repo = remote.to_str().unwrap();
+
+    // Where a campaign is, nothing is restored.
+    let before = bench.records();
+    let run = bench.run(&["ledger", "restore", "--repo", repo]);
+    assert_eq!(run.code, NOT_ALLOWED, "{}", run.stderr);
+    assert!(
+        run.stderr.contains("already holds a campaign's ledger"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(bench.records(), before);
+
+    let elsewhere = bench.path("elsewhere");
+    let there = [(STATE_DIR, elsewhere.to_str().unwrap())];
+    let nothing_is_there = || !elsewhere.join("ledger").exists();
+
+    // A branch that cannot be one of copies.
+    for branch in ["main", "treadmill/i000001", "backup"] {
+        let run = bench.run_with(
+            &there,
+            &["ledger", "restore", "--repo", repo, "--branch", branch],
+        );
+        assert_eq!(run.code, USAGE, "{branch}: {}", run.stderr);
+        assert!(run.stderr.contains("--branch"), "{branch}: {}", run.stderr);
+        assert!(!elsewhere.exists(), "{branch}");
+    }
+    // A branch that is not there.
+    let run = bench.run_with(
+        &there,
+        &[
+            "ledger",
+            "restore",
+            "--repo",
+            repo,
+            "--branch",
+            "treadmill/other",
+        ],
+    );
+    assert_eq!(run.code, NOT_ALLOWED, "{}", run.stderr);
+    assert!(
+        run.stderr.contains("no branch treadmill/other"),
+        "{}",
+        run.stderr
+    );
+    assert!(nothing_is_there());
+    // The copy of another campaign than the one that was asked for.
+    let run = bench.run_with(
+        &there,
+        &["ledger", "restore", "--campaign", "other", "--repo", repo],
+    );
+    assert_eq!(run.code, NOT_ALLOWED, "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("it is the journal of the campaign \"demo\", not of \"other\""),
+        "{}",
+        run.stderr
+    );
+    assert!(nothing_is_there());
+    // A repository that is not there.
+    let run = bench.run_with(
+        &there,
+        &["ledger", "restore", "--repo", "no-such-directory"],
+    );
+    assert_eq!(run.code, USAGE, "{}", run.stderr);
+    assert!(nothing_is_there());
+
+    // None of that is in the way of the restore that is right. A second
+    // one finds the place taken.
+    let run = bench.run_with(&there, &["ledger", "restore", "--repo", repo]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    let run = bench.run_with(&there, &["ledger", "restore", "--repo", repo]);
+    assert_eq!(run.code, NOT_ALLOWED, "{}", run.stderr);
+}
+
+#[test]
+fn a_copy_that_cannot_be_pushed_is_a_warning_and_the_work_goes_on() {
+    let bench = Bench::new(&mirrored_cast());
+    let remote = bench.remote();
+    // A branch below the name of the copy: while it is there, git cannot
+    // make the branch of the copy.
+    let in_the_way = format!("refs/heads/{MIRROR}/in-the-way");
+    let main = bench.git(&remote, &["rev-parse", "main"]);
+    bench.git(&remote, &["update-ref", &in_the_way, &main]);
+
+    let tick = bench.ok(&["tick", "--max-iterations", "1", "--json"]);
+    let report: Value = serde_json::from_str(&tick.stdout).unwrap();
+    assert_eq!(report["iterations"], 1);
+    assert_eq!(report["trouble"], Value::Null);
+    // Said once, however often the tick tried.
+    let warnings = report["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.contains(&format!(
+            "the journal could not be copied to the branch {MIRROR}"
+        )),
+        "{warning}"
+    );
+    assert!(
+        tick.stderr
+            .contains("treadmill: warning: the journal could not be copied"),
+        "{}",
+        tick.stderr
+    );
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert!(!bench.remote_branches().contains(&MIRROR.to_owned()));
+
+    // The branch can be made again: the next tick brings the whole journal
+    // there before it starts anything, and has nothing to complain about.
+    bench.git(&remote, &["update-ref", "-d", &in_the_way]);
+    let tick = bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(tick.stderr, "");
+    assert_eq!(bench.outcomes(), ["merged", "merged"]);
+    assert_eq!(records_on(&bench, MIRROR), bench.records());
+}
+
+#[test]
+fn a_journal_that_holds_a_credential_is_not_copied_past_it_and_the_work_goes_on() {
+    let bench = Bench::new(&mirrored_cast());
+    bench.tick_until(1);
+    let copied = bench.records();
+    assert_eq!(records_on(&bench, MIRROR), copied);
+    let copy_at = bench.git(&bench.remote(), &["rev-parse", MIRROR]);
+
+    // A journal from before the engine looked at what it records: a record
+    // in it repeats a token. Written with the journal's own code, as that
+    // engine would have written it; put together here, like every text of
+    // this kind in the tests.
+    let token = format!("{}{}", ["gh", "p_"].concat(), "j".repeat(36));
+    {
+        let (mut journal, _) = treadmill_ledger::Journal::open(
+            &bench.state().join("ledger"),
+            treadmill_ledger::Options::default(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let now = Timestamp::try_from(std::time::SystemTime::now()).unwrap();
+        journal
+            .append(
+                &now.to_rfc3339(),
+                "campaign.paused",
+                &json!({"reason": format!("the forge turned {token} down")}),
+            )
+            .unwrap();
+    }
+    let record = copied.len() + 1;
+    bench.ok(&["resume"]);
+
+    // The tick says which record it is and by which rule, pushes nothing,
+    // and does its work.
+    let tick = bench.ok(&["tick", "--max-iterations", "1", "--json"]);
+    let report: Value = serde_json::from_str(&tick.stdout).unwrap();
+    assert_eq!(report["iterations"], 1);
+    let warnings = report["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.contains(&format!(
+            "record {record} of the journal holds something shaped like a credential \
+             (github-token), and nothing was pushed"
+        )),
+        "{warning}"
+    );
+    assert!(!tick.stderr.contains(&token) && !tick.stdout.contains(&token));
+    assert_eq!(bench.outcomes(), ["merged", "merged"]);
+    assert_eq!(bench.git(&bench.remote(), &["rev-parse", MIRROR]), copy_at);
+    assert_eq!(records_on(&bench, MIRROR), copied);
+
+    // Nothing the remote can hand out holds the token: not the copy, and
+    // not an object that was sent ahead of it.
+    let remote = bench.remote();
+    for line in bench.lines(&remote, &["rev-list", "--objects", "--all"]) {
+        let object = line.split(' ').next().unwrap();
+        assert!(
+            !bench
+                .git(&remote, &["cat-file", "-p", object])
+                .contains(&token),
+            "the object {object} at the remote holds the token"
+        );
+    }
+
+    // The doctor reads the copy and does not write: it sees a copy that is
+    // behind.
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.contains(&format!(
+            "the branch {MIRROR} holds the journal up to record {} of {}",
+            copied.len(),
+            bench.records().len()
+        )),
+        "{doctor}"
+    );
+}
+
+#[test]
+fn a_campaign_without_a_mirror_pushes_no_journal_and_cannot_be_restored() {
+    let bench = Bench::new(&Cast::all("good"));
+    let tick = bench.ok(&["tick", "--max-iterations", "1", "--json"]);
+    let report: Value = serde_json::from_str(&tick.stdout).unwrap();
+    assert_eq!(report["warnings"], json!([]));
+    assert_eq!(bench.remote_branches(), ["main"]);
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.contains("ok    mirror      none: the journal is in this state directory only"),
+        "{doctor}"
+    );
+
+    lose_the_state(&bench);
+    let remote = bench.remote();
+    let run = bench.run(&["ledger", "restore", "--repo", remote.to_str().unwrap()]);
+    assert_eq!(run.code, NOT_ALLOWED, "{}", run.stderr);
+    assert!(
+        run.stderr.contains(&format!(
+            "the remote has no branch {MIRROR}; there is no mirror to restore from"
+        )),
+        "{}",
+        run.stderr
+    );
+    assert!(!bench.state().join("ledger").exists());
+}
+
+#[test]
+fn what_a_lost_engine_left_at_the_remote_is_cleared_away_by_the_one_that_takes_over() {
+    if !can_die() {
+        return;
+    }
+    let bench = Bench::new(&mirrored_cast());
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    let remote = bench.remote();
+    let repo = remote.to_str().unwrap();
+
+    // The engine pushes the branch of its second iteration and is gone
+    // before it could write that down. The machine is lost with it.
+    let push = 1 + bench
+        .events("step.done")
+        .iter()
+        .position(|done| done["key"] == "feedback.push")
+        .unwrap();
+    let point = format!("{}@{push}", treadmill_engine::STEP_EFFECT_FAILPOINT);
+    let died = bench.run_with(
+        &[(treadmill_failpoint::VARIABLE, &point)],
+        &["tick", "--max-iterations", "1"],
+    );
+    assert_eq!(died.code, DIED, "{}\n{}", died.stdout, died.stderr);
+    let left = bench.git(&remote, &["rev-parse", "treadmill/i000002"]);
+    let old = lose_the_state(&bench);
+
+    // The copy ends where the first iteration ended: nothing of an
+    // iteration that is under way is ever in it.
+    let copied = records_on(&bench, MIRROR);
+    assert_eq!(
+        copied.last().unwrap()["kind"],
+        "iteration.finished",
+        "{copied:?}"
+    );
+
+    // A copy somebody made by hand of the journal as the engine left it,
+    // in the middle of the iteration, is not one to go on from: the
+    // working tree of that iteration is nowhere.
+    let by_hand = bench.path("by-hand");
+    fs::create_dir(&by_hand).unwrap();
+    bench.git(&by_hand, &["init", "--quiet"]);
+    for entry in fs::read_dir(Path::new(&old).join("ledger")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            fs::copy(&path, by_hand.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    bench.git(&by_hand, &["add", "--all"]);
+    bench.git(&by_hand, &["commit", "--quiet", "--message", "by hand"]);
+    bench.git(
+        &by_hand,
+        &[
+            "push",
+            "--quiet",
+            repo,
+            "HEAD:refs/heads/treadmill/ledger-by-hand",
+        ],
+    );
+    let run = bench.run(&[
+        "ledger",
+        "restore",
+        "--repo",
+        repo,
+        "--branch",
+        "treadmill/ledger-by-hand",
+    ]);
+    assert_eq!(run.code, NOT_ALLOWED, "{}", run.stderr);
+    assert!(
+        run.stderr.contains("in the middle of iteration 2"),
+        "{}",
+        run.stderr
+    );
+    assert!(!bench.state().join("ledger").exists());
+
+    // Another machine takes the campaign up from the engine's own copy and
+    // does the second iteration itself. The branch the lost engine pushed
+    // does not get in its way, and is not left lying around.
+    bench.ok(&["ledger", "restore", "--repo", repo]);
+    bench.ok(&["resume"]);
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged", "merged"]);
+    assert_eq!(
+        bench.remote_branches(),
+        ["main", MIRROR, "treadmill/ledger-by-hand"]
+    );
+    assert!(bench.on_base("src/task-000002.txt").is_some());
+    // What was merged is the work of the engine that took over.
+    let merged = bench.step(2, "feedback.push");
+    assert_ne!(merged["commit"], left, "{merged}");
+    assert_eq!(records_on(&bench, MIRROR), bench.records());
+    bench.ok(&["ledger", "verify"]);
+}

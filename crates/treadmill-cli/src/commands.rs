@@ -83,6 +83,9 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         Command::Ledger { command } => match command {
             LedgerCommand::Verify { json } => verify(&layout()?, *json, io),
             LedgerCommand::AcceptLoss { confirm } => accept_loss(&layout()?, *confirm, now, io),
+            LedgerCommand::Restore { repo, branch } => {
+                engine::restore(&layout()?, campaign, repo, branch, now, io)
+            }
         },
         Command::Config {
             command: ConfigCommand::Check { file },

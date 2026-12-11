@@ -259,6 +259,55 @@ fn commands_on_a_missing_campaign_create_nothing() {
 }
 
 #[test]
+fn an_address_with_a_credential_in_it_is_turned_down_and_not_repeated() {
+    let sandbox = Sandbox::new();
+    // Put together here, like every text of this kind in the tests.
+    let password = ["correct-horse", "-battery-staple"].concat();
+    let addresses = [
+        format!("https://builder:{password}@example.org/team/project.git"),
+        // A token is given as the user name as often as a password is.
+        format!("https://{password}@example.org/team/project.git"),
+        format!("ssh://builder:{password}@example.org/project.git"),
+    ];
+    let turned_down = |args: &[&str]| {
+        let run = sandbox.run(args);
+        assert_eq!(run.code, USAGE, "{}", run.stderr);
+        assert!(
+            run.stderr.contains("--repo") && run.stderr.contains("TREADMILL_FORGE_TOKEN"),
+            "{}",
+            run.stderr
+        );
+        // The refusal ends up in terminals and logs: it does not say what
+        // it was given.
+        assert!(!run.stderr.contains(&password) && !run.stdout.contains(&password));
+    };
+
+    // A campaign is not created with such an address, and no journal is
+    // restored from one: nothing is written at all.
+    for address in &addresses {
+        turned_down(&[
+            "init",
+            "--campaign",
+            "demo",
+            "--mission",
+            "x",
+            "--repo",
+            address,
+        ]);
+        turned_down(&["ledger", "restore", "--repo", address]);
+    }
+    assert!(!sandbox.state().exists());
+
+    // And a campaign that exists is not attached to one.
+    sandbox.init();
+    let before = sandbox.files();
+    for address in &addresses {
+        turned_down(&["attach", "--repo", address]);
+    }
+    assert_eq!(sandbox.files(), before);
+}
+
+#[test]
 fn wrong_usage_is_told_apart_from_failure() {
     let sandbox = Sandbox::new();
     // Neither a directory nor a name.

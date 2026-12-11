@@ -346,6 +346,15 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
             merge.dependencies.as_str()
         ),
     )?;
+    row(
+        "ledger",
+        match &config.ledger.mirror_branch {
+            Some(branch) => {
+                format!("a copy of the journal is kept on the branch {branch} of the repository")
+            }
+            None => "no copy of the journal is kept outside the state directory".to_owned(),
+        },
+    )?;
 
     // Acceptable, and worth a second look.
     for executor in &config.executors {
