@@ -1984,6 +1984,83 @@ fn a_campaign_on_github_waits_for_the_checks_and_merges_through_the_forge() {
 }
 
 #[test]
+fn a_base_branch_that_moved_on_github_is_fetched_and_taken_in() {
+    let (bench, hub) = github_bench();
+    let token = forge_token();
+    let env = [("TREADMILL_FORGE_TOKEN", token.as_str())];
+    let tick = || {
+        let run = bench.run_with(&env, &["tick", "--max-iterations", "1"]);
+        assert_eq!(run.code, OK, "{}\n{}", run.stderr, run.stdout);
+        run.stdout
+    };
+
+    // While the checks run, somebody else pushes to the base branch. GitHub
+    // holds that commit; the engine's repository has never seen it.
+    hub.state().checks = ["pending", "success"].into();
+    tick();
+    let status = bench.status();
+    assert_eq!(status["state"]["wait"]["reason"], "checks", "{status}");
+    let seed = bench.path("seed");
+    fs::create_dir_all(seed.join("docs")).unwrap();
+    fs::write(seed.join("docs/elsewhere.md"), "written by somebody else\n").unwrap();
+    bench.git(&seed, &["add", "docs/elsewhere.md"]);
+    bench.git(
+        &seed,
+        &["commit", "--quiet", "--message", "somebody else's work"],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+    let theirs = bench.git(&seed, &["rev-parse", "HEAD"]);
+
+    let until: Timestamp = status["state"]["wait"]["until"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Timestamp::try_from(std::time::SystemTime::now()).unwrap() <= until {
+        assert!(
+            Instant::now() < deadline,
+            "the wait is longer than half a minute"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // GitHub says the branch is behind and names the commit. The engine
+    // fetches it, takes it in, judges the result again and merges that.
+    tick();
+    assert_eq!(
+        bench.outcomes(),
+        ["merged"],
+        "{:?}",
+        bench.events("step.failed")
+    );
+    assert_eq!(bench.step(1, "feedback.merge.1")["result"], "behind");
+    assert_eq!(bench.step(1, "feedback.merge.1")["base"], theirs);
+    assert_eq!(bench.step(1, "feedback.sync.1")["result"], "merged");
+    assert_eq!(bench.step(1, "feedback.merge.2")["result"], "merged");
+    assert!(
+        bench.events("step.failed").is_empty(),
+        "{:?}",
+        bench.events("step.failed")
+    );
+
+    // Both are on the base branch: their work and the campaign's.
+    assert_eq!(
+        bench.on_base("docs/elsewhere.md").unwrap(),
+        "written by somebody else\n"
+    );
+    assert!(bench.on_base("src/task-000001.txt").is_some());
+    let merged = hub.state().pulls[0].merged.clone().unwrap();
+    assert_eq!(bench.git(&bench.remote(), &["rev-parse", "main"]), merged);
+    assert_eq!(
+        bench.git(&bench.remote(), &["rev-parse", "main^"]),
+        theirs,
+        "one commit on top of theirs"
+    );
+    bench.assert_tidy(&[], &[]);
+}
+
+#[test]
 fn a_token_that_is_missing_or_wrong_stops_everything_before_any_work() {
     let (bench, hub) = github_bench();
 

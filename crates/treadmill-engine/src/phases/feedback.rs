@@ -740,6 +740,11 @@ impl Run<'_> {
                 json!({"base": moved.as_str()}),
                 |run| {
                     let workspace = run.world.workspace;
+                    // The forge names the commit the base branch is at. The
+                    // repository holds that commit only once it was
+                    // fetched, and a forge that is a service elsewhere
+                    // fetches nothing for the engine.
+                    workspace.fetch_base()?;
                     workspace.ensure_tree(iter, &head)?;
                     // The branch may be further than `head` already: an
                     // engine that died in this step had taken the base in.

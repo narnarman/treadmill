@@ -407,6 +407,12 @@ pub(crate) struct Inner {
     checks_first_asked: BTreeMap<String, i64>,
     /// What the forge last said about the checks of a commit.
     pub(crate) checks_said: BTreeMap<Oid, CheckState>,
+    /// Commits that exist on the remote only: the ones other people pushed
+    /// and the ones the forge made by merging. The engine's repository gets
+    /// them with a fetch of the base branch, and can do nothing with them
+    /// before that. The forge is a service elsewhere, as GitHub is: it
+    /// names commits and fetches nothing for the engine.
+    unfetched: BTreeSet<Oid>,
 }
 
 impl Inner {
@@ -440,6 +446,16 @@ impl Inner {
             .entry(id.clone())
             .or_insert(Commit { tree, parents });
         id
+    }
+
+    /// Refuses a commit the engine's repository does not hold yet.
+    fn held(&self, commit: &Oid) -> Result<(), PortError> {
+        if self.unfetched.contains(commit) {
+            return Err(PortError::new(format!(
+                "the repository has no object {commit}: it was not fetched"
+            )));
+        }
+        Ok(())
     }
 
     fn tree_of(&self, commit: &Oid) -> Result<Oid, PortError> {
@@ -766,6 +782,7 @@ impl Sim {
         put(&mut files, path, content);
         let tree = inner.store_tree(files);
         let commit = inner.commit(tree, vec![base], &format!("A person changes {path}\n"));
+        inner.unfetched.insert(commit.clone());
         inner.remote.insert(BASE.to_owned(), commit);
     }
 
@@ -781,6 +798,7 @@ impl Sim {
         }
         let tree = inner.store_tree(files);
         let commit = inner.commit(tree, vec![base], "A person tidies up\n");
+        inner.unfetched.insert(commit.clone());
         inner.remote.insert(BASE.to_owned(), commit);
     }
 
@@ -799,7 +817,9 @@ impl Sim {
             let (ours, theirs) = (inner.files(&base).unwrap(), inner.files(&head).unwrap());
             let files = three_way(&origin, &ours, &theirs).unwrap();
             let tree = inner.store_tree(files);
-            inner.commit(tree, vec![base, head], "A person merges\n")
+            let commit = inner.commit(tree, vec![base, head], "A person merges\n");
+            inner.unfetched.insert(commit.clone());
+            commit
         };
         inner.remote.insert(BASE.to_owned(), commit);
     }
@@ -996,11 +1016,17 @@ impl Host for Sim {
 
 impl Workspace for Sim {
     fn fetch_base(&self) -> Result<Option<Oid>, PortError> {
-        self.look(|inner| Ok(inner.remote.get(BASE).cloned()))
+        self.look(|inner| {
+            // Everything other people and the forge make is on the base
+            // branch, so its fetch brings all of it in.
+            inner.unfetched.clear();
+            Ok(inner.remote.get(BASE).cloned())
+        })
     }
 
     fn file_at(&self, commit: &Oid, path: &str) -> Result<Option<Vec<u8>>, PortError> {
         self.look(|inner| {
+            inner.held(commit)?;
             Ok(inner
                 .files(commit)?
                 .get(path)
@@ -1009,7 +1035,11 @@ impl Workspace for Sim {
     }
 
     fn diff(&self, from: &Oid, to: &Oid) -> Result<Vec<Changed>, PortError> {
-        self.look(|inner| Ok(compare(&*inner.files(from)?, &*inner.files(to)?)))
+        self.look(|inner| {
+            inner.held(from)?;
+            inner.held(to)?;
+            Ok(compare(&*inner.files(from)?, &*inner.files(to)?))
+        })
     }
 
     fn tree_dir(&self, iter: u64) -> PathBuf {
@@ -1034,6 +1064,7 @@ impl Workspace for Sim {
     fn ensure_tree(&self, iter: u64, start: &Oid) -> Result<Oid, PortError> {
         self.effect(|inner| {
             if !inner.local.contains_key(&iter) {
+                inner.held(start)?;
                 inner.tree_of(start)?;
                 inner.local.insert(iter, start.clone());
             }
@@ -1157,6 +1188,7 @@ impl Workspace for Sim {
             if tracked(inner.worktree(iter)?) != *ours {
                 return Err(PortError::new("the working tree has uncommitted changes"));
             }
+            inner.held(base)?;
             if inner.is_ancestor(base, &head) {
                 return Ok(TakeIn::UpToDate);
             }
@@ -1509,6 +1541,7 @@ impl Forge for Sim {
         })
         .map_err(forge_error)?;
         self.effect(|inner| {
+            inner.unfetched.insert(commit.clone());
             inner.remote.insert(base_branch.clone(), commit.clone());
             inner.audit.merges.push(MergeNote {
                 head_branch: head_branch.to_owned(),

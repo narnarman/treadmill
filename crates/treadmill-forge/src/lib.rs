@@ -216,7 +216,8 @@ pub enum MergeResult {
     /// merged; the head branch has to take in the base first, which is also
     /// when conflicts show.
     Behind {
-        /// Where the base branch points.
+        /// Where the base branch points. The forge only names the commit:
+        /// whoever wants to work with it fetches the base branch first.
         base: Oid,
     },
     /// The forge does not merge this change as it stands: it is a draft, it
