@@ -26,15 +26,16 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use treadmill_core::{
-    CampaignStatus, Config, Event, FailureKind, IdleReason, IterationOutcome, Phase, PhaseOutcome,
-    Timestamp, WAIT_CHECKS, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, waits_for_a_person,
+    CampaignStatus, Config, Event, FailureKind, HaltReason, IdleReason, IterationOutcome, Phase,
+    PhaseOutcome, Timestamp, WAIT_CHECKS, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW,
+    waits_for_a_person,
 };
 use treadmill_engine::ports::{Host, Ledger};
 use treadmill_engine::{EngineError, TickEnd, TickOptions, TickReport, World, tick};
 use treadmill_proc::Cancel;
 
 use agents::Act;
-use world::{BASE, Files, Sim, SimLedger, put};
+use world::{BASE, Files, JournalCopy, Sim, SimLedger, put};
 
 // ---------------------------------------------------------------------------
 // The campaign every test runs
@@ -161,6 +162,7 @@ impl Run {
         let sim = Sim::new(&seed(config), &parsed, script);
         let ledger = SimLedger::new(
             sim.faults.clone(),
+            sim.journal.clone(),
             parsed.policy.breaker_threshold,
             keep_events,
         );
@@ -188,6 +190,7 @@ impl Run {
                 workspace: &self.sim,
                 runner: &self.sim,
                 forges: &self.sim,
+                mirror: &self.sim,
                 cancel: &cancel,
             },
             &self.options,
@@ -195,7 +198,44 @@ impl Run {
         if self.finished() > finished {
             self.check_base();
         }
+        if let Ok(report) = &result {
+            self.check_mirror(report);
+        }
         result
+    }
+
+    /// I16, looked at after every tick: a campaign that keeps a copy of its
+    /// journal has all of it there whenever a tick has finished an
+    /// iteration and come to rest between two, unless it said that the copy
+    /// could not be written or that it holds another history. (That the
+    /// copy is never written in the middle of an iteration, and never by a
+    /// campaign that keeps none, the world checks at the source.)
+    fn check_mirror(&self, report: &TickReport) {
+        let inner = self.sim.inner.borrow();
+        let copy = inner.mirror.unwrap_or_default();
+        let records = self.sim.journal.records.get();
+        assert!(
+            copy.ours <= records,
+            "I16: the copy holds {} of the journal's records, and the journal has {records}",
+            copy.ours
+        );
+        if inner.mirror_branch.is_none() {
+            assert_eq!(inner.mirror, None, "a campaign without a mirror has a copy");
+            assert_eq!(report.warnings, Vec::<String>::new());
+            return;
+        }
+        if report.iterations > 0
+            && report.warnings.is_empty()
+            && self.ledger.state().current.is_none()
+            && copy.foreign == 0
+        {
+            assert_eq!(
+                copy.ours,
+                records,
+                "I16: a tick finished an iteration and left the copy of the journal behind\n{}",
+                self.story(10)
+            );
+        }
     }
 
     /// I14, looked at whenever an iteration has ended: the base branch
@@ -230,6 +270,16 @@ impl Run {
 
     fn finished(&self) -> u64 {
         self.ledger.state().totals.iterations
+    }
+
+    /// The copy of the journal at the remote.
+    fn copy(&self) -> JournalCopy {
+        self.sim.inner.borrow().mirror.unwrap_or_default()
+    }
+
+    /// How many records the journal holds.
+    fn records(&self) -> u64 {
+        self.sim.journal.records.get()
     }
 
     /// Ticks, as a scheduler would, until `iterations` iterations have
@@ -760,6 +810,12 @@ fn an_agent_that_cannot_be_started_is_tried_again_later() {
         .filter(|event| matches!(event, Event::StepFailed { .. }))
         .count();
     assert_eq!(failed, 1);
+    // The program repeated the key it was given. The record of the failure
+    // says that something was taken out, and not what (I17 looks at every
+    // record of every run for the key itself).
+    let events = serde_json::to_string(run.ledger.events.as_ref().unwrap()).unwrap();
+    assert!(!events.contains(&agents::token()));
+    assert!(events.contains(treadmill_core::REMOVED_SECRET));
 }
 
 #[test]
@@ -1835,6 +1891,12 @@ fn die_everywhere_in(config: &str, act: Act, end: &End) {
         );
         // Dying once is one takeover at most, and never a failed phase.
         assert!(run.ledger.checker().takeovers <= 1);
+        // An engine that died may have left the copy of the journal one
+        // step behind. The next tick makes it whole.
+        if run.sim.inner.borrow().mirror_branch.is_some() {
+            assert_eq!(run.drive(4), End::Finished, "point {point}");
+            assert_eq!(run.copy().ours, run.records(), "point {point}");
+        }
     }
 }
 
@@ -2187,6 +2249,288 @@ fn ticks_with_a_time_limit_get_through_an_iteration_in_pieces() {
     for iter in 1..=3 {
         assert_eq!(run.calls(iter, Phase::Build), 1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The copy of the journal
+// ---------------------------------------------------------------------------
+
+/// [`plain_config`] for a campaign that keeps a copy of its journal at the
+/// remote.
+fn with_mirror() -> String {
+    config("breaker_threshold = 0", "[ledger]\nmirror = \"branch\"\n")
+}
+
+#[test]
+fn the_journal_is_copied_to_the_remote_from_one_iteration_to_the_next() {
+    let mut run = Run::new(&with_mirror(), |_| Act::Good);
+    assert_eq!(run.copy(), JournalCopy::default());
+    for done in 1..=3 {
+        assert_eq!(run.drive(done), End::Finished);
+        assert_eq!(
+            run.copy(),
+            JournalCopy {
+                ours: run.records(),
+                foreign: 0
+            },
+            "after iteration {done}"
+        );
+    }
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    // Once before anything started, for the records the campaign began
+    // with, and once for each iteration. A tick that finds the copy whole
+    // sends nothing.
+    assert_eq!(run.sim.inner.borrow().mirror_pushes, 4);
+}
+
+#[test]
+fn what_was_written_between_ticks_is_copied_before_the_next_iteration_starts() {
+    let mut run = Run::new(&with_mirror(), |_| Act::Good);
+    assert_eq!(run.drive(1), End::Finished);
+
+    // An operator pauses the campaign and resumes it. No tick ran in
+    // between, so the copy does not have those two records.
+    let now = run.sim.now();
+    run.ledger.operator(
+        now,
+        &Event::CampaignPaused {
+            reason: "a look".to_owned(),
+        },
+    );
+    run.resume();
+    let before = run.records();
+    assert_eq!(run.copy().ours, before - 2);
+
+    // A tick with time for one step: the iteration is open when it ends.
+    run.options.time_limit = Some(Duration::from_secs(30));
+    let report = run.tick().unwrap();
+    assert_eq!(report.end, TickEnd::TimeLimit);
+    assert!(run.ledger.state().current.is_some());
+    // The copy got what was there when the tick began, and nothing of the
+    // iteration that is open.
+    assert!(run.records() > before);
+    assert_eq!(run.copy().ours, before);
+
+    // While the iteration is open the copy is looked at and not written.
+    let pushes = run.sim.inner.borrow().mirror_pushes;
+    let report = run.tick().unwrap();
+    assert_eq!(report.end, TickEnd::TimeLimit);
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert!(run.ledger.state().current.is_some());
+    assert_eq!(run.sim.inner.borrow().mirror_pushes, pushes);
+    assert_eq!(run.copy().ours, before);
+
+    assert_eq!(run.drive(2), End::Finished);
+    assert_eq!(run.copy().ours, run.records());
+}
+
+#[test]
+fn what_a_tick_writes_between_two_iterations_reaches_the_copy_before_it_rests() {
+    let mut run = Run::new(&with_mirror(), |iter| {
+        if iter == 1 {
+            Act::BuildTouchesProtected
+        } else {
+            Act::Good
+        }
+    });
+    // The change of the first iteration is left to a person.
+    let report = run.tick().unwrap();
+    assert_eq!(report.iterations, 1);
+    assert_eq!(run.outcomes(), [IterationOutcome::Escalated]);
+
+    // The next tick finds it waiting, writes the wait down and rests. No
+    // iteration ended in this tick, and the copy has the wait all the same.
+    let report = run.tick().unwrap();
+    assert!(
+        matches!(report.end, TickEnd::Waiting { until: None, .. }),
+        "{:?}",
+        report.end
+    );
+    assert_eq!(report.iterations, 0);
+    assert!(report.records > 0);
+    assert_eq!(run.copy().ours, run.records());
+
+    // A tick that only looks at the change again has nothing to send.
+    let pushes = run.sim.inner.borrow().mirror_pushes;
+    let report = run.tick().unwrap();
+    assert_eq!(report.records, 0);
+    assert_eq!(run.sim.inner.borrow().mirror_pushes, pushes);
+}
+
+#[test]
+fn a_copy_that_cannot_be_written_is_a_warning_and_holds_nothing_up() {
+    let mut run = Run::new(&with_mirror(), |_| Act::Good);
+    assert_eq!(run.drive(1), End::Finished);
+    let had = run.copy();
+
+    run.sim.inner.borrow_mut().mirror_down = true;
+    let report = run.tick().unwrap();
+    assert_eq!(report.end, TickEnd::IterationLimit);
+    assert_eq!(report.iterations, 1);
+    // It is said once, however often the tick tried, and it is not the
+    // kind of trouble that makes a tick fail.
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("treadmill/ledger")
+            && report.warnings[0].contains("cannot be reached"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(report.trouble, None);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 2]);
+    assert!(matches!(run.ledger.state().status, CampaignStatus::Active));
+    assert_eq!(run.copy(), had);
+
+    // The branch is back: the next tick catches up before it starts
+    // anything, with everything the copy missed.
+    run.sim.inner.borrow_mut().mirror_down = false;
+    run.options.time_limit = Some(Duration::from_secs(30));
+    let before = run.records();
+    let report = run.tick().unwrap();
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert!(run.ledger.state().current.is_some());
+    assert_eq!(run.copy().ours, before);
+}
+
+/// The detail of the halt the campaign is in.
+fn halted_for(run: &Run) -> String {
+    match &run.ledger.state().status {
+        CampaignStatus::Halted {
+            reason: HaltReason::Fatal { detail },
+            ..
+        } => detail.clone(),
+        other => panic!("not halted by the engine: {other:?}"),
+    }
+}
+
+#[test]
+fn a_campaign_that_was_taken_up_somewhere_else_halts_before_it_starts_anything() {
+    let mut run = Run::new(&with_mirror(), |_| Act::Good);
+    assert_eq!(run.drive(1), End::Finished);
+
+    // The journal is restored from its copy on another machine, and the
+    // campaign goes on there. This engine was thought lost; it is not.
+    run.sim.somebody_takes_the_campaign_up();
+    let (copy, world, recorded) = (run.copy(), run.sim.picture(), run.ledger.recorded);
+
+    assert_eq!(run.drive(2), End::Idle(IdleReason::Halted));
+    let detail = halted_for(&run);
+    assert!(detail.contains("does not have"), "{detail}");
+    assert!(detail.contains("another state directory"), "{detail}");
+    // One record, the halt. Nothing was started, nothing in the world was
+    // touched, and the copy is the other engine's still.
+    assert_eq!(run.ledger.recorded, recorded + 1);
+    assert_eq!(run.finished(), 1);
+    assert!(run.ledger.state().current.is_none());
+    assert_eq!(run.calls(2, Phase::Plan), 0);
+    assert_eq!(run.sim.picture(), world);
+    assert_eq!(run.copy(), copy);
+
+    // Ticking a halted campaign does nothing at all, and resuming it does
+    // not make the other history go away.
+    assert_eq!(run.drive(2), End::Idle(IdleReason::Halted));
+    assert_eq!(run.ledger.recorded, recorded + 1);
+    run.resume();
+    assert_eq!(run.drive(2), End::Idle(IdleReason::Halted));
+    assert_eq!(run.finished(), 1);
+    assert_eq!(run.calls(2, Phase::Plan), 0);
+    assert_eq!(run.sim.picture(), world);
+    assert_eq!(run.copy(), copy);
+}
+
+#[test]
+fn a_campaign_taken_up_while_an_iteration_is_open_halts_where_it_stands() {
+    let mut run = Run::new(&with_mirror(), |_| Act::Good);
+    assert_eq!(run.drive(1), End::Finished);
+    run.options.time_limit = Some(Duration::from_secs(30));
+    run.tick().unwrap();
+    assert!(run.ledger.state().current.is_some());
+
+    run.sim.somebody_takes_the_campaign_up();
+    let (copy, world, recorded) = (run.copy(), run.sim.picture(), run.ledger.recorded);
+    let calls = run.calls(2, Phase::Plan) + run.calls(2, Phase::Build);
+
+    assert_eq!(run.drive(2), End::Idle(IdleReason::Halted));
+    halted_for(&run);
+    // The iteration stays open, as far as it had got: no agent was called
+    // for it again, and nothing of it reached the base branch.
+    assert_eq!(run.ledger.recorded, recorded + 1);
+    assert!(run.ledger.state().current.is_some());
+    assert_eq!(run.finished(), 1);
+    assert_eq!(
+        run.calls(2, Phase::Plan) + run.calls(2, Phase::Build),
+        calls
+    );
+    assert_eq!(run.sim.picture(), world);
+    assert_eq!(run.copy(), copy);
+}
+
+#[test]
+fn a_copy_somebody_else_wrote_to_during_an_iteration_halts_the_campaign_after_it() {
+    let mut run = Run::new(&with_mirror(), |_| Act::Good);
+    assert_eq!(run.drive(1), End::Finished);
+    run.options.time_limit = Some(Duration::from_secs(30));
+    run.tick().unwrap();
+    assert!(run.ledger.state().current.is_some());
+    let had = run.copy().ours;
+
+    // The other engine shows up at the very moment this one comes to push
+    // the records of its iteration.
+    run.sim.inner.borrow_mut().mirror_taken_at_next_push = true;
+    run.options = TickOptions {
+        time_limit: None,
+        max_iterations: Some(5),
+    };
+    assert_eq!(run.drive(6), End::Idle(IdleReason::Halted));
+    halted_for(&run);
+    // The iteration that was under way came to its end: its merge was
+    // there before anybody could know. Nothing was started after it, and
+    // nothing of this journal was written over the other one's records.
+    assert_eq!(run.finished(), 2);
+    assert!(run.ledger.state().current.is_none());
+    assert_eq!(run.calls(3, Phase::Plan), 0);
+    assert_eq!(
+        run.copy(),
+        JournalCopy {
+            ours: had,
+            foreign: 1
+        }
+    );
+}
+
+#[test]
+fn dying_anywhere_in_a_campaign_that_keeps_a_copy_of_its_journal_changes_nothing() {
+    die_everywhere_in(&with_mirror(), Act::Good, &End::Finished);
+}
+
+#[test]
+fn dying_again_and_again_changes_nothing_in_a_campaign_that_keeps_a_copy_of_its_journal() {
+    dying_again_and_again(&config(
+        "breaker_threshold = 0\nmax_phase_attempts = 1000",
+        "[ledger]\nmirror = \"branch\"\n",
+    ));
+}
+
+#[test]
+fn scripts_drawn_at_random_keep_every_rule_in_a_campaign_that_keeps_a_copy_of_its_journal() {
+    for seed in 0..40 {
+        let mut run = Run::new(&with_mirror(), drawn(seed));
+        assert_eq!(
+            run.drive(25),
+            End::Finished,
+            "seed {seed}\n{}",
+            run.story(30)
+        );
+        run.assert_tidy();
+        assert_eq!(run.outcomes().len(), 25);
+        // Whether the copy kept up is looked at after every tick.
+        assert_eq!(run.copy().ours, run.records(), "seed {seed}");
+    }
+}
+
+#[test]
+fn a_world_that_stumbles_breaks_no_rule_in_a_campaign_that_keeps_a_copy_of_its_journal() {
+    stumbling_through(&with_mirror());
 }
 
 // ---------------------------------------------------------------------------
