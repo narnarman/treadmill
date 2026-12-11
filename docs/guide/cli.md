@@ -1,6 +1,6 @@
-# CLI 안내 (M2 기준)
+# CLI 안내 (M3 1부 기준)
 
-M2까지 쓸 수 있는 명령과 그 약속을 정리한다. M2에서 루프가 돈다. 캠페인을 레포에 붙이고 `tick`을 부르면 엔진이 기획, 개발, 실험, 피드백을 한 바퀴씩 돌고, 통과한 변경을 병합하거나 사람에게 넘긴다. 지금은 한 기계 안에서 끝나는 `local` 포지로만 돈다. GitHub의 PR은 M3에서, 데몬과 systemd 유닛은 M4에서 들어온다.
+지금 쓸 수 있는 명령과 그 약속을 정리한다. 캠페인을 레포에 붙이고 `tick`을 부르면 엔진이 기획, 개발, 실험, 피드백을 한 바퀴씩 돌고, 통과한 변경을 병합하거나 사람에게 넘긴다. 포지는 둘이다. 한 기계 안에서 끝나는 `local`(기본값)과, 변경을 풀 리퀘스트로 여는 `github`이다([GitHub에서 돌리기](#github에서-돌리기)). 데몬과 systemd 유닛은 M4에서 들어온다.
 
 | 명령 | 하는 일 | 필요한 것 |
 |---|---|---|
@@ -130,6 +130,9 @@ a tick can run; look at the 1 warning
 | `executor` | 실행기마다 그 프로그램이 `PATH`에 있고 실행할 수 있는지 |
 | `gates` | 필수 게이트가 있는지 |
 | `merge` | 병합 모드가 무엇이고 그것이 무엇을 뜻하는지 |
+| `forge` | 설정이 고른 포지를 여기서 쓸 수 있는지. `github`이면 curl이 있는지, 토큰 변수가 있는지, GitHub가 그 토큰을 받는지, 레포에 쓸 수 있는지, 레포가 squash 병합을 허용하는지 |
+| `git access` | (`github`, https 원격) git이 받아 오고 푸시할 때 토큰을 내는지, 이 기계의 git 설정에 맡기는지 |
+| `checks` | (`github`, `auto` 모드) 병합 전에 GitHub의 체크를 기다리는지, 얼마나 기다리는지 |
 
 실패한 점검이 하나라도 있으면 종료 코드 1이다. 경고만 있으면 0이다. 에이전트 CLI의 버전과 옵션이 프리셋과 맞는지는 아직 보지 않는다. 프로그램이 있는지까지만 본다.
 
@@ -153,7 +156,7 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 | 끝난 이유 | `--json`의 `end.end` | 종료 코드 |
 |---|---|---|
 | 캠페인이 일시정지돼 있다, 또는 요청을 받아 일시정지했다 | `idle`, `paused` | 0 |
-| 캠페인이 기다린다(백오프, 하루 예산, 사용 한도, 사람의 결정) | `waiting` | 0 |
+| 캠페인이 기다린다(백오프, 하루 예산, 실행기나 포지의 사용 한도, 포지의 체크, 사람의 결정) | `waiting` | 0 |
 | `--time-limit`이나 `--max-iterations`에 닿았다 | `time_limit`, `iteration_limit` | 0 |
 | 신호를 받았다 | `interrupted` | 0 |
 | 다른 틱이 일하는 중이라 아무것도 하지 않았다 | `busy` | 0 |
@@ -366,7 +369,109 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 - 원장에서 그 이터레이션의 결과는 `escalated`로 남는다. 사람이 어떻게 정했는지는 포지의 변경 기록(`state`가 `merged`나 `closed`)에 있다.
 - 결정을 미루면서 캠페인도 세워 두려면 그대로 두면 된다. 틱은 기다리기만 한다.
 
-GitHub 포지(M3)에서는 같은 일이 PR의 병합과 닫기가 된다.
+`github` 포지에서는 같은 일이 PR의 병합과 닫기가 된다. 넘긴 이유와 실험 결과는 PR의 코멘트에 있고, 받아들이려면 PR을 병합하고 물리치려면 닫는다. 병합 방식은 무엇이든 된다. 엔진은 다음 틱에 PR의 상태를 읽는다.
+
+## GitHub에서 돌리기
+
+**먼저 알아 둘 것.** `github` 포지는 GitHub의 공개 문서를 따라 만들었고, 문서를 흉내 낸 대역 서버를 상대로 끝까지 시험했다. **실제 GitHub 레포에서 캠페인을 돌려 본 적은 아직 없다.** 개발 환경에는 그럴 레포와 토큰이 없다. 그래서 첫 실행은 버려도 되는 레포에서, `review` 모드로, 한 바퀴씩 지켜보면서 한다. 문서와 다르게 도는 곳이 있으면 이슈로 남겨 주면 고친다.
+
+### 준비
+
+1. **시험용 레포.** 엔진은 `treadmill/`로 시작하는 브랜치를 푸시하고 PR을 연다. `auto` 모드에서는 base 브랜치에 병합한다.
+2. **레포 설정.** 풀 리퀘스트의 **squash 병합을 허용**해 둔다(엔진의 병합 방식은 squash 하나다. `doctor`가 확인한다). `auto` 모드로 쓸 레포라면 base 브랜치의 보호 규칙에 **"병합 전에 브랜치를 최신으로 요구"**를 켜 두기를 권한다. 엔진도 병합 직전에 뒤처짐을 확인하지만, 확인과 병합 요청 사이의 짧은 틈은 GitHub 쪽 규칙만이 닫는다([계획서 05](../plan/05-git-forge-merge.md) 6.2절).
+3. **토큰.** 그 레포 하나에만 닿는 세분화 개인 토큰을 만든다. GitHub 문서가 각 요청에 요구하는 권한은 다음과 같다.
+
+   | 권한 | 수준 | 쓰이는 곳 |
+   |---|---|---|
+   | Contents | 읽기와 쓰기 | 브랜치 푸시, base와의 비교, 병합 |
+   | Pull requests | 읽기와 쓰기 | PR 조회, 열기, 초안 해제, 닫기, 코멘트 |
+   | Checks | 읽기 | 체크 런 조회(`merge.require_ci`) |
+   | Commit statuses | 읽기 | 커밋 상태 조회(`merge.require_ci`) |
+   | Metadata | 읽기 | 레포 조회(자동으로 붙는다) |
+
+   Workflows 권한은 주지 않는다. 워크플로 파일은 보호 경로라 어차피 사람에게 넘어가고, 이 권한이 없으면 그런 변경은 GitHub가 푸시에서 막는다. 공개 레포의 체크는 권한 없이도 읽힌다. 비공개 레포에서 체크 조회가 거절되면(틱이 GitHub의 답과 함께 알린다) 토큰의 권한을 다시 보거나 `merge.require_ci = false`로 둔다.
+4. **환경 변수.** 틱과 `doctor`를 부르는 셸이나 서비스에 `TREADMILL_FORGE_TOKEN`으로 토큰을 준다. 설정 파일, 명령줄, 레포 주소에는 적지 않는다.
+
+   ```
+   read -rs TREADMILL_FORGE_TOKEN && export TREADMILL_FORGE_TOKEN
+   ```
+
+   같은 변수를 git도 쓴다. 원격이 `https` 주소이면 받아 오기와 푸시에 이 토큰을 낸다. 원격이 ssh 주소이면 git은 이 기계의 ssh 키를 쓰고, 토큰은 API 요청에만 쓰인다.
+5. **curl.** `PATH`에 있어야 한다. GitHub로 가는 요청은 시스템의 curl이 보낸다. 프록시와 사설 CA는 curl이 평소 따르는 환경 변수(`HTTPS_PROXY`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`)를 그대로 따른다.
+
+### 설정
+
+base 브랜치의 `treadmill.toml`에 더한다.
+
+```toml
+[forge]
+kind = "github"
+# repo = "owner/name"                 # 원격 주소가 github.com/owner/name 모양이면 생략
+# token_env = "TREADMILL_FORGE_TOKEN" # API 요청용 토큰의 변수 이름. git은 언제나 TREADMILL_FORGE_TOKEN
+# api_url = "https://ghe.example/api/v3"   # GitHub Enterprise Server
+
+[merge]
+mode = "review"                       # 첫 실행은 review
+# require_ci = true                   # github에서는 기본으로 켜져 있다. auto 모드에서만 쓰인다
+# ci_timeout = "1h"
+```
+
+캠페인은 GitHub의 주소로 붙인다.
+
+```
+treadmill attach --campaign demo --repo https://github.com/owner/name.git
+treadmill doctor --campaign demo
+```
+
+```
+ok    forge       github: owner/name, token from TREADMILL_FORGE_TOKEN, may write
+ok    git access  git presents the token in TREADMILL_FORGE_TOKEN to the remote
+```
+
+토큰이 없거나 GitHub가 받지 않으면 `doctor`가 `forge`에서 실패하고, 틱도 에이전트를 돌리기 전에 멈춘다(종료 코드 1). 토큰의 값은 어느 출력에도 나오지 않는다.
+
+### 한 바퀴
+
+`treadmill tick --max-iterations 1`. 엔진이 하는 일은 `local` 포지와 같고, 보이는 곳이 GitHub다.
+
+- BUILD가 끝나면 `treadmill/i000001` 브랜치와 **초안 PR**이 생긴다. 제목은 계획의 제목이다.
+- EXPERIMENT가 끝나면 게이트와 수용 기준의 결과가 PR의 코멘트로 달린다. 다시 돌면 새 코멘트를 달지 않고 그 코멘트를 고쳐 쓴다.
+- FEEDBACK에서 보고서 커밋이 붙고 초안이 풀린다. `review` 모드면 여기서 사람을 기다린다. PR을 병합하거나 닫으면 다음 틱이 이어 간다.
+- `auto` 모드면 GitHub의 체크를 기다린다. 틱은 이렇게 말하고 끝난다(종료 코드 0).
+
+  ```
+  now:  waiting for the forge's checks on the change of iteration 1; the next look is due at 2026-12-11T09:30:00.000000Z
+  ```
+
+  타이머가 틱을 다시 부르면 그때 다시 본다. 체크가 전부 통과하면 squash로 병합하고 브랜치를 지운다. 하나라도 실패하면 PR을 닫고 이유를 코멘트로 남긴다. `merge.ci_timeout`이 지나도록 끝나지 않으면 병합하지도 닫지도 않고 사람에게 넘긴다.
+
+### 사람이 끼어드는 방법
+
+| 하고 싶은 일 | 방법 |
+|---|---|
+| 이 PR은 엔진이 병합하지 않게 | PR에 `treadmill:hold` 라벨을 단다. 엔진은 병합하지 않고 그 PR을 사람에게 넘긴다 |
+| 직접 받아들이기, 물리치기 | PR을 병합하거나 닫는다 |
+| 캠페인을 세우기 | `treadmill pause` 또는 `treadmill stop`. GitHub의 이슈나 라벨로 세우는 기능은 아직 없다 |
+
+PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스로 병합하지 않는다. 엔진이 판정한 커밋이 아니기 때문이다. 사람에게 넘기고 기다린다.
+
+### 알아 둘 동작
+
+- **체크가 없는 레포.** `auto` 모드에서 `require_ci`가 켜져 있는데 레포에 CI가 없으면, 엔진은 `ci_timeout`까지 기다렸다가 사람에게 넘긴다. 체크가 없는 것을 통과로 치지 않는다. CI가 없는 레포에서는 `merge.require_ci = false`로 적는다. `doctor`가 지금 설정이 어느 쪽인지 보여 준다.
+- **CI는 `treadmill/` 브랜치의 PR에서도 돌아야 한다.** 워크플로가 특정 브랜치의 PR에만 걸려 있으면 체크가 생기지 않는다.
+- **필수 체크만 보지 않는다.** 그 커밋에 보고된 체크 전부가 통과해야 병합한다.
+- **요청 한도.** GitHub가 한도를 알리면 엔진은 알려 준 시각까지 기다린다(`rate_limit`). 실패로 세지 않는다.
+- **브랜치 보호가 병합을 막으면**(필수 리뷰 등) 엔진은 GitHub의 말을 코멘트에 적고 사람에게 넘긴다. 엔진 계정은 자기 PR을 승인할 수 없다. 필수 리뷰가 걸린 레포는 `review` 모드로 쓴다.
+- **GitHub Actions 안에서 엔진을 돌릴 때.** 기본 `GITHUB_TOKEN`으로 연 PR은 워크플로를 발동하지 않는다. 체크가 생기지 않으므로 전용 토큰을 쓴다.
+
+### 첫 실행에서 봐 둘 것
+
+1. `doctor`의 `forge`가 `may write`로 끝나는가.
+2. 초안 PR이 열리고, 실험 코멘트가 하나만 달리고, 초안이 풀리는가.
+3. (`auto`) 체크를 기다리는 동안 틱이 0으로 끝나고, 체크가 끝난 뒤의 틱이 병합하는가. 병합 커밋이 하나이고 그 내용이 PR의 마지막 커밋과 같은가.
+4. 틱을 도중에 `Ctrl-C`로 끊고 다시 불러도 PR과 코멘트가 둘이 되지 않는가.
+
+어긋난 곳이 있으면 `<상태 디렉터리>/ledger/`의 저널에서 실패한 스텝(`step.failed`)의 사유를 함께 알려 주면 된다. 사유에는 GitHub가 한 말의 앞부분이 들어 있고 토큰은 들어 있지 않다.
 
 ## 실제 에이전트로 돌리기
 
@@ -416,7 +521,7 @@ GitHub 포지(M3)에서는 같은 일이 PR의 병합과 닫기가 된다.
 | 5 | 다른 treadmill 프로세스가 캠페인을 쓰는 중 |
 | 6 | 캠페인의 상태가 그 명령을 허용하지 않음. 레포에 붙지 않은 캠페인의 `tick` 포함 |
 
-타이머로 틱을 돌릴 때는 4와 1을 구분해 알림을 건다. 1은 대개 저절로 풀린다(원격에 닿지 않음 같은 것). 4는 사람이 원인을 보고 `resume`해야 풀린다.
+타이머로 틱을 돌릴 때는 4와 1을 구분해 알림을 건다. 1은 대개 저절로 풀린다(원격이나 GitHub에 닿지 않음 같은 것). 저절로 풀리지 않는 1도 있다. 포지의 토큰이 없거나 거절된 경우다. 틱의 출력이 그렇게 말한다. 4는 사람이 원인을 보고 `resume`해야 풀린다.
 
 ## 원장에 문제가 생겼을 때
 
