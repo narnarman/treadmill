@@ -1,14 +1,17 @@
 //! The `treadmill` command.
 //!
-//! This milestone covers the ground the engine stands on: creating a
-//! campaign, reading where it stands, pausing and resuming it, and checking
-//! its ledger. The loop itself arrives with the next milestones.
+//! So far the command covers the ground the engine stands on: creating a
+//! campaign, reading where it stands, pausing and resuming it, checking its
+//! ledger, checking its configuration, and running its gates. The loop
+//! itself arrives with the next milestones.
 
 mod campaign;
+mod checks;
 mod cli;
 mod commands;
 mod error;
 mod paths;
+mod signals;
 
 use std::error::Error as _;
 use std::io::Write as _;
@@ -41,10 +44,16 @@ fn main() -> ExitCode {
         // The reader of our output went away, as in `treadmill status | head`.
         Err(error) if error.is_broken_pipe() => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(err, "treadmill: {error}");
+            let mut shown = error.to_string();
+            let _ = writeln!(err, "treadmill: {shown}");
             let mut source = error.source();
             while let Some(cause) = source {
-                let _ = writeln!(err, "  caused by: {cause}");
+                // Many messages already end with their cause; say it once.
+                let text = cause.to_string();
+                if !shown.contains(&text) {
+                    let _ = writeln!(err, "  caused by: {text}");
+                    shown = text;
+                }
                 source = cause.source();
             }
             if let Some(hint) = error.hint() {

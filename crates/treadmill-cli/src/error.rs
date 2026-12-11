@@ -3,12 +3,15 @@
 use std::io;
 use std::path::PathBuf;
 
+use treadmill_core::ConfigError;
+use treadmill_engine::gates::GateError;
 use treadmill_ledger::Error as LedgerError;
 
 /// Exit codes. Part of the command-line contract: schedulers and scripts
 /// branch on them.
 pub(crate) mod exit {
-    /// Something failed that is not covered below, such as an I/O error.
+    /// Something failed that is not covered below, such as an I/O error. Also
+    /// the answer of `gate run` when the gates did not pass.
     pub(crate) const FAILURE: u8 = 1;
     /// The command line or the environment is wrong.
     pub(crate) const USAGE: u8 = 2;
@@ -25,8 +28,8 @@ pub(crate) mod exit {
 pub(crate) const EXIT_CODE_HELP: &str = "\
 Exit codes:
   0  success
-  1  failure, such as an I/O error
-  2  wrong usage or environment
+  1  failure, such as an I/O error; for `gate run`, the gates did not pass
+  2  wrong usage, environment or configuration
   3  the ledger is damaged, lost records, or needs a newer version
   5  another treadmill process is using the campaign
   6  the campaign's state does not allow the command";
@@ -48,6 +51,25 @@ pub(crate) enum CliError {
     /// The campaign's state does not allow the command.
     #[error("{0}")]
     NotAllowed(String),
+    /// The configuration file cannot be read.
+    #[error("cannot read the configuration {}: {source}", path.display())]
+    ConfigFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// The configuration file was read and is not acceptable.
+    #[error("the configuration {} cannot be used:\n{error}", path.display())]
+    Config { path: PathBuf, error: ConfigError },
+    /// The gates could not be run at all.
+    #[error(transparent)]
+    Gate(#[from] GateError),
+    /// The gates ran and the verdict is a fail.
+    #[error("the gates did not pass: {0}")]
+    GatesFailed(String),
+    /// The run was interrupted by a signal.
+    #[error("interrupted before the gates finished")]
+    Interrupted,
     /// A file system operation outside the ledger failed.
     #[error("{context}: {source}")]
     Io {
@@ -82,7 +104,13 @@ impl CliError {
 
     pub(crate) fn exit_code(&self) -> u8 {
         match self {
-            Self::Usage(_) => exit::USAGE,
+            Self::Usage(_)
+            | Self::ConfigFile { .. }
+            | Self::Config { .. }
+            | Self::Gate(GateError::OutDir { .. } | GateError::Workdir { .. }) => exit::USAGE,
+            Self::Gate(GateError::Supervisor { .. }) | Self::GatesFailed(_) | Self::Interrupted => {
+                exit::FAILURE
+            }
             Self::Ledger(error) => match error {
                 LedgerError::Corrupt { .. }
                 | LedgerError::UnsupportedVersion { .. }

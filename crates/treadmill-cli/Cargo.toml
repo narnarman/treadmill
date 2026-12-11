@@ -13,11 +13,14 @@ path = "src/main.rs"
 
 [dependencies]
 treadmill-core = { workspace = true }
+treadmill-engine = { workspace = true }
 treadmill-ledger = { workspace = true }
+treadmill-proc = { workspace = true }
 
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+signal-hook = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

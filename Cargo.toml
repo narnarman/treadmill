@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 treadmill-core = { path = "crates/treadmill-core" }
+treadmill-engine = { path = "crates/treadmill-engine" }
 treadmill-ledger = { path = "crates/treadmill-ledger" }
 treadmill-proc = { path = "crates/treadmill-proc" }
 
@@ -25,6 +26,9 @@ serde_json = { version = "1.0.120", features = ["float_roundtrip"] }
 # a process group, waiting without reaping, polling a pipe.
 rustix = { version = "1.1", features = ["event", "process"] }
 sha2 = "0.11"
+# Turns SIGINT and SIGTERM into a flag, so that an interrupted command can
+# end its child processes instead of orphaning them.
+signal-hook = { version = "0.4", default-features = false }
 thiserror = "2"
 # Parsing only: the engine reads treadmill.toml and never writes it.
 toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }

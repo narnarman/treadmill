@@ -5,13 +5,15 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use treadmill_core::{Event, FailureKind, IterationOutcome, Phase, PhaseOutcome};
 use treadmill_ledger::{Durability, Journal, Options, RunLock};
 
 const OK: i32 = 0;
+const FAILURE: i32 = 1;
 const USAGE: i32 = 2;
 const LEDGER: i32 = 3;
 const BUSY: i32 = 5;
@@ -785,4 +787,527 @@ fn the_version_is_printed() {
         run.stdout,
         format!("treadmill {}\n", env!("CARGO_PKG_VERSION"))
     );
+}
+
+// ---------------------------------------------------------------------------
+// Configuration and gates. These commands need no campaign.
+// ---------------------------------------------------------------------------
+
+/// A repository-like directory with a `treadmill.toml`.
+struct Project {
+    dir: tempfile::TempDir,
+}
+
+impl Project {
+    fn new(config: &str) -> Self {
+        let project = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        fs::write(project.config(), config).unwrap();
+        fs::create_dir(project.tree()).unwrap();
+        project
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.path().join("treadmill.toml")
+    }
+
+    /// A working tree apart from the directory of the configuration.
+    fn tree(&self) -> PathBuf {
+        self.dir.path().join("tree")
+    }
+
+    fn out(&self) -> PathBuf {
+        self.dir.path().join("out")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_treadmill"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("TREADMILL_CONFIG", self.config())
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        let output = self.command(args).output().unwrap();
+        Run {
+            code: output.status.code().expect("not killed by a signal"),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+
+    /// `gate run` with the output kept inside the project directory.
+    fn gate_run(&self, args: &[&str]) -> Run {
+        let out = self.out();
+        let mut all = vec!["gate", "run", "--out-dir", out.to_str().unwrap()];
+        all.extend_from_slice(args);
+        self.run(&all)
+    }
+}
+
+const GATES: &str = r#"
+version = 1
+
+[campaign]
+name = "demo"
+
+[budget.daily]
+cost_usd = 30
+iterations = 40
+
+[[gate]]
+name = "build"
+run = "echo compiling; pwd -P > where-it-ran"
+
+[[gate]]
+name = "test"
+run = "echo 'test api::lists ... FAILED' >&2; exit 101"
+
+[[gate]]
+name = "lint"
+run = "touch lint-ran"
+
+[[gate]]
+name = "slow"
+run = "true"
+stage = "experiment"
+required = false
+"#;
+
+#[test]
+fn a_good_configuration_is_summarized() {
+    let project = Project::new(GATES);
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    assert!(run.stdout.contains("treadmill.toml: ok"), "{}", run.stdout);
+    assert!(run.stdout.contains("campaign    demo"), "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("gates       4: build, test, lint, slow (experiment, optional)"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("budget      daily: cost $30.00, 40 iterations"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.stderr, "");
+}
+
+#[test]
+fn a_configuration_without_gates_or_budgets_passes_with_warnings() {
+    let project = Project::new("version = 1\n[campaign]\nname = \"demo\"\n");
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    assert!(run.stdout.contains("gates       none"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("budget      no limits"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr.contains("warning: no required gate is defined"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("warning: no budget is set"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_bad_configuration_is_refused_with_every_problem_named() {
+    let project = Project::new(
+        "version = 1\n[campaign]\nname = \"Demo\"\n[budget.daily]\ntokens = 0\n\
+         [[gate]]\nname = \"a\"\nrun = \"true\"\ntimeout = \"10\"\n",
+    );
+    for args in [
+        &["config", "check"][..],
+        &["gate", "list"],
+        &["gate", "run"],
+    ] {
+        let run = project.run(args);
+        assert_eq!(run.code, USAGE, "{args:?}: {}", run.stderr);
+        assert_eq!(run.stdout, "", "{args:?}");
+        for needle in [
+            "cannot be used",
+            "campaign.name: \"Demo\" is not a valid name",
+            "budget.daily.tokens: must be greater than 0",
+            "gate[0].timeout: \"10\" has no unit",
+        ] {
+            assert!(run.stderr.contains(needle), "{args:?}: {}", run.stderr);
+        }
+    }
+}
+
+#[test]
+fn a_typo_in_a_key_and_a_missing_file_are_usage_errors() {
+    let project = Project::new("version = 1\n[campaign]\nname = \"demo\"\nnmae = 3\n");
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, USAGE);
+    assert!(
+        run.stderr.contains("unknown field `nmae`"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("line 4"), "{}", run.stderr);
+
+    let missing = project.dir.path().join("elsewhere.toml");
+    let run = project.run(&["config", "check", "--config", missing.to_str().unwrap()]);
+    assert_eq!(run.code, USAGE);
+    assert!(
+        run.stderr.contains("cannot read the configuration"),
+        "{}",
+        run.stderr
+    );
+    // The cause is part of the message; it is not repeated below it.
+    assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+}
+
+#[test]
+fn a_credential_in_the_configuration_is_refused_without_being_echoed() {
+    // Put together here so that this file does not look like it holds one.
+    let token = format!("ghp_{}", "a1B2c3D4".repeat(5));
+    let project = Project::new(&format!(
+        "version = 1\n[campaign]\nname = \"demo\"\n\
+         [[gate]]\nname = \"push\"\nrun = \"git push https://x:{token}@example.test/r\"\n"
+    ));
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, USAGE);
+    assert!(
+        run.stderr
+            .contains("gate[0].run: looks like a GitHub token"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains(&token));
+    assert!(!run.stdout.contains(&token));
+}
+
+#[test]
+fn the_gates_are_listed_for_people_and_for_programs() {
+    let project = Project::new(GATES);
+    let run = project.run(&["gate", "list"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(lines.len(), 5, "{}", run.stdout);
+    assert!(lines[0].starts_with("NAME "), "{}", lines[0]);
+    assert!(lines[1].starts_with("build  build "), "{}", lines[1]);
+    assert!(
+        lines[4].starts_with("slow   experiment  no "),
+        "{}",
+        lines[4]
+    );
+
+    let run = project.run(&["gate", "list", "--json"]);
+    let gates: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(gates.as_array().unwrap().len(), 4);
+    assert_eq!(
+        gates[3],
+        json!({
+            "name": "slow",
+            "run": "true",
+            "stage": "experiment",
+            "required": false,
+            "timeout_ms": 600_000,
+            "idle_timeout_ms": null,
+            "retries": 0,
+            "parallel": false,
+            "max_output_bytes": 268_435_456,
+        })
+    );
+}
+
+#[test]
+fn a_failing_gate_fails_the_run_and_shows_why() {
+    let project = Project::new(GATES);
+    let run = project.gate_run(&[]);
+
+    assert_eq!(run.code, FAILURE, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert!(lines[0].starts_with("build  passed "), "{}", run.stdout);
+    assert!(
+        lines[1].starts_with("test   FAILED   exited with code 101, "),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        lines[2].starts_with("lint   not run  the required gate \"test\" failed"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("--- test: the end of its stderr ---\ntest api::lists ... FAILED\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("verdict  fail: test failed; lint not run"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("failure  "), "{}", run.stdout);
+    assert_eq!(
+        run.stderr,
+        "treadmill: the gates did not pass: test failed; lint not run\n"
+    );
+
+    // The full output is in the files.
+    assert_eq!(
+        fs::read_to_string(project.out().join("build.1.stdout")).unwrap(),
+        "compiling\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project.out().join("test.1.stderr")).unwrap(),
+        "test api::lists ... FAILED\n"
+    );
+    // The gate after the failure did not run.
+    assert!(!project.dir.path().join("lint-ran").exists());
+}
+
+#[test]
+fn chosen_gates_run_in_configuration_order_and_can_pass() {
+    let project = Project::new(GATES);
+    let run = project.gate_run(&["lint", "build"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert!(lines[0].starts_with("build  passed"), "{}", run.stdout);
+    assert!(lines[1].starts_with("lint   passed"), "{}", run.stdout);
+    assert!(run.stdout.contains("verdict  pass\n"), "{}", run.stdout);
+    assert_eq!(run.stderr, "");
+
+    // Without --workdir the gates run where the configuration file is.
+    let ran_in = fs::read_to_string(project.dir.path().join("where-it-ran")).unwrap();
+    assert_eq!(
+        Path::new(ran_in.trim_end()),
+        fs::canonicalize(project.dir.path()).unwrap()
+    );
+
+    let run = project.gate_run(&["nope"]);
+    assert_eq!(run.code, USAGE);
+    assert_eq!(
+        run.stderr,
+        "treadmill: there is no gate named \"nope\"; the gates are: build, test, lint, slow\n"
+    );
+}
+
+#[test]
+fn the_working_tree_the_stage_and_keep_going_can_be_chosen() {
+    let project = Project::new(GATES);
+    let tree = project.tree();
+    let run = project.gate_run(&[
+        "--workdir",
+        tree.to_str().unwrap(),
+        "--stage",
+        "build",
+        "--keep-going",
+        "--json",
+    ]);
+    assert_eq!(run.code, FAILURE, "{}", run.stderr);
+    let output: Value = serde_json::from_str(&run.stdout).unwrap();
+    let results = output["report"]["results"].as_array().unwrap();
+    // The build stage leaves out the experiment-only gate.
+    let summary: Vec<(&str, &str)> = results
+        .iter()
+        .map(|result| {
+            (
+                result["name"].as_str().unwrap(),
+                result["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [("build", "passed"), ("test", "failed"), ("lint", "passed")]
+    );
+    assert_eq!(output["report"]["verdict"]["verdict"], "fail");
+    assert_eq!(output["report"]["verdict"]["not_run"], json!([]));
+    assert_eq!(output["workdir"], json!(tree));
+    // The gates ran in the chosen tree.
+    assert!(tree.join("lint-ran").exists());
+    assert_eq!(
+        Path::new(
+            fs::read_to_string(tree.join("where-it-ran"))
+                .unwrap()
+                .trim_end()
+        ),
+        fs::canonicalize(&tree).unwrap()
+    );
+}
+
+#[test]
+fn a_time_limit_stops_a_run_and_bad_options_are_usage_errors() {
+    let project = Project::new(
+        "version = 1\n[campaign]\nname = \"demo\"\n\
+         [[gate]]\nname = \"forever\"\nrun = \"sleep 600\"\n",
+    );
+    let started = Instant::now();
+    let run = project.gate_run(&["--time-limit", "300ms"]);
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(run.code, FAILURE, "{}", run.stderr);
+    assert!(
+        run.stdout.contains("forever  FAILED   timed out after 0."),
+        "{}",
+        run.stdout
+    );
+
+    for bad in ["10", "0s", "soon"] {
+        let run = project.gate_run(&["--time-limit", bad]);
+        assert_eq!(run.code, USAGE, "{bad}: {}", run.stderr);
+        assert!(run.stderr.contains("--time-limit: "), "{}", run.stderr);
+    }
+
+    let missing = project.dir.path().join("no-such-tree");
+    let run = project.gate_run(&["--workdir", missing.to_str().unwrap()]);
+    assert_eq!(run.code, USAGE, "{}", run.stderr);
+    assert!(run.stderr.contains("is not a directory"), "{}", run.stderr);
+
+    let empty = Project::new("version = 1\n[campaign]\nname = \"demo\"\n");
+    let run = empty.gate_run(&[]);
+    assert_eq!(run.code, USAGE);
+    assert!(run.stderr.contains("defines no gates"), "{}", run.stderr);
+}
+
+#[test]
+fn without_an_output_directory_a_fresh_private_one_is_made() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new(
+        "version = 1\n[campaign]\nname = \"demo\"\n[[gate]]\nname = \"hello\"\nrun = \"echo hi\"\n",
+    );
+    let run = project.run(&["gate", "run"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    let dir = run
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("output   "))
+        .map(PathBuf::from)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("hello.1.stdout")).unwrap(),
+        "hi\n"
+    );
+    let mode = fs::metadata(&dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// True while the process runs code; a zombie does not count.
+fn is_running(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rfind(')')
+        .and_then(|end| stat[end + 1..].split_ascii_whitespace().next());
+    !matches!(state, Some("Z" | "X") | None)
+}
+
+#[test]
+fn an_interrupt_ends_the_gates_before_the_command_exits() {
+    let project = Project::new(
+        "version = 1\n[campaign]\nname = \"demo\"\n\
+         [[gate]]\nname = \"long\"\nrun = \"sleep 600 & echo $! > helper.pid; echo $$ > gate.pid; touch ready; wait\"\n\
+         [[gate]]\nname = \"after\"\nrun = \"touch after-ran\"\n",
+    );
+    let out = project.out();
+    let child = project
+        .command(&["gate", "run", "--out-dir", out.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let started = Instant::now();
+    let ready = project.dir.path().join("ready");
+    while !ready.exists() {
+        assert!(started.elapsed() < Duration::from_secs(60), "never ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid_in = |file: &str| -> u32 {
+        fs::read_to_string(project.dir.path().join(file))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let (gate, helper) = (pid_in("gate.pid"), pid_in("helper.pid"));
+    assert!(is_running(gate) && is_running(helper));
+
+    // What a terminal does on Ctrl-C, sent to the command alone: the gate
+    // is in a process group of its own and does not get the signal.
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let output = child.wait_with_output().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(output.status.code(), Some(FAILURE));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr, "treadmill: interrupted before the gates finished\n");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("long   not run  cancelled"), "{stdout}");
+    assert!(
+        stdout.contains("after  not run  the run was cancelled"),
+        "{stdout}"
+    );
+
+    // By the time the command has exited, nothing it started is running.
+    assert!(!is_running(gate), "the gate's shell survived");
+    assert!(!is_running(helper), "the gate's helper survived");
+    assert!(!project.dir.path().join("after-ran").exists());
+}
+
+#[test]
+fn gate_and_config_commands_ignore_the_campaign_location() {
+    // No state directory, no campaign name, no HOME: these commands work
+    // on the configuration file alone.
+    let project = Project::new(GATES);
+    let run = project.run(&["gate", "list"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    // A command that does need a campaign still says so.
+    let run = project.run(&["status"]);
+    assert_eq!(run.code, USAGE);
+    assert!(run.stderr.contains("which campaign?"), "{}", run.stderr);
+}
+
+#[test]
+fn the_configuration_of_this_repository_is_accepted() {
+    // The file at the root is the example the documentation points to, and
+    // what `treadmill gate run` uses on this repository itself. It must keep
+    // passing as the format grows.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config = root.join("treadmill.toml");
+    let project = Project::new("");
+    let run = project.run(&["config", "check", "--config", config.to_str().unwrap()]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+
+    let run = project.run(&[
+        "gate",
+        "list",
+        "--json",
+        "--config",
+        config.to_str().unwrap(),
+    ]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    let gates: Value = serde_json::from_str(&run.stdout).unwrap();
+    let names: Vec<&str> = gates
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gate| gate["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["fmt", "clippy", "test", "doc"]);
 }
