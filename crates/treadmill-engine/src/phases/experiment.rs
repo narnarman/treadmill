@@ -1,8 +1,11 @@
-//! EXPERIMENT: every gate judges the commit that would be merged, and the
-//! plan's criteria are checked against the result.
+//! EXPERIMENT: every gate judges the commit that would be merged, the
+//! plan's criteria are checked against the result, and the campaign's
+//! metrics are measured on it and compared with the commit it started from.
 //!
 //! ```text
-//! experiment.gates    the tree is made equal to the commit, all gates run
+//! experiment.gates    the tree is made equal to the commit, all gates run;
+//!                     then the experiments, here and on the base commit
+//!                     when that one was not measured before
 //! experiment.comment  the result is put on the change
 //! ```
 //!
@@ -13,9 +16,9 @@ use serde_json::json;
 use treadmill_core::{FailureKind, Phase, PhaseOutcome};
 use treadmill_forge::ChangeId;
 
-use super::{judgement_text, unmet_criteria};
+use super::{Judging, judgement_text, metric_problems, unmet_criteria};
 use crate::names;
-use crate::run::{Flow, Run};
+use crate::run::{Flow, Run, clip};
 
 impl Run<'_> {
     pub(crate) fn experiment(&mut self, iter: u64) -> Result<PhaseOutcome, Flow> {
@@ -30,19 +33,19 @@ impl Run<'_> {
             ));
         };
 
+        let base = self.base()?;
+
         let judged = self.step(
             iter,
             "experiment.gates",
             json!({"head": commit.as_str()}),
             |run| {
-                run.judge(
-                    iter,
-                    Phase::Experiment,
-                    "experiment",
-                    "experiment.gates",
-                    &commit,
-                    &accepted,
-                )
+                let at = Judging {
+                    phase: Phase::Experiment,
+                    part: "experiment",
+                    source: "experiment.gates",
+                };
+                run.judge(iter, at, &base, &commit, &accepted)
             },
         )?;
 
@@ -84,6 +87,13 @@ impl Run<'_> {
             return Err(Flow::failed(
                 FailureKind::AcceptanceUnmet,
                 format!("not met: {}", unmet.join(", ")),
+            ));
+        }
+        let worse = metric_problems(&judged);
+        if !worse.is_empty() {
+            return Err(Flow::failed(
+                FailureKind::Regression,
+                clip(&worse.join("; "), 500),
             ));
         }
         Ok(PhaseOutcome::Passed)

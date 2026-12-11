@@ -31,6 +31,7 @@ use treadmill_forge::{Forge, ForgeError};
 use treadmill_git::Oid;
 
 use crate::error::EngineError;
+use crate::experiments::{ExperimentReport, ExperimentRun};
 use crate::gates::{GateError, GateReport, GateRun};
 use crate::names;
 use crate::ports::PortError;
@@ -557,6 +558,58 @@ impl Run<'_> {
         if report.cancelled {
             return Err(Flow::Interrupted(
                 "the gates were stopped because the engine was asked to stop".to_owned(),
+            ));
+        }
+        Ok(report)
+    }
+
+    /// Runs the campaign's experiments in the iteration's working tree and
+    /// records the time they took. `part` names the directory of the output
+    /// files below the iteration's run directory.
+    ///
+    /// A run that was cut short says nothing about the tree, and is not a
+    /// result: stopped on request, the step stays open; out of the time the
+    /// phase had left, the phase fails for that.
+    pub(crate) fn run_experiments(
+        &mut self,
+        iter: u64,
+        phase: Phase,
+        part: &str,
+        source: &str,
+    ) -> Result<ExperimentReport, Flow> {
+        let loaded = self.loaded()?;
+        let time_limit =
+            loaded
+                .config
+                .policy
+                .budget
+                .remaining_wall_clock(self.state(), self.now(), Some(phase));
+        let out_dir = self.world.host.run_dir(&names::run_dir(iter, part));
+        let workdir = self.world.workspace.tree_dir(iter);
+        // An experiment no metric reads is not run.
+        let experiments = loaded.config.measured_experiments();
+        let run = ExperimentRun {
+            env_allow: &loaded.config.sandbox.env_allow,
+            time_limit,
+            ..ExperimentRun::new(&experiments, &workdir, &out_dir)
+        };
+        let report = self.world.runner.experiments(&run, self.world.cancel)?;
+        self.charge(
+            iter,
+            phase,
+            Usage::from_wall_clock(Duration::from_millis(report.duration_ms)),
+            false,
+            source,
+        )?;
+        if report.cancelled {
+            return Err(Flow::Interrupted(
+                "the experiments were stopped because the engine was asked to stop".to_owned(),
+            ));
+        }
+        if report.out_of_time {
+            return Err(Flow::failed(
+                FailureKind::BudgetExhausted,
+                "the time the phase had left ran out before every experiment had run",
             ));
         }
         Ok(report)

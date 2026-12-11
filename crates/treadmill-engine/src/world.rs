@@ -26,6 +26,7 @@ use treadmill_ledger::write_atomic;
 use treadmill_proc::Cancel;
 
 use crate::control;
+use crate::experiments::{ExperimentReport, ExperimentRun, run_experiments};
 use crate::gates::{GateError, GateReport, GateRun, run_gates};
 use crate::names::{self, REMOTE};
 use crate::ports::{Changed, Host, PortError, Runner, StopRequest, TakeIn, Workspace, below};
@@ -481,6 +482,14 @@ pub struct ProcessRunner;
 impl Runner for ProcessRunner {
     fn gates(&self, run: &GateRun<'_>, cancel: &Cancel) -> Result<GateReport, GateError> {
         run_gates(run, cancel)
+    }
+
+    fn experiments(
+        &self,
+        run: &ExperimentRun<'_>,
+        cancel: &Cancel,
+    ) -> Result<ExperimentReport, GateError> {
+        run_experiments(run, cancel)
     }
 
     fn agent(

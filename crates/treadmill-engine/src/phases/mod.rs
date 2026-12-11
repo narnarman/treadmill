@@ -11,9 +11,13 @@ mod plan;
 
 pub use feedback::MAX_MERGE_ROUNDS;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use treadmill_agent::Rendered;
-use treadmill_core::{Check, FailureKind, MAX_FINDINGS, PathChange, Phase, Plan, scan_secrets};
+use treadmill_core::{
+    Check, FailureKind, MAX_FINDINGS, Measured, PathChange, Phase, Plan, judge_metric,
+    measurement_fingerprint, scan_secrets, show_number, summarize,
+};
 use treadmill_git::Oid;
 
 use crate::names::{self, BACKLOG_DIR};
@@ -30,6 +34,38 @@ pub(crate) const MAX_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
 /// How many earlier iterations a planner is told about.
 pub(crate) const HISTORY_LEN: u64 = 8;
+
+/// What was measured on a commit, as it is kept below the state directory.
+///
+/// The record saves measuring a commit twice: the commit a change is
+/// compared with was, as often as not, measured when an earlier iteration
+/// proposed it. A record that is lost, or that was taken with other
+/// experiments than the campaign has now, is no record, and the commit is
+/// measured again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Measurement {
+    /// The commit the numbers are about.
+    pub(crate) commit: String,
+    /// What was measured and how
+    /// ([`measurement_fingerprint`]).
+    pub(crate) fingerprint: String,
+    /// One value per metric.
+    pub(crate) metrics: Vec<Measured>,
+    /// The commit the experiments ran on, when that is another one: a
+    /// commit that holds the same apart from an iteration's own documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) measured_on: Option<String>,
+}
+
+/// Where a judgement is made: the phase that pays for it, the directory
+/// below the iteration's run directory that keeps what its runs print, and
+/// the step it is the action of.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Judging<'a> {
+    pub(crate) phase: Phase,
+    pub(crate) part: &'a str,
+    pub(crate) source: &'a str,
+}
 
 /// The plan of the iteration as the engine accepted it. It is kept in the
 /// ledger, so that nothing done to the file afterwards changes what the
@@ -186,14 +222,116 @@ impl Run<'_> {
         Ok(json!({"commit": commit.as_str(), "findings": findings}))
     }
 
-    /// Runs every gate on exactly `commit` and checks the plan's criteria
-    /// against the result. This is the action of a judging step.
+    /// The measurement of `commit` on record, when it was taken the way
+    /// the campaign measures now.
+    fn measurement_on_record(&self, commit: &Oid, fingerprint: &str) -> Option<Measurement> {
+        let path = names::measurement_file(commit.as_str());
+        let bytes = self.world.host.read_record(&path).ok()??;
+        let found: Measurement = serde_json::from_slice(&bytes).ok()?;
+        (found.commit == commit.as_str() && found.fingerprint == fingerprint).then_some(found)
+    }
+
+    /// The campaign's metrics on `commit`: from the record when the commit
+    /// was measured before, and otherwise measured now, in the iteration's
+    /// working tree.
+    ///
+    /// To measure, the tree is made to hold exactly the commit, whichever
+    /// commit that is, and is put back on the iteration's branch afterwards.
+    /// The branch itself is not touched.
+    pub(crate) fn measured(
+        &mut self,
+        iter: u64,
+        at: Judging<'_>,
+        commit: &Oid,
+    ) -> Result<Vec<Measured>, Flow> {
+        let fingerprint = {
+            let config = &self.loaded()?.config;
+            measurement_fingerprint(&config.experiments, &config.metrics).to_string()
+        };
+        if let Some(found) = self.measurement_on_record(commit, &fingerprint) {
+            return Ok(found.metrics);
+        }
+
+        let workspace = self.world.workspace;
+        workspace.reset_to(iter, commit)?;
+        let part = format!("{}/metrics-{}", at.part, commit.short(12));
+        let report = self.run_experiments(iter, at.phase, &part, at.source);
+        // What the experiments left lying around goes with this; the tree
+        // is the branch again, whatever became of the run.
+        let restored = workspace.restore(iter);
+        let report = report?;
+        restored?;
+
+        let metrics = {
+            let config = &self.loaded()?.config;
+            summarize(
+                &config.metrics,
+                &config.experiments,
+                &report.by_experiment(),
+            )
+        };
+        // The whole report is kept next to the output of the trials.
+        if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
+            let path = format!("{}/experiments.json", names::run_dir(iter, &part));
+            let _ = self.world.host.write_record(&path, &bytes);
+        }
+        let record = Measurement {
+            commit: commit.as_str().to_owned(),
+            fingerprint,
+            metrics: metrics.clone(),
+            measured_on: None,
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+            let _ = self
+                .world
+                .host
+                .write_record(&names::measurement_file(commit.as_str()), &bytes);
+        }
+        Ok(metrics)
+    }
+
+    /// Notes that `commit` measures as `like` does: it holds the same apart
+    /// from an iteration's own documents. The commit a merge puts on the
+    /// base branch gets the numbers of the commit that was judged this way,
+    /// and the next iteration finds its baseline measured.
+    pub(crate) fn measured_like(&self, commit: &Oid, like: &Oid) {
+        let Ok(loaded) = self.loaded() else {
+            return;
+        };
+        let config = &loaded.config;
+        if config.metrics.is_empty() || commit == like {
+            return;
+        }
+        let fingerprint = measurement_fingerprint(&config.experiments, &config.metrics).to_string();
+        let Some(found) = self.measurement_on_record(like, &fingerprint) else {
+            return;
+        };
+        let record = Measurement {
+            commit: commit.as_str().to_owned(),
+            measured_on: Some(found.measured_on.unwrap_or(found.commit)),
+            ..found
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+            let _ = self
+                .world
+                .host
+                .write_record(&names::measurement_file(commit.as_str()), &bytes);
+        }
+    }
+
+    /// Runs every gate on exactly `commit`, checks the plan's criteria
+    /// against the result and, when the campaign has metrics, measures the
+    /// commit and compares it with `base`, the commit it would be merged
+    /// onto. This is the action of a judging step.
+    ///
+    /// The metrics are measured only on a commit that passed everything
+    /// else: an experiment on a tree that does not build says little, and
+    /// costs as much.
     pub(crate) fn judge(
         &mut self,
         iter: u64,
-        phase: Phase,
-        part: &str,
-        source: &str,
+        at: Judging<'_>,
+        base: &Oid,
         commit: &Oid,
         accepted: &Accepted,
     ) -> Result<Value, Flow> {
@@ -212,7 +350,7 @@ impl Run<'_> {
             ));
         }
         let gates = self.loaded()?.config.gates.clone();
-        let report = self.run_gates(iter, phase, part, &gates, true, source)?;
+        let report = self.run_gates(iter, at.phase, at.part, &gates, true, at.source)?;
 
         let passed = report.verdict.passed();
         let mut criteria = Vec::new();
@@ -239,24 +377,84 @@ impl Run<'_> {
 
         // The whole report is kept next to the output of the gates.
         if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
-            let path = format!("{}/gates.json", names::run_dir(iter, part));
+            let path = format!("{}/gates.json", names::run_dir(iter, at.part));
             let _ = self.world.host.write_record(&path, &bytes);
         }
         let (failed, not_run): (Vec<String>, Vec<String>) = match &report.verdict {
             treadmill_core::Verdict::Pass { .. } => (Vec::new(), Vec::new()),
             treadmill_core::Verdict::Fail { failed, not_run } => (failed.clone(), not_run.clone()),
         };
+
+        let mut metrics = Vec::new();
+        let mut worse: Vec<String> = Vec::new();
+        let defined = self.loaded()?.config.metrics.clone();
+        if passed && unmet == 0 && !defined.is_empty() {
+            let now = self.measured(iter, at, commit)?;
+            let before = self.measured(iter, at, base)?;
+            let of = |measured: &[Measured], name: &str| {
+                measured
+                    .iter()
+                    .find(|one| one.name == name)
+                    .cloned()
+                    .unwrap_or_else(|| Measured {
+                        name: name.to_owned(),
+                        value: None,
+                        note: Some("it was not measured".to_owned()),
+                    })
+            };
+            for metric in &defined {
+                let (value, baseline) = (of(&now, &metric.name), of(&before, &metric.name));
+                let problem = judge_metric(metric, value.value, baseline.value)
+                    .map(|problem| format!("{} {problem}", metric.name));
+                metrics.push(json!({
+                    "name": metric.name,
+                    "value": value.value,
+                    "baseline": baseline.value,
+                    "rule": metric.rule(),
+                    "note": value.note.as_deref().map(|note| clip(note, 200)),
+                    "problem": problem,
+                }));
+                worse.extend(problem);
+            }
+        }
+
         Ok(json!({
             "head": commit.as_str(),
+            "base": base.as_str(),
             "verdict": if passed { "pass" } else { "fail" },
             "failed": failed,
             "not_run": not_run,
             "unmet": unmet,
             "criteria": criteria,
+            "metrics": metrics,
+            "worse": worse,
             "gates": clip(&gate_lines(&report), 2000),
             "excerpt": if passed { String::new() } else { failure_excerpt(&report, 1500) },
         }))
     }
+}
+
+/// What a judging step found wrong with the campaign's metrics, one
+/// sentence per metric, such as `play.rate is 0.75, worse than the 0.8 it
+/// was before`. Empty when no metric turns the change down.
+///
+/// This is the third part of a judgement, after the gates and the plan's
+/// criteria. A judgement lets a change through only when all three do.
+pub(crate) fn metric_problems(judged: &Value) -> Vec<String> {
+    judged["worse"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|problem| problem.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Whether a judging step let the commit through: the gates passed, the
+/// plan's criteria are met, and no metric turns the change down.
+pub(crate) fn let_through(judged: &Value) -> bool {
+    judged["verdict"].as_str() == Some("pass")
+        && unmet_criteria(judged).is_empty()
+        && metric_problems(judged).is_empty()
 }
 
 /// What a scan step found, as a sentence. `None` when it found nothing.
@@ -339,6 +537,30 @@ pub(crate) fn judgement_text(judged: &Value) -> String {
                 },
                 criterion["text"].as_str().unwrap_or(""),
                 criterion["check"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    if let Some(metrics) = judged["metrics"].as_array()
+        && !metrics.is_empty()
+    {
+        text.push_str("\n\nMetrics, against the commit the change would be merged onto:\n");
+        for metric in metrics {
+            let number = |field: &str| metric[field].as_f64().map(show_number);
+            let value = match (number("value"), metric["note"].as_str()) {
+                (Some(value), _) => value,
+                (None, Some(note)) => format!("no value ({note})"),
+                (None, None) => "no value".to_owned(),
+            };
+            text.push_str(&format!(
+                "\n- [{}] `{}`: {value}, was {} ({})",
+                if metric["problem"].is_null() {
+                    "x"
+                } else {
+                    " "
+                },
+                metric["name"].as_str().unwrap_or("?"),
+                number("baseline").unwrap_or_else(|| "not measured before".to_owned()),
+                metric["rule"].as_str().unwrap_or(""),
             ));
         }
     }

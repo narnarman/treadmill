@@ -47,6 +47,17 @@ pub(crate) enum Act {
     BuildAddsDependency,
     /// The builder writes something shaped like a credential.
     BuildLeaksSecret,
+    /// What is built passes every gate and scores ten points less in the
+    /// campaign's experiment, where it has one.
+    BuildLowersScore,
+    /// What is built scores ten points more.
+    BuildRaisesScore,
+    /// What is built scores three points less: less than a campaign that
+    /// measures minds.
+    BuildNudgesScore,
+    /// What is built makes the campaign's experiment fail, so that it
+    /// reports nothing.
+    BuildSilencesExperiment,
     /// The builder's first call runs into a usage limit.
     BuildLimitedOnce,
     /// The builder cannot be started the first time.
@@ -70,10 +81,17 @@ pub(crate) enum Act {
     /// The look back removes the file the plan asked for. The gates do not
     /// mind; the plan's criteria do.
     FeedbackRemovesWork,
+    /// The look back changes the code so that it scores ten points less.
+    /// The gates do not mind, and neither do the plan's criteria.
+    FeedbackLowersScore,
     /// Somebody else pushes to the base branch just before the merge.
     BaseMoves,
     /// Somebody else changes the same file on the base branch.
     BaseConflicts,
+    /// Somebody else pushes work that scores twenty points more to the
+    /// base branch just before the merge. What is built here scores three
+    /// points less than what it started from.
+    BaseGetsBetter,
     /// A person holds the change.
     Held,
     /// The forge cannot be reached for the first merge, and by the time the
@@ -128,7 +146,7 @@ impl Act {
 
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 31] = [
+    pub(crate) const ORDINARY: [Self; 37] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -143,6 +161,10 @@ impl Act {
         Self::BuildDeletesTest,
         Self::BuildAddsDependency,
         Self::BuildLeaksSecret,
+        Self::BuildLowersScore,
+        Self::BuildRaisesScore,
+        Self::BuildNudgesScore,
+        Self::BuildSilencesExperiment,
         Self::BuildLimitedOnce,
         Self::BuildCannotStartOnce,
         Self::FeedbackSilent,
@@ -151,8 +173,10 @@ impl Act {
         Self::FeedbackBreaksCode,
         Self::FeedbackLeaksSecret,
         Self::FeedbackRemovesWork,
+        Self::FeedbackLowersScore,
         Self::BaseMoves,
         Self::BaseConflicts,
+        Self::BaseGetsBetter,
         Self::ChecksSlow,
         Self::ChecksFail,
         Self::ChecksNeverReport,
@@ -171,6 +195,15 @@ pub(crate) const DEPENDENCY_FILE: &str = "tools/Cargo.toml";
 pub(crate) fn token() -> String {
     format!("{}{}", ["gh", "p_"].concat(), "a".repeat(36))
 }
+
+/// A line that changes what the simulated experiment reports as the score
+/// of a tree, by `points`.
+pub(crate) fn score(points: i32) -> String {
+    format!("SCORE {points}\n")
+}
+
+/// The line that makes the simulated experiment fail.
+pub(crate) const SILENCE: &str = "NO_SCORE\n";
 
 /// The file the builder writes for a backlog item.
 pub(crate) fn work_file(item: &str) -> String {
@@ -330,6 +363,12 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
             write(&path, &good)?;
             write("src/settings.txt", &format!("token = {}\n", token()))?;
         }
+        Act::BuildLowersScore => write(&path, &format!("{good}{}", score(-10)))?,
+        Act::BuildRaisesScore => write(&path, &format!("{good}{}", score(10)))?,
+        Act::BuildNudgesScore | Act::BaseGetsBetter => {
+            write(&path, &format!("{good}{}", score(-3)))?;
+        }
+        Act::BuildSilencesExperiment => write(&path, &format!("{good}{SILENCE}"))?,
         Act::BuildLimitedOnce if first_time("limited") => {
             return Ok(AgentStatus::RateLimited {
                 until: sim.now().checked_add(Duration::from_secs(600)),
@@ -388,6 +427,15 @@ fn feedback(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStat
         Act::FeedbackRemovesWork => {
             write(&names::report_file(iter), &report)?;
             sim.remove_in_tree(iter, &work)?;
+        }
+        Act::FeedbackLowersScore => {
+            write(&names::report_file(iter), &report)?;
+            let files = sim.tree(iter).unwrap_or_default();
+            let before = text(&files, &work).unwrap_or_default();
+            let lowered = score(-10);
+            if !before.ends_with(&lowered) {
+                write(&work, &format!("{before}{lowered}"))?;
+            }
         }
         _ => write(&names::report_file(iter), &report)?,
     }
