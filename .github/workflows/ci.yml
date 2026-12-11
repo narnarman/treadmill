@@ -72,6 +72,31 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo "+$MSRV" test --workspace --locked
 
+  # The oldest git the engine accepts, as Ubuntu 22.04 packages it. Every
+  # other job runs with the runner's git, which is years newer, so without
+  # this job nothing would notice the use of an option that 2.34 lacks.
+  git-min:
+    name: test (oldest git)
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      # Keep in step with MIN_VERSION in crates/treadmill-git/src/run.rs.
+      GIT_SERIES: "2.34."
+    steps:
+      - name: Install git, a linker and rustup
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates curl gcc libc6-dev git
+          curl --proto '=https' --tlsv1.2 --silent --show-error --fail https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The job is worth something only with the oldest git
+        run: git --version | grep --fixed-strings "git version $GIT_SERIES"
+      - run: cargo +stable test --package treadmill-git --package treadmill-forge --locked
+
   doc:
     name: docs
     runs-on: ubuntu-latest
@@ -101,7 +126,7 @@ jobs:
   ok:
     name: CI ok
     if: always()
-    needs: [fmt, clippy, test, msrv, doc, deny]
+    needs: [fmt, clippy, test, msrv, git-min, doc, deny]
     runs-on: ubuntu-latest
     steps:
       - name: Every job must have succeeded

@@ -694,6 +694,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "treadmill-forge"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "treadmill-git",
+ "treadmill-ledger",
+ "treadmill-proc",
+]
+
+[[package]]
+name = "treadmill-git"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "treadmill-proc",
+]
+
+[[package]]
 name = "treadmill-ledger"
 version = "0.0.0"
 dependencies = [
