@@ -197,8 +197,8 @@ next        look whether a person has decided the change that is waiting
 
 - `engine`은 지금 틱이 일하고 있는지다. 일하고 있으면 그 프로세스 번호가 나온다.
 - `request`는 일하는 엔진이 아직 읽지 않은 멈춤 요청이 있을 때 나온다.
-- `finished`의 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
-- 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
+- `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
+- 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못했거나 병합 뒤의 base를 검증하지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
 - 지금까지 쓴 시간, 토큰, 비용, 에이전트 호출 수는 `--json`의 `state.budget.total`에 있다. 호출 하나하나의 값은 원장의 `budget.charged` 기록에 있다.
 
 경고는 표준 오류로, `--json`에서는 `warnings` 배열로 나온다.
@@ -402,10 +402,12 @@ now:  the merge of iteration 1 left the base branch failing the gates; waiting f
 **되돌리는 PR을 만들 수 없었다.** 검증하는 사이에 base가 또 움직였거나, base에 들어간 커밋이 엔진이 요청한 병합의 모양이 아닌 경우다(부모가 둘 이상이거나 첫 줄이 엔진이 준 것과 다르다). 이런 커밋을 기계적으로 뒤집으면 다른 사람의 일까지 지우거나 반만 되돌리게 되므로 엔진은 손대지 않는다. 원래 PR에 사정을 코멘트로 남기고(`treadmill:i000001:verify`), 이터레이션을 `broken`으로 끝내고, **캠페인을 일시정지한다.** 깨진 base 위에 다음 일을 쌓지 않기 위해서다.
 
 ```
-now:  the campaign is paused (the merge of iteration 1 left the base branch failing the gates, and the engine could not undo it; repair the base branch, then resume the campaign)
+now:  the campaign is paused (the merge of iteration 1 left the base branch failing the gates or unchecked, and the engine did not undo it; look at the base branch and repair it if it needs that, then resume the campaign)
 ```
 
 base를 고친 뒤 `treadmill resume`으로 다시 돌린다. 여기서도 엔진은 고쳐졌는지 따로 확인하지 않는다.
+
+**병합 뒤의 일을 끝내지 못했을 때도 같은 곳으로 온다.** 원격이나 GitHub가 한동안 답하지 않아 검증이나 되돌리기의 스텝이 다섯 번 실패했거나, 엔진이 그 단계에서 거듭 죽은 경우다. 되돌리는 PR이 이미 열려 있으면 그 PR이 사람을 기다리고(위의 첫 경우), 아니면 `broken`으로 끝나고 캠페인이 일시정지한다. 검증을 끝내지 못한 것이면 base는 멀쩡할 수도 있다. 위 문장의 `or unchecked`가 그 뜻이다. 어느 스텝이 무슨 오류로 실패했는지는 원장의 `feedback.gave_up` 스텝과 원래 PR의 코멘트에 있다. base를 확인하고 `treadmill resume`을 한다.
 
 - `reverted`와 `broken`은 둘 다 차단기와 백오프에서 실패로 센다.
 - 어떤 게이트가 어떻게 실패했는지는 `<상태 디렉터리>/runs/i000001/report.md`의 `feedback.verify` 절과 원장의 같은 이름의 스텝에 있다.
