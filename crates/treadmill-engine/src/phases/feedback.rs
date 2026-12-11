@@ -43,13 +43,13 @@
 
 use serde_json::{Value, json};
 use treadmill_core::{
-    Disposition, Event, FailureKind, ItemStatus, MAX_ITEM_BYTES, MergeDecision, MergeInput, Phase,
-    PhaseOutcome, PhaseState, StepState, evaluate, set_status,
+    Concern, Disposition, Event, FailureKind, ItemStatus, MAX_ITEM_BYTES, MergeDecision,
+    MergeInput, Phase, PhaseOutcome, PhaseState, StepState, evaluate, set_status,
 };
 use treadmill_forge::{ChangeId, ChangeState, MergeRequest, MergeResult};
 use treadmill_git::Oid;
 
-use super::{Accepted, MAX_DOC_BYTES, findings_text, judgement_text};
+use super::{Accepted, MAX_DOC_BYTES, findings_text, judgement_text, unmet_criteria};
 use crate::names::{self, BACKLOG_DIR};
 use crate::ports::TakeIn;
 use crate::report::{Summary, bullet_list, outcome_word};
@@ -352,7 +352,7 @@ impl Run<'_> {
             let Some(judged) = self.done(&key) else {
                 continue;
             };
-            if judged["verdict"].as_str() != Some("pass") {
+            if judged["verdict"].as_str() != Some("pass") || !unmet_criteria(judged).is_empty() {
                 continue;
             }
             let Some(commit) = oid_of(judged, "head") else {
@@ -420,6 +420,21 @@ impl Run<'_> {
                         ),
                     );
                 }
+                // The plan's criteria are judged on the commit that would
+                // be merged, as the gates are: the look back, or a base
+                // branch that was taken in, can undo what the experiment
+                // found in place.
+                let unmet = unmet_criteria(&judged);
+                if !unmet.is_empty() {
+                    return self.close(
+                        iter,
+                        id,
+                        &format!(
+                            "the plan's acceptance criteria are not met on the final commit: {}",
+                            unmet.join(", ")
+                        ),
+                    );
+                }
             }
 
             let policy = self.step(
@@ -477,6 +492,18 @@ impl Run<'_> {
                 Ok(json!({}))
             })?;
             let merged = self.step(iter, &merge_key, json!({"head": head.as_str()}), |run| {
+                // The policy looked at the hold once, and its answer is on
+                // record. This step can be done again much later, after a
+                // failure and a wait, and a person may have put the change
+                // on hold in between. A change that is merged already is
+                // past holding: the forge answers for it below.
+                let held_now =
+                    run.world.forge.find_change(branch)?.is_some_and(|change| {
+                        change.held && matches!(change.state, ChangeState::Open)
+                    });
+                if held_now {
+                    return Ok(json!({"result": "held"}));
+                }
                 let request = MergeRequest {
                     expected_head: head.clone(),
                     message: message.clone(),
@@ -517,6 +544,9 @@ impl Run<'_> {
                         id,
                         &["somebody else pushed to the branch of this change".to_owned()],
                     );
+                }
+                Some("held") => {
+                    return self.escalate(iter, id, &[Concern::Held.to_string()]);
                 }
                 _ => {
                     return self.escalate(

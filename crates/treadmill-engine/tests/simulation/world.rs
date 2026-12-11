@@ -1266,6 +1266,31 @@ impl Sim {
     }
 }
 
+impl Sim {
+    /// The forge that cannot be reached once, when the script of the
+    /// iteration says so, and the person who puts the change on hold while
+    /// the engine waits to try again.
+    fn unreachable_once_and_then_held(&self, head: &str) -> Result<(), PortError> {
+        let Some(iter) = iteration_of(head) else {
+            return Ok(());
+        };
+        if self.act(iter) != Act::HeldWhileMergeWaits {
+            return Ok(());
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !inner
+            .happened
+            .insert((iter, "merge could not reach the forge"))
+        {
+            return Ok(());
+        }
+        if let Some(change) = inner.changes.get_mut(head) {
+            change.held = true;
+        }
+        Err(PortError::new("the forge could not be reached"))
+    }
+}
+
 impl Forge for Sim {
     fn kind(&self) -> &'static str {
         "sim"
@@ -1350,6 +1375,8 @@ impl Forge for Sim {
         let head_branch = id.as_str();
         self.faults.alive().map_err(forge_error)?;
         self.others_before_merge(head_branch);
+        self.unreachable_once_and_then_held(head_branch)
+            .map_err(forge_error)?;
 
         // The checks, and the commit that is to become the new base.
         let prepared = self
@@ -1502,6 +1529,21 @@ impl Sim {
             !inner.changes[head_branch].held,
             "iteration {iter} is being merged although a person holds the change"
         );
+
+        // What the plan asked for is in what is merged. The plan in the
+        // tree is the accepted one: the engine writes it back with the
+        // report.
+        let plan = text(&merged, &names::plan_file(iter))
+            .unwrap_or_else(|| panic!("iteration {iter} is being merged without its plan"));
+        let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+        for criterion in plan["acceptance"].as_array().into_iter().flatten() {
+            if let Some(path) = criterion["file"].as_str() {
+                assert!(
+                    merged.contains_key(path),
+                    "iteration {iter} is being merged without {path}, which its plan asks for"
+                );
+            }
+        }
     }
 }
 

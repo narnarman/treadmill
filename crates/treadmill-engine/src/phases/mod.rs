@@ -288,6 +288,33 @@ pub(crate) fn findings_text(scan: &Value) -> Option<String> {
     ))
 }
 
+/// The checks of the acceptance criteria that a judging step found unmet,
+/// such as ``file `src/dice.rs` ``. Empty when all of them are met.
+///
+/// The gates passing is half of a judgement; this is the other half. A
+/// judgement lets a change through only when the verdict is a pass and this
+/// list is empty.
+pub(crate) fn unmet_criteria(judged: &Value) -> Vec<String> {
+    let listed: Vec<String> = judged["criteria"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|criterion| criterion["met"].as_bool() != Some(true))
+        .map(|criterion| {
+            criterion["check"]
+                .as_str()
+                .unwrap_or("a criterion")
+                .to_owned()
+        })
+        .collect();
+    // The count is what the step recorded; the list explains it. A record
+    // with a count and no list is still a record of unmet criteria.
+    if listed.is_empty() && judged["unmet"].as_u64().unwrap_or(0) > 0 {
+        return vec!["a criterion".to_owned()];
+    }
+    listed
+}
+
 /// The result of a judging step, as the text a person or an agent reads.
 pub(crate) fn judgement_text(judged: &Value) -> String {
     let mut text = format!(

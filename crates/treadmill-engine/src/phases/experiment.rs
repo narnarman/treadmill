@@ -13,7 +13,7 @@ use serde_json::json;
 use treadmill_core::{FailureKind, Phase, PhaseOutcome};
 use treadmill_forge::ChangeId;
 
-use super::judgement_text;
+use super::{judgement_text, unmet_criteria};
 use crate::names;
 use crate::run::{Flow, Run};
 
@@ -80,18 +80,11 @@ impl Run<'_> {
                 },
             ));
         }
-        let unmet = judged["unmet"].as_u64().unwrap_or(0);
-        if unmet > 0 {
-            let which: Vec<&str> = judged["criteria"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|criterion| criterion["met"].as_bool() != Some(true))
-                .filter_map(|criterion| criterion["check"].as_str())
-                .collect();
+        let unmet = unmet_criteria(&judged);
+        if !unmet.is_empty() {
             return Err(Flow::failed(
                 FailureKind::AcceptanceUnmet,
-                format!("not met: {}", which.join(", ")),
+                format!("not met: {}", unmet.join(", ")),
             ));
         }
         Ok(PhaseOutcome::Passed)

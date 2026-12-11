@@ -650,6 +650,26 @@ fn a_report_with_something_shaped_like_a_credential_closes_the_change() {
 }
 
 #[test]
+fn work_removed_after_the_experiment_is_not_merged() {
+    let run = around(Act::FeedbackRemovesWork);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    // The gates had nothing against the final commit; the plan had.
+    let judged = run.step_result(2, "feedback.gates.1").unwrap();
+    assert_eq!(judged["verdict"], "pass");
+    assert_eq!(judged["unmet"], 1);
+    let closed = run.step_result(2, "feedback.close").unwrap();
+    assert!(
+        closed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("acceptance criteria are not met on the final commit"),
+        "{closed}"
+    );
+    assert!(!base_has(&run, "src/task-000002.txt"));
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+#[test]
 fn a_base_branch_that_moved_is_taken_in_and_judged_again() {
     let run = around(Act::BaseMoves);
     assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
@@ -678,6 +698,22 @@ fn a_change_that_conflicts_with_the_base_branch_is_closed() {
 fn a_change_a_person_holds_is_not_merged() {
     let run = around(Act::Held);
     assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+#[test]
+fn a_hold_placed_while_a_merge_waits_to_be_tried_again_is_kept() {
+    let run = around(Act::HeldWhileMergeWaits);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    // The policy had let the change through before anybody held it.
+    assert_eq!(
+        run.step_result(2, "feedback.policy.1").unwrap()["decision"],
+        "merge"
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.merge.1").unwrap()["result"],
+        "held"
+    );
     assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
 }
 
@@ -757,9 +793,11 @@ die_everywhere! {
     dying_anywhere_while_code_is_judged_again_changes_nothing: FeedbackTouchesCode,
     dying_anywhere_while_broken_code_is_turned_down_changes_nothing: FeedbackBreaksCode,
     dying_anywhere_while_a_report_leaks_changes_nothing: FeedbackLeaksSecret,
+    dying_anywhere_while_removed_work_is_turned_down_changes_nothing: FeedbackRemovesWork,
     dying_anywhere_while_the_base_branch_moves_changes_nothing: BaseMoves,
     dying_anywhere_while_the_base_branch_conflicts_changes_nothing: BaseConflicts,
     dying_anywhere_while_a_change_is_held_changes_nothing: Held,
+    dying_anywhere_while_a_merge_waits_and_is_held_changes_nothing: HeldWhileMergeWaits,
 }
 
 /// A small generator of numbers that depend on a seed and nothing else.

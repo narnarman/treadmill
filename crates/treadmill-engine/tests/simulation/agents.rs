@@ -65,18 +65,24 @@ pub(crate) enum Act {
     FeedbackBreaksCode,
     /// The report contains something shaped like a credential.
     FeedbackLeaksSecret,
+    /// The look back removes the file the plan asked for. The gates do not
+    /// mind; the plan's criteria do.
+    FeedbackRemovesWork,
     /// Somebody else pushes to the base branch just before the merge.
     BaseMoves,
     /// Somebody else changes the same file on the base branch.
     BaseConflicts,
     /// A person holds the change.
     Held,
+    /// The forge cannot be reached for the first merge, and by the time the
+    /// engine tries again a person has put the change on hold.
+    HeldWhileMergeWaits,
 }
 
 impl Act {
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 22] = [
+    pub(crate) const ORDINARY: [Self; 23] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -97,6 +103,7 @@ impl Act {
         Self::FeedbackTouchesCode,
         Self::FeedbackBreaksCode,
         Self::FeedbackLeaksSecret,
+        Self::FeedbackRemovesWork,
         Self::BaseMoves,
         Self::BaseConflicts,
     ];
@@ -301,6 +308,10 @@ fn feedback(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStat
                 &names::report_file(iter),
                 &format!("{report}\nThe token was {}.\n", token()),
             )?;
+        }
+        Act::FeedbackRemovesWork => {
+            write(&names::report_file(iter), &report)?;
+            sim.remove_in_tree(iter, &work)?;
         }
         _ => write(&names::report_file(iter), &report)?,
     }
