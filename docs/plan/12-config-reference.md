@@ -4,41 +4,95 @@
 
 상태 표시: 각 절 제목 옆의 마일스톤에서 그 절이 구현된다. 키 이름과 기본값은 구현하면서 바뀔 수 있고, 바뀌면 이 문서를 먼저 고친다. 기본값 중 "실측 후 결정"은 M2의 시연 결과로 정한다.
 
+## 지금 받는 키 (M1)
+
+모르는 키는 오류이므로, **아직 구현되지 않은 절을 적으면 설정 전체가 거절된다.** 아래 표가 현재 버전이 받는 전부다. 뒤의 전체 초안은 앞으로의 모양이고, 마일스톤이 구현될 때마다 이 표로 옮겨 온다. 설정 파일은 `treadmill config check`로 확인한다.
+
+| 키 | 형식 | 기본값 | 뜻과 규칙 |
+|---|---|---|---|
+| `version` | 정수 | 필수 | `1`만 받는다 |
+| `campaign.name` | 문자열 | 필수 | 소문자, 숫자, 하이픈. 글자나 숫자로 시작. 63바이트 이하 |
+| `campaign.mission_file` | 문자열 | `.treadmill/MISSION.md` | 레포 루트 기준 상대 경로. `..`와 절대 경로는 오류 |
+| `campaign.base_branch` | 문자열 | `main` | 공백, 제어 문자, `-`로 시작하는 이름은 오류 |
+| `budget.iteration.*` | 아래 참조 | 한도 없음 | 이터레이션 하나의 한도 |
+| `budget.phase.<단계>.*` | 아래 참조 | 한도 없음 | 단계 이름은 `plan`, `build`, `experiment`, `feedback` |
+| `budget.daily.*` | 아래 참조 | 한도 없음 | 지난 24시간의 한도. 닿으면 풀릴 때까지 대기 |
+| `budget.total.*` | 아래 참조 | 한도 없음 | 캠페인 누적 한도. 닿으면 일시정지 |
+| `loop.max_phase_attempts` | 정수 | `3` | 1 이상. 첫 시작을 포함한 단계 시도 상한 |
+| `loop.breaker_threshold` | 정수 | `3` | 연속 실패 이터레이션 수. `0`이면 차단기를 끈다 |
+| `loop.backoff_initial` | 시간 | `"1m"` | 실패 뒤 첫 대기. `"0s"`이면 백오프를 끈다 |
+| `loop.backoff_max` | 시간 | `"1h"` | 대기의 최대값. `backoff_initial`보다 짧으면 오류 |
+| `loop.no_progress.unchanged_tree` | 정수 | `2` | 변경 없는 시도의 연속 횟수. `0`이면 이 규칙을 끈다 |
+| `loop.no_progress.same_failure` | 정수 | `3` | 같은 실패 지문의 연속 횟수. `0`이면 이 규칙을 끈다 |
+| `loop.no_progress.oscillation` | 참거짓 | `true` | 이미 본 트리로 돌아가면 중단 |
+| `gate[].name` | 문자열 | 필수 | 소문자, 숫자, 하이픈, 밑줄. 중복 불가. 출력 파일 이름이 된다 |
+| `gate[].run` | 문자열 | 필수 | `/bin/sh -c`로 실행할 명령. 종료 코드 0이 통과 |
+| `gate[].stage` | `build` 또는 `experiment` | `build` | `build`는 시도마다와 실험 단계에서, `experiment`는 실험 단계에서만 |
+| `gate[].required` | 참거짓 | `true` | 거짓이면 결과만 기록하고 판정에 쓰지 않는다 |
+| `gate[].timeout` | 시간 | `"10m"` | 0보다 커야 한다 |
+| `gate[].idle_timeout` | 시간 | 없음 | 출력이 이만큼 없으면 멈춘 것으로 보고 끝낸다 |
+| `gate[].retries` | 정수 | `0` | 0에서 5. 재시도로 통과하면 "불안정"으로 기록 |
+| `gate[].parallel` | 참거짓 | `false` | 이웃한 `parallel` 게이트끼리 동시에 실행 |
+| `gate[].max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
+| `sandbox.kind` | 문자열 | `"none"` | 지금은 `"none"`만 받는다(M6에서 `bwrap`, `podman`) |
+| `sandbox.env_allow` | 문자열 목록 | `[]` | 게이트에 추가로 넘길 환경 변수 이름 |
+
+예산 표(`budget.*`) 안의 키는 다음과 같다. 적지 않은 키는 한도가 없다.
+
+| 키 | 형식 | 규칙 |
+|---|---|---|
+| `wall_clock` | 시간 | 차감된 실행 시간의 합([03](03-loop-control.md) 4.1절) |
+| `cost_usd` | 숫자 | 달러. 백만분의 일 달러 단위로 반올림해 저장 |
+| `tokens` | 정수 | 입력과 출력의 합 |
+| `agent_runs` | 정수 | 에이전트 실행 횟수 |
+| `iterations` | 정수 | `budget.daily`와 `budget.total`에서만 쓸 수 있다 |
+
+**예산 한도의 `0`은 오류다.** 초안은 "0이면 한도 없음"이었지만 M1에서 바꿨다. `cost_usd = 0`은 "돈을 쓰지 마라"로도 "한도 없음"으로도 읽힌다. 어느 쪽으로 잘못 읽어도 비싸다. 한도를 두지 않으려면 키를 지운다. 오류 문구가 그렇게 안내한다. 반면 `loop` 절의 문턱값은 `0`이 "그 규칙을 끈다"이고, `config check`가 "no circuit breaker"처럼 읽은 결과를 그대로 보여 준다.
+
+시간은 `ms`, `s`, `m`, `h`, `d` 단위를 붙인 문자열이고 `"1h30m"`처럼 이어 쓸 수 있다. 소수는 받지 않는다. 크기는 `B`, `K`, `M`, `G`, `KiB`, `MiB`, `GiB`(1024의 거듭제곱)와 `KB`, `MB`, `GB`(1000의 거듭제곱)를 붙인다.
+
+오류는 처음 하나가 아니라 **찾은 것을 전부** 키 경로와 함께 보고한다. 형식 오류(TOML 문법, 모르는 키, 값의 종류)는 줄과 칸을 알려 준다.
+
+## 전체 초안
+
 ```toml
 version = 1
 
-# ── 캠페인 ───────────────────────────────────────────── M0
+# ── 캠페인 ───────────────────────────────────────────── M1
 [campaign]
 name = "trpg-engine"                 # 상태 디렉터리 이름으로도 쓰임. [a-z0-9-]
 mission_file = ".treadmill/MISSION.md"
 base_branch = "main"
-language = "ko"                      # 엔진이 쓰는 커밋·PR·보고서 틀과 에이전트 지시의 언어
+language = "ko"                      # 엔진이 쓰는 커밋·PR·보고서 틀과 에이전트 지시의 언어. M2
 
 # ── 예산 ─────────────────────────────────────────────── M1
 [budget.iteration]
 wall_clock = "2h"                    # 실측 후 결정
-cost_usd = 5.0                       # 실측 후 결정. 0이면 비용 한도 없음
-tokens = 0                           # 0이면 한도 없음
+cost_usd = 5.0                       # 실측 후 결정
+# tokens = 2000000                   # 적지 않으면 한도 없음. 0은 오류
 agent_runs = 12
 
 [budget.phase.build]
 wall_clock = "90m"
 agent_runs = 8
 
-[budget.daily]                       # 24시간 창
+[budget.daily]                       # 24시간 창. 닿으면 풀릴 때까지 대기
 cost_usd = 30.0
 iterations = 40
+
+# [budget.total]                     # 캠페인 누적(선택). 닿으면 일시정지
+# cost_usd = 500.0
 
 # ── 루프 제어 ────────────────────────────────────────── M0, M1
 [loop]
 max_phase_attempts = 3               # 한 단계의 시도 상한. 첫 시작 포함
 breaker_threshold = 3                # 연속 실패 시 정지
-breaker_auto_reset = false
+breaker_auto_reset = false           # M4
 backoff_initial = "1m"
 backoff_max = "1h"
-item_max_attempts = 2                # 같은 작업 항목 실패 시 격리
-kind_max_streak = 3                  # 같은 종류 연속 상한
-backlog_min = 5                      # 이보다 적으면 발굴
+item_max_attempts = 2                # 같은 작업 항목 실패 시 격리. M2
+kind_max_streak = 3                  # 같은 종류 연속 상한. M2
+backlog_min = 5                      # 이보다 적으면 발굴. M2
 
 [loop.no_progress]
 unchanged_tree = 2                   # 변경 없는 시도 연속 횟수
@@ -84,7 +138,10 @@ run = "cargo test --workspace"
 stage = "build"
 required = true
 timeout = "20m"
+idle_timeout = "5m"                  # 출력이 이만큼 없으면 종료
 retries = 0
+parallel = false                     # 이웃한 parallel 게이트끼리 동시에 실행
+max_output = "256MiB"                # 출력이 이만큼 쌓이면 종료
 
 # ── 실험과 지표 ──────────────────────────────────────── M2
 [[experiment]]
@@ -130,7 +187,7 @@ failed_branch_retention = "7d"
 protected_paths = []                 # 기본 보호 경로에 더할 것
 test_removal_limit = 0               # 지우거나 끈 테스트 수가 이를 넘으면 사람에게
 
-# ── 샌드박스 ─────────────────────────────────────────── M6
+# ── 샌드박스 ─────────────────────────────────────────── M1(kind = "none", env_allow), M6
 [sandbox]
 kind = "bwrap"                       # none | bwrap | podman
 network = "deny"                     # deny | allowlist | host
@@ -154,7 +211,7 @@ max_wait = "24h"
 webhook_env = "TREADMILL_WEBHOOK_URL"
 on = ["halted", "escalated", "deadman", "reverted"]
 
-# ── 원장 ─────────────────────────────────────────────── M0, M3
+# ── 원장 ─────────────────────────────────────────────── M3
 [ledger]
 segment_max = "16MiB"
 mirror = "branch"                    # none | branch
@@ -165,13 +222,15 @@ mirror_branch = "treadmill/ledger"
 
 설정을 읽을 때 다음을 검사하고, 어기면 실행하지 않는다.
 
-- 모르는 키는 오류다. 오타가 조용히 무시되지 않게 한다.
-- `merge.mode = "auto"`인데 필수 게이트가 없으면 오류다.
+- 모르는 키는 오류다. 오타가 조용히 무시되지 않게 한다. (M1)
+- `merge.mode = "auto"`인데 필수 게이트가 없으면 오류다. 병합 절이 없는 M1에서는 필수 게이트가 없으면 경고한다.
 - `merge.mode = "auto"`이고 `sandbox.kind = "none"`이면 오류다. `i_understand_the_risk = true`로만 풀 수 있다.
 - `ratchet = true`인 지표는 어느 실험이나 내장 지표가 실제로 내놓아야 한다. 첫 기준선 측정에서 확인한다.
-- 시간과 크기 값은 단위가 붙은 문자열이다. 단위 없는 숫자는 오류다.
+- 시간과 크기 값은 단위가 붙은 문자열이다. 단위 없는 숫자는 오류다. (M1)
+- 예산 한도는 0보다 커야 한다. 한도가 없으면 키를 뺀다. (M1)
+- 예산이 하나도 없으면 경고다. 시도 상한과 차단기만 지출을 묶게 된다. (M1)
 - 실행기의 `timeout`이 단계 예산보다 크면 경고다.
-- 시크릿 값이 설정 파일에 직접 들어 있는 것으로 보이면(토큰 형식 탐지) 오류다.
+- 시크릿 값이 설정 파일에 직접 들어 있는 것으로 보이면(토큰 형식 탐지) 오류다. 오류 문구에는 키 경로만 적고 값은 다시 찍지 않는다. 탐지는 널리 쓰이는 토큰의 머리말(`sk-`, `ghp_`, `github_pat_`, `glpat-`, `xoxb-`, `AKIA`, `AIza` 등)과 개인 키 블록을 본다. 모든 시크릿을 잡는다는 보장이 아니라 흔한 실수를 막는 장치다. (M1)
 
 ## 명령행에서 덮어쓰기
 

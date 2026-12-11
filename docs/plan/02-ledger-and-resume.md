@@ -166,14 +166,17 @@ for record in journal:  state.apply(record.ts, decode(record))
 | `step.failed` | `iter`, `key`, `error` | 스텝 실패. |
 | `change.disposed` | `iter`, `disposition` | 변경의 처분: 병합, 닫음, 사람에게 넘김. |
 | `iteration.finished` | `iter`, `outcome` | 이터레이션 끝. |
-| `wait.set` | `until`, `reason` | 대기 시작. |
+| `wait.set` | `until`, `reason` | 대기 시작. 엔진이 스스로 거는 사유는 `backoff`(실패 뒤 간격)와 `budget.daily`(하루 예산이 풀릴 때까지)다. |
 | `wait.cleared` | | 대기 해제. |
+| `budget.charged` | `usage`, `source`, 선택: `iter`, `phase`, `estimated` | 사용량 차감(M1). `usage`는 벽시계 밀리초, 입력·출력 토큰, 비용(백만분의 일 달러), 에이전트 실행 횟수다. |
 | `ledger.repaired` | `dropped_bytes` | 찢긴 꼬리를 잘라냄. |
 | `ledger.rewound` | `known_seq`, `known_hash`, `head_seq` | 확인된 레코드가 사라진 저널을 운영자가 받아들임. |
 
 `ledger.*` 이벤트는 캠페인이 아니라 저널 파일에 관한 사실이다. 어떤 상태에서도, 캠페인 생성 전에도 기록할 수 있고 상태를 바꾸지 않는다.
 
-M1 이후에 추가될 것: `exec.started`, `exec.finished`(사용량 포함), `gate.result`, `experiment.result`, `verdict.recorded`, `budget.charged`, `plan.accepted`.
+`budget.charged`의 규칙은 다음과 같다. `phase`를 적으려면 `iter`가 있어야 하고, `iter`는 열려 있는 이터레이션이어야 하며, `phase`는 실행 중인 단계여야 한다. 끝난 단계에 뒤늦게 비용을 얹을 수 없다. 이터레이션 수는 이 이벤트로 차감하지 않는다. `iteration.started`가 스스로 센다. `iter` 없이 차감하면 하루와 누적 범위에만 들어간다. 캠페인이 일시정지나 정지 상태여도 차감은 기록할 수 있다. 이미 쓴 돈은 상태와 상관없이 사실이기 때문이다.
+
+M2 이후에 추가될 것: `exec.started`, `exec.finished`(사용량 포함), `gate.result`, `experiment.result`, `verdict.recorded`, `plan.accepted`.
 
 ## 7. 이어받기
 

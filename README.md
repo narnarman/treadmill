@@ -6,10 +6,26 @@
 
 ## 상태
 
-설계와 기반 구현 단계입니다. 아직 캠페인을 돌릴 수 없습니다. 진행 상황은 [마일스톤](docs/plan/11-milestones.md)을 보세요.
+기반 구현 단계입니다. 아직 캠페인을 스스로 돌리지는 못합니다. 지금 있는 것은 루프가 올라설 바닥입니다.
+
+- M0 기반: 원장(해시 체인 저널), 상태 기계, 이어받기 결정, 기본 CLI
+- M1 한도: 프로세스 그룹 감독, 게이트 실행과 판정, 예산, 무진전 탐지, 설정 파일 검증
+
+에이전트를 불러 한 바퀴를 끝까지 도는 것은 M2입니다. 진행 상황은 [마일스톤](docs/plan/11-milestones.md)을 보세요.
+
+## 써 보기
+
+Rust 1.89 이상과 Linux가 필요합니다. 저장소 루트의 [treadmill.toml](treadmill.toml)은 이 저장소 자신의 게이트(fmt, clippy, test, doc)를 담은 예시입니다.
+
+```
+cargo build --release
+./target/release/treadmill config check     # treadmill.toml 확인
+./target/release/treadmill gate run         # 게이트를 엔진이 돌리는 방식 그대로 실행
+```
 
 ## 문서
 
+- [CLI 안내](docs/guide/cli.md): 지금 쓸 수 있는 명령, 종료 코드, 원장에 문제가 생겼을 때
 - [계획서](docs/plan/README.md): 아키텍처, 원장과 이어받기, 루프 제어, 하트비트, 머지 정책, 보안, 테스트, 패키징, 마일스톤
 - [첨삭](docs/review/2026-12-10-idea-and-deepseek-review.md): 원 아이디어와 선행 사례 검토
 
