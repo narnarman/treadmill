@@ -101,14 +101,18 @@ pub enum Action {
         /// The phase to start.
         phase: Phase,
     },
-    /// Take over a phase whose previous attempt died.
+    /// Take up an open phase again: one whose previous attempt died, or one
+    /// the engine let go of on purpose.
     ResumePhase {
         /// The open iteration.
         iter: u64,
         /// The phase to resume.
         phase: Phase,
-        /// The new attempt number.
+        /// The attempt number to continue with: one more than before when
+        /// the previous attempt died, the same when the phase was suspended.
         attempt: u32,
+        /// True when the phase was suspended, so that nothing died.
+        continued: bool,
     },
     /// Close an open phase as failed without running it again.
     FailPhase {
@@ -179,11 +183,16 @@ impl Action {
                 iter,
                 phase,
                 attempt,
+                continued,
             } => Event::PhaseResumed {
                 iter: *iter,
                 phase: *phase,
                 attempt: *attempt,
-                cause: "the previous attempt left no finish record".to_owned(),
+                cause: if *continued {
+                    "the phase was suspended and goes on".to_owned()
+                } else {
+                    "the previous attempt left no finish record".to_owned()
+                },
             },
             Self::FailPhase {
                 iter,
@@ -234,34 +243,14 @@ impl Action {
 /// short version when the budget is gone.
 #[must_use]
 pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action {
+    if let Some(action) = rest(state, now) {
+        return action;
+    }
     let Some(campaign) = &state.campaign else {
         return Action::Idle {
             reason: IdleReason::NotCreated,
         };
     };
-    match state.status {
-        CampaignStatus::Active => {}
-        CampaignStatus::Paused { .. } => {
-            return Action::Idle {
-                reason: IdleReason::Paused,
-            };
-        }
-        CampaignStatus::Halted { .. } => {
-            return Action::Idle {
-                reason: IdleReason::Halted,
-            };
-        }
-    }
-
-    if let Some(wait) = &state.wait {
-        return match wait.until {
-            Some(deadline) if now >= deadline => Action::ClearWait,
-            until => Action::Wait {
-                until,
-                reason: wait.reason.clone(),
-            },
-        };
-    }
 
     let budget = &policy.budget;
     // An open iteration was already counted when it started; from then on
@@ -326,7 +315,9 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
         match iteration.phase(phase) {
             PhaseState::Finished { outcome, .. } => all_passed_so_far &= outcome.passed(),
             PhaseState::Skipped { .. } => all_passed_so_far = false,
-            PhaseState::Running { attempt, .. } => {
+            PhaseState::Running {
+                attempt, suspended, ..
+            } => {
                 let out_of_budget = phase != Phase::Feedback
                     && own_budget_exhausted(budget, state, now, phase).is_some();
                 if out_of_budget {
@@ -336,7 +327,11 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
                         reason: FailureKind::BudgetExhausted,
                     };
                 }
-                if *attempt >= policy.max_phase_attempts {
+                // A suspended phase did not die: it goes on as the attempt
+                // it was, however often that happens. What bounds it is
+                // whatever it was suspended for.
+                let continued = suspended.is_some();
+                if !continued && *attempt >= policy.max_phase_attempts {
                     return Action::FailPhase {
                         iter,
                         phase,
@@ -346,7 +341,12 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
                 return wait_for_daily_budget().unwrap_or(Action::ResumePhase {
                     iter,
                     phase,
-                    attempt: attempt.saturating_add(1),
+                    attempt: if continued {
+                        *attempt
+                    } else {
+                        attempt.saturating_add(1)
+                    },
+                    continued,
                 });
             }
             PhaseState::Pending => {
@@ -361,6 +361,45 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
         iter,
         outcome: iteration.derive_outcome(),
     }
+}
+
+/// The part of [`decide()`] that needs no policy: a campaign that does not
+/// exist, is paused or halted, or has a wait on record.
+///
+/// Returns [`Action::Idle`], [`Action::Wait`] or [`Action::ClearWait`], or
+/// `None` when the campaign is free to work and the policy has the next
+/// word. The engine asks this first, because the policy comes from the
+/// configuration, the configuration comes from the repository, and a
+/// campaign that is only waiting should not have to reach the repository to
+/// find that out.
+#[must_use]
+pub fn rest(state: &CampaignState, now: Timestamp) -> Option<Action> {
+    if state.campaign.is_none() {
+        return Some(Action::Idle {
+            reason: IdleReason::NotCreated,
+        });
+    }
+    match state.status {
+        CampaignStatus::Active => {}
+        CampaignStatus::Paused { .. } => {
+            return Some(Action::Idle {
+                reason: IdleReason::Paused,
+            });
+        }
+        CampaignStatus::Halted { .. } => {
+            return Some(Action::Idle {
+                reason: IdleReason::Halted,
+            });
+        }
+    }
+    let wait = state.wait.as_ref()?;
+    Some(match wait.until {
+        Some(deadline) if now >= deadline => Action::ClearWait,
+        until => Action::Wait {
+            until,
+            reason: wait.reason.clone(),
+        },
+    })
 }
 
 /// The iteration's or the phase's own budget, if one of them is used up.
@@ -556,6 +595,7 @@ mod tests {
                 iter: 1,
                 phase: Phase::Plan,
                 attempt: 2,
+                continued: false,
             }
         );
         assert_eq!(
@@ -564,6 +604,7 @@ mod tests {
                 iter: 1,
                 phase: Phase::Plan,
                 attempt: 3,
+                continued: false,
             }
         );
         assert_eq!(
@@ -1107,6 +1148,7 @@ mod tests {
                 iter: 1,
                 phase: Phase::Feedback,
                 attempt: 2,
+                continued: false,
             }
         );
     }
@@ -1197,10 +1239,173 @@ mod tests {
             iter: 7,
             phase: Phase::Build,
             attempt: 2,
+            continued: false,
         };
         assert_eq!(
             serde_json::to_value(&action).unwrap(),
-            serde_json::json!({"action": "resume_phase", "iter": 7, "phase": "build", "attempt": 2})
+            serde_json::json!({
+                "action": "resume_phase", "iter": 7, "phase": "build", "attempt": 2,
+                "continued": false
+            })
+        );
+    }
+
+    #[test]
+    fn a_suspended_phase_goes_on_as_the_same_attempt() {
+        let mut state = created();
+        step(&mut state);
+        step(&mut state);
+        let suspend = |state: &mut CampaignState| {
+            record(
+                state,
+                Event::PhaseSuspended {
+                    iter: 1,
+                    phase: Phase::Plan,
+                    reason: "waiting".into(),
+                },
+            );
+        };
+        // However often the engine lets go of the phase, it is attempt 1.
+        for _ in 0..10 {
+            suspend(&mut state);
+            assert_eq!(
+                step(&mut state),
+                Action::ResumePhase {
+                    iter: 1,
+                    phase: Phase::Plan,
+                    attempt: 1,
+                    continued: true,
+                }
+            );
+        }
+        // A death in between still counts, and only deaths do.
+        assert_eq!(
+            step(&mut state),
+            Action::ResumePhase {
+                iter: 1,
+                phase: Phase::Plan,
+                attempt: 2,
+                continued: false,
+            }
+        );
+        suspend(&mut state);
+        assert_eq!(
+            step(&mut state),
+            Action::ResumePhase {
+                iter: 1,
+                phase: Phase::Plan,
+                attempt: 2,
+                continued: true,
+            }
+        );
+        assert_eq!(
+            step(&mut state),
+            Action::ResumePhase {
+                iter: 1,
+                phase: Phase::Plan,
+                attempt: 3,
+                continued: false,
+            }
+        );
+        // Suspended at the last attempt: it still goes on.
+        suspend(&mut state);
+        assert_eq!(
+            step(&mut state),
+            Action::ResumePhase {
+                iter: 1,
+                phase: Phase::Plan,
+                attempt: 3,
+                continued: true,
+            }
+        );
+        assert_eq!(
+            step(&mut state),
+            Action::FailPhase {
+                iter: 1,
+                phase: Phase::Plan,
+                reason: FailureKind::ResumeLimit,
+            }
+        );
+    }
+
+    #[test]
+    fn the_two_ways_of_resuming_say_which_they_are() {
+        let died = Action::ResumePhase {
+            iter: 1,
+            phase: Phase::Build,
+            attempt: 2,
+            continued: false,
+        };
+        let went_on = Action::ResumePhase {
+            iter: 1,
+            phase: Phase::Build,
+            attempt: 2,
+            continued: true,
+        };
+        let cause = |action: &Action| match action.event() {
+            Some(Event::PhaseResumed { cause, .. }) => cause,
+            other => panic!("not a resume: {other:?}"),
+        };
+        assert!(cause(&died).contains("no finish record"));
+        assert!(cause(&went_on).contains("suspended"));
+    }
+
+    #[test]
+    fn rest_is_what_decide_says_before_it_reads_the_policy() {
+        let mut state = CampaignState::new();
+        let agree = |state: &CampaignState| {
+            let rested = rest(state, T0);
+            if let Some(action) = &rested {
+                assert_eq!(&decide(state, T0, &policy()), action);
+            }
+            rested
+        };
+        assert_eq!(
+            agree(&state),
+            Some(Action::Idle {
+                reason: IdleReason::NotCreated
+            })
+        );
+        record(
+            &mut state,
+            Event::CampaignCreated {
+                name: "demo".into(),
+                mission: "build a thing".into(),
+            },
+        );
+        assert_eq!(agree(&state), None);
+
+        record(
+            &mut state,
+            Event::WaitSet {
+                until: None,
+                reason: crate::event::WAIT_REVIEW.into(),
+            },
+        );
+        assert_eq!(
+            agree(&state),
+            Some(Action::Wait {
+                until: None,
+                reason: "human_review".into()
+            })
+        );
+        record(&mut state, Event::WaitCleared {});
+        record(
+            &mut state,
+            Event::WaitSet {
+                until: Some(T0),
+                reason: WAIT_BACKOFF.into(),
+            },
+        );
+        assert_eq!(agree(&state), Some(Action::ClearWait));
+        record(&mut state, Event::WaitCleared {});
+
+        record(&mut state, Event::CampaignPaused { reason: "x".into() });
+        assert_eq!(
+            agree(&state),
+            Some(Action::Idle {
+                reason: IdleReason::Paused
+            })
         );
     }
 }

@@ -386,8 +386,16 @@ fn describe_phase(state: &PhaseState) -> String {
         PhaseState::Running {
             attempt,
             started_at,
+            suspended: None,
         } => {
             format!("running, attempt {attempt}, since {started_at}")
+        }
+        PhaseState::Running {
+            attempt,
+            started_at,
+            suspended: Some(reason),
+        } => {
+            format!("suspended ({reason}), attempt {attempt}, since {started_at}")
         }
         PhaseState::Finished { outcome, attempts } => {
             let attempts = plural(u64::from(*attempts), "attempt", "attempts");
@@ -434,9 +442,16 @@ fn describe_next(action: &Action) -> String {
             iter,
             phase,
             attempt,
+            continued: false,
         } => {
             format!("take over {phase} of iteration {iter} (attempt {attempt})")
         }
+        Action::ResumePhase {
+            iter,
+            phase,
+            continued: true,
+            ..
+        } => format!("go on with {phase} of iteration {iter}"),
         Action::FailPhase {
             iter,
             phase,

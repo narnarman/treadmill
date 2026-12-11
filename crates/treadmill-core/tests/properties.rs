@@ -223,6 +223,11 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                 prop_assert!(threshold == 0 || state.breaker.consecutive_failures < threshold);
                 phase_actions_this_iteration = 0;
             }
+            // Going on with a suspended phase is not counted: nothing died,
+            // and what bounds it is the thing it waited for.
+            Action::ResumePhase {
+                continued: true, ..
+            } => {}
             Action::StartPhase { .. }
             | Action::ResumePhase { .. }
             | Action::FailPhase { .. }
@@ -260,7 +265,9 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                         },
                     )?;
                 }
-                // The agent hits a rate limit; the engine records a wait and exits.
+                // The agent hits a rate limit; the engine records a wait,
+                // lets go of the phase and exits. Now and then it dies
+                // between the two records.
                 2 => {
                     let until = now.checked_add(Duration::from_secs(u64::from(choice)));
                     record(
@@ -271,6 +278,17 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                             reason: "rate_limit".into(),
                         },
                     )?;
+                    if choice % 3 != 0 {
+                        record(
+                            &mut state,
+                            now,
+                            Event::PhaseSuspended {
+                                iter,
+                                phase,
+                                reason: "rate_limit".into(),
+                            },
+                        )?;
+                    }
                 }
                 // The phase fails.
                 3 => {
@@ -400,6 +418,15 @@ fn any_event() -> impl Strategy<Value = Event> {
                 attempt,
                 cause: "c".into(),
             }
+        }),
+        (iter.clone(), any_phase()).prop_map(|(iter, phase)| Event::PhaseSuspended {
+            iter,
+            phase,
+            reason: "r".into(),
+        }),
+        Just(Event::CampaignAttached {
+            repo: "/srv/demo.git".into(),
+            base: "main".into(),
         }),
         (iter.clone(), any_phase(), any_outcome()).prop_map(|(iter, phase, outcome)| {
             Event::PhaseFinished {
