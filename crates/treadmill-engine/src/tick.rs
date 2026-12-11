@@ -1,0 +1,515 @@
+//! The tick: one waking of the engine.
+//!
+//! A tick asks [`decide`](treadmill_core::decide()) what comes next, does
+//! it, records it, and asks again, until the campaign has to rest: it is
+//! paused or halted, it waits for something, the tick has used up its time,
+//! or somebody asked it to stop. Whatever state the tick leaves behind, the
+//! next one picks up from the ledger alone. Nothing is kept in memory from
+//! one tick to the next, and a tick that is killed is as good as one that
+//! ended.
+//!
+//! # Letting go of a phase
+//!
+//! A phase can take hours, and a tick does not always get to finish it.
+//! When the engine lets go of a phase on purpose it records
+//! `phase.suspended` with the reason. Taking the phase up again is then not
+//! a new attempt. Only a phase that is found open *without* that record
+//! counts as one, because then an engine died, and a phase that keeps
+//! killing the engine has to be given up at some point.
+//!
+//! There are three reasons to let go:
+//!
+//! * **Somebody asked.** A signal, `treadmill stop`, `treadmill pause`, or
+//!   the time limit of the tick.
+//! * **A wait.** The agent ran into its usage limit. The wait is recorded
+//!   with its deadline, and the same call is made again afterwards.
+//! * **Trouble.** A step failed for a reason outside the work: the remote
+//!   cannot be reached, the disk is full. The failure is recorded, a wait
+//!   spaces out the retries, and after
+//!   [`MAX_STEP_FAILURES`](crate::run::MAX_STEP_FAILURES) of them the phase
+//!   is failed, so that the circuit breaker gets to see a world that stays
+//!   broken.
+
+use std::time::Duration;
+
+use serde::Serialize;
+use treadmill_core::{
+    Action, CampaignState, CampaignStatus, Config, Event, IdleReason, Phase, StepState, Timestamp,
+    WAIT_ERROR, WAIT_REVIEW, decide, rest,
+};
+use treadmill_forge::{ChangeState, Forge};
+use treadmill_git::Oid;
+use treadmill_proc::Cancel;
+
+use crate::error::EngineError;
+use crate::names::{self, CONFIG_FILE};
+use crate::ports::{Host, Ledger, Runner, StopRequest, Workspace};
+use crate::prompts::Prompts;
+use crate::run::{Flow, Loaded, Run, clip};
+
+/// Largest mission text that goes into a prompt, in bytes.
+pub const MAX_MISSION_BYTES: usize = 16 * 1024;
+
+/// Everything outside the engine that a tick touches.
+pub struct World<'a> {
+    /// The clock, the environment and the state directory.
+    pub host: &'a dyn Host,
+    /// The campaign's ledger. The caller holds the run lock.
+    pub ledger: &'a mut dyn Ledger,
+    /// The repository.
+    pub workspace: &'a dyn Workspace,
+    /// The gates and the agents.
+    pub runner: &'a dyn Runner,
+    /// Where changes are proposed and merged.
+    pub forge: &'a dyn Forge,
+    /// Set from outside to make the tick end what it is running and stop.
+    pub cancel: &'a Cancel,
+}
+
+/// Limits of one tick.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TickOptions {
+    /// Time after which the tick starts no further step. A step that is
+    /// running is not cut short by it. `None` means no limit.
+    pub time_limit: Option<Duration>,
+    /// Iterations after which the tick ends. `None` means no limit.
+    pub max_iterations: Option<u64>,
+}
+
+/// Why a tick ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "end", rename_all = "snake_case")]
+pub enum TickEnd {
+    /// Nothing can happen until a person acts.
+    Idle {
+        /// Why.
+        reason: IdleReason,
+    },
+    /// The campaign waits.
+    Waiting {
+        /// When the wait ends by itself. `None` when the engine has to look
+        /// at something outside, such as a change a person has to decide
+        /// about.
+        until: Option<Timestamp>,
+        /// What it waits for.
+        reason: String,
+    },
+    /// An operator's request to pause or stop was honoured.
+    Paused {
+        /// The operator's reason.
+        reason: String,
+    },
+    /// The engine was told to stop by a signal.
+    Interrupted,
+    /// The tick used up its time.
+    TimeLimit,
+    /// The tick finished as many iterations as it was allowed.
+    IterationLimit,
+}
+
+/// What a tick did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TickReport {
+    /// Why it ended.
+    pub end: TickEnd,
+    /// Iterations finished in this tick.
+    pub iterations: u64,
+    /// Events recorded in this tick.
+    pub records: u64,
+    /// The last thing that went wrong outside the work, when a step failed
+    /// and is waiting to be tried again. A scheduler should hear of this.
+    pub trouble: Option<String>,
+}
+
+/// Runs one tick.
+///
+/// The caller must hold the campaign's run lock for the whole call.
+///
+/// # Errors
+///
+/// Returns [`EngineError`] when the tick cannot say where the campaign
+/// stands: the campaign has no repository, the configuration cannot be
+/// used, something failed between two phases, or the ledger cannot be
+/// written. Everything recorded up to that point stays recorded, and the
+/// next tick goes on from it.
+pub fn tick(world: World<'_>, options: &TickOptions) -> Result<TickReport, EngineError> {
+    let started = world.host.now();
+    let mut run = Run {
+        world,
+        options: options.clone(),
+        started,
+        loaded: None,
+        iterations: 0,
+        records: 0,
+        trouble: None,
+    };
+    let end = run.work()?;
+    Ok(TickReport {
+        end,
+        iterations: run.iterations,
+        records: run.records,
+        trouble: run.trouble,
+    })
+}
+
+/// Values of the engine's environment that an agent or a gate gets to see
+/// and whose names say they are credentials.
+fn known_secrets(config: &Config, host: &dyn Host) -> Vec<Vec<u8>> {
+    const MARKS: [&str; 6] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
+    let mut names: Vec<&str> = config
+        .executors
+        .iter()
+        .flat_map(|executor| executor.env_allow.iter())
+        .chain(&config.sandbox.env_allow)
+        .map(String::as_str)
+        .filter(|name| {
+            let upper = name.to_ascii_uppercase();
+            MARKS.iter().any(|mark| upper.contains(mark))
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .filter_map(|name| host.env_var(name))
+        .filter(|value| value.len() >= treadmill_core::MIN_KNOWN_SECRET_LEN)
+        .collect()
+}
+
+impl Run<'_> {
+    fn work(&mut self) -> Result<TickEnd, EngineError> {
+        loop {
+            if let Some(request) = self.world.host.stop_request() {
+                return self.honour(&request);
+            }
+            if self.world.cancel.is_cancelled() {
+                return Ok(TickEnd::Interrupted);
+            }
+            match rest(self.state(), self.now()) {
+                Some(Action::Idle { reason }) => return Ok(TickEnd::Idle { reason }),
+                Some(Action::ClearWait) => {
+                    self.record(&Event::WaitCleared {})?;
+                    // Time has passed; the base branch may have moved.
+                    self.loaded = None;
+                    continue;
+                }
+                Some(Action::Wait {
+                    until: None,
+                    reason,
+                }) if reason == WAIT_REVIEW => {
+                    if !self.review_is_over()? {
+                        return Ok(TickEnd::Waiting {
+                            until: None,
+                            reason,
+                        });
+                    }
+                    self.record(&Event::WaitCleared {})?;
+                    self.loaded = None;
+                    continue;
+                }
+                Some(Action::Wait { until, reason }) => {
+                    return Ok(TickEnd::Waiting { until, reason });
+                }
+                _ => {}
+            }
+            if self.out_of_time() {
+                return Ok(TickEnd::TimeLimit);
+            }
+            if self.state().current.is_none()
+                && self
+                    .options
+                    .max_iterations
+                    .is_some_and(|max| self.iterations >= max)
+            {
+                return Ok(TickEnd::IterationLimit);
+            }
+
+            if self.loaded.is_none() {
+                self.loaded = Some(self.load()?);
+            }
+            let policy = match &self.loaded {
+                Some(loaded) => loaded.config.policy,
+                None => continue,
+            };
+            let action = decide(self.state(), self.now(), &policy);
+            match &action {
+                // `rest` has the first word on these at the top of the loop.
+                Action::Idle { .. } | Action::Wait { .. } | Action::ClearWait => {}
+                Action::StartIteration { iter } => {
+                    if self.previous_change_is_open(*iter)? {
+                        self.record(&Event::WaitSet {
+                            until: None,
+                            reason: WAIT_REVIEW.to_owned(),
+                        })?;
+                    } else {
+                        self.record(&Event::IterationStarted { iter: *iter })?;
+                    }
+                }
+                Action::StartPhase { iter, phase } | Action::ResumePhase { iter, phase, .. } => {
+                    if let Some(event) = action.event() {
+                        self.record(&event)?;
+                    }
+                    if let Some(end) = self.run_phase(*iter, *phase)? {
+                        return Ok(end);
+                    }
+                }
+                Action::FinishIteration { .. } => {
+                    if let Some(event) = action.event() {
+                        self.record(&event)?;
+                    }
+                    self.iterations += 1;
+                    // The next iteration reads the configuration afresh.
+                    self.loaded = None;
+                }
+                Action::StartWait { .. }
+                | Action::Pause { .. }
+                | Action::Halt { .. }
+                | Action::FailPhase { .. }
+                | Action::SkipPhase { .. } => {
+                    if let Some(event) = action.event() {
+                        self.record(&event)?;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Does what an operator asked a busy engine to do: pause the campaign.
+    fn honour(&mut self, request: &StopRequest) -> Result<TickEnd, EngineError> {
+        let reason = clip(request.reason.trim(), 500);
+        if matches!(self.state().status, CampaignStatus::Active) && self.state().campaign.is_some()
+        {
+            self.record(&Event::CampaignPaused {
+                reason: reason.clone(),
+            })?;
+        }
+        self.world.host.clear_stop_request()?;
+        Ok(TickEnd::Paused { reason })
+    }
+
+    /// Runs a phase whose start record was just written, and records how it
+    /// ended or why the engine let go of it. Returns the end of the tick
+    /// when the tick ends here.
+    fn run_phase(&mut self, iter: u64, phase: Phase) -> Result<Option<TickEnd>, EngineError> {
+        let result = match phase {
+            Phase::Plan => self.plan(iter),
+            Phase::Build => self.build(iter),
+            Phase::Experiment => self.experiment(iter),
+            Phase::Feedback => self.feedback(iter),
+        };
+        match result {
+            Ok(outcome) | Err(Flow::Finished(outcome)) => {
+                self.record(&Event::PhaseFinished {
+                    iter,
+                    phase,
+                    outcome,
+                })?;
+                Ok(None)
+            }
+            Err(Flow::Fatal(error)) => Err(error),
+            Err(Flow::Trouble { error, .. }) => {
+                // Trouble outside a step: nothing to count, so it is only
+                // written down, and the next tick tries again.
+                self.trouble = Some(error.clone());
+                self.record(&Event::PhaseSuspended {
+                    iter,
+                    phase,
+                    reason: error,
+                })?;
+                Ok(Some(TickEnd::Interrupted))
+            }
+            Err(Flow::Wait {
+                until,
+                reason,
+                note,
+            }) => {
+                self.record(&Event::WaitSet {
+                    until,
+                    reason: reason.to_owned(),
+                })?;
+                if reason == WAIT_ERROR {
+                    self.trouble = Some(note.clone());
+                }
+                self.record(&Event::PhaseSuspended {
+                    iter,
+                    phase,
+                    reason: note,
+                })?;
+                // The top of the loop finds the wait and ends the tick.
+                Ok(None)
+            }
+            Err(Flow::Interrupted(reason)) => {
+                self.record(&Event::PhaseSuspended {
+                    iter,
+                    phase,
+                    reason,
+                })?;
+                if let Some(request) = self.world.host.stop_request() {
+                    return self.honour(&request).map(Some);
+                }
+                Ok(Some(if self.world.cancel.is_cancelled() {
+                    TickEnd::Interrupted
+                } else if self.out_of_time() {
+                    TickEnd::TimeLimit
+                } else {
+                    TickEnd::Interrupted
+                }))
+            }
+        }
+    }
+
+    /// Whether the change of the iteration before `iter` still waits for a
+    /// person. The next iteration would build on a base that is about to
+    /// change, so it does not start.
+    fn previous_change_is_open(&self, iter: u64) -> Result<bool, EngineError> {
+        if iter <= 1 {
+            return Ok(false);
+        }
+        let change = self.world.forge.find_change(&names::branch(iter - 1))?;
+        Ok(change.is_some_and(|change| change.state == ChangeState::Open))
+    }
+
+    /// Looks at the change the campaign waits for a person to decide, and
+    /// clears away its branches when the person has decided.
+    fn review_is_over(&self) -> Result<bool, EngineError> {
+        let previous = self.state().next_iter.saturating_sub(1);
+        if previous == 0 {
+            return Ok(true);
+        }
+        let Some(change) = self.world.forge.find_change(&names::branch(previous))? else {
+            return Ok(true);
+        };
+        match change.state {
+            ChangeState::Open => Ok(false),
+            ChangeState::Merged { .. } => {
+                self.world.workspace.drop_remote_branch(previous)?;
+                self.world.workspace.drop_local_branch(previous)?;
+                Ok(true)
+            }
+            ChangeState::Closed { .. } => {
+                // The local branch stays: the work was not taken, and
+                // somebody may still want to look at it.
+                self.world.workspace.drop_remote_branch(previous)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn load(&self) -> Result<Loaded, EngineError> {
+        load(self.state(), self.world.host, self.world.workspace)
+    }
+}
+
+/// Reads the configuration a tick would work with right now, and the commit
+/// of the base branch it comes from, without doing anything else. This is
+/// what `treadmill doctor` shows.
+///
+/// # Errors
+///
+/// Returns what a tick would fail with: the campaign has no repository,
+/// the remote cannot be reached, or the configuration cannot be used.
+pub fn read_configuration(
+    state: &CampaignState,
+    host: &dyn Host,
+    workspace: &dyn Workspace,
+) -> Result<(Oid, Config), EngineError> {
+    load(state, host, workspace).map(|loaded| (loaded.base, loaded.config))
+}
+
+/// Reads the configuration and what belongs to it from the base branch.
+///
+/// An iteration keeps the configuration it started with: once its working
+/// tree exists, the commit that tree started from is the one that is read,
+/// whatever has been merged since.
+fn load(
+    state: &CampaignState,
+    host: &dyn Host,
+    workspace: &dyn Workspace,
+) -> Result<Loaded, EngineError> {
+    let config_error = |text: String| EngineError::Config(text);
+    let Some(info) = &state.campaign else {
+        return Err(config_error("there is no campaign".to_owned()));
+    };
+    let source = info.source.as_ref().ok_or(EngineError::NotAttached)?;
+
+    let pinned =
+        state
+            .current
+            .as_ref()
+            .and_then(|iteration| match iteration.steps.get("plan.tree") {
+                Some(StepState::Done { result }) => result.get("base")?.as_str()?.parse().ok(),
+                _ => None,
+            });
+    let base: Oid = match pinned {
+        Some(pinned) => pinned,
+        None => workspace.fetch_base()?.ok_or_else(|| {
+            config_error(format!(
+                "the repository {} has no branch {:?}",
+                source.repo, source.base
+            ))
+        })?,
+    };
+    let at = format!(
+        "{CONFIG_FILE} at commit {} of {}",
+        base.short(12),
+        source.base
+    );
+
+    let bytes = workspace
+        .file_at(&base, CONFIG_FILE)?
+        .ok_or_else(|| config_error(format!("there is no {at}")))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| config_error(format!("{at} is not UTF-8 text")))?;
+    let config =
+        Config::from_toml_str(&text).map_err(|error| config_error(format!("{at}:\n{error}")))?;
+
+    let mut problems = Vec::new();
+    if config.campaign.name != info.name {
+        problems.push(format!(
+            "campaign.name: the file is for the campaign {:?}, and this is {:?}",
+            config.campaign.name, info.name
+        ));
+    }
+    if config.campaign.base_branch != source.base {
+        problems.push(format!(
+            "campaign.base_branch: the file says {:?}, and the campaign is attached to {:?}",
+            config.campaign.base_branch, source.base
+        ));
+    }
+    if config.phases.is_none() {
+        problems.push(
+            "executor: no executor is defined, so nothing can plan or build; add an \
+             [executor.<name>] table"
+                .to_owned(),
+        );
+    }
+    if !problems.is_empty() {
+        return Err(config_error(format!("{at}:\n{}", problems.join("\n"))));
+    }
+
+    let prompts = Prompts::load(|path| {
+        workspace
+            .file_at(&base, path)
+            .map_err(|error| error.message)
+    })
+    .map_err(|error| config_error(format!("at commit {}: {error}", base.short(12))))?;
+
+    let mission = workspace
+        .file_at(&base, &config.campaign.mission_file)?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .map_or_else(
+            || info.mission.clone(),
+            |text| clip(&text, MAX_MISSION_BYTES),
+        );
+
+    Ok(Loaded {
+        secrets: known_secrets(&config, host),
+        campaign: info.name.clone(),
+        base,
+        config,
+        prompts,
+        mission,
+    })
+}

@@ -21,6 +21,17 @@ pub const WAIT_BACKOFF: &str = "backoff";
 /// The `reason` of a wait for the daily budget window to free up.
 pub const WAIT_DAILY_BUDGET: &str = "budget.daily";
 
+/// The `reason` of a wait for an agent's usage limit to reset.
+pub const WAIT_RATE_LIMIT: &str = "rate_limit";
+
+/// The `reason` of a wait for a person to decide about the change of the
+/// previous iteration. It has no deadline: the engine asks the forge.
+pub const WAIT_REVIEW: &str = "human_review";
+
+/// The `reason` of a wait that spaces out the retries of a step that failed
+/// for a reason outside the work, such as a remote that cannot be reached.
+pub const WAIT_ERROR: &str = "error";
+
 /// A fact recorded in the ledger.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data")]
@@ -32,6 +43,17 @@ pub enum Event {
         name: String,
         /// The one-sentence task the campaign works towards.
         mission: String,
+    },
+    /// The campaign was pointed at the repository it works on.
+    ///
+    /// This is what the engine needs before it can read anything else: the
+    /// configuration itself lives in that repository, on that branch.
+    #[serde(rename = "campaign.attached")]
+    CampaignAttached {
+        /// Where the repository is: a URL or an absolute path.
+        repo: String,
+        /// The branch the work is merged into.
+        base: String,
     },
     /// An operator asked the campaign to start no new work.
     #[serde(rename = "campaign.paused")]
@@ -75,6 +97,21 @@ pub enum Event {
         attempt: u32,
         /// Why the previous attempt is considered dead.
         cause: String,
+    },
+    /// The engine let go of a running phase on purpose: to wait, because it
+    /// was asked to stop, or because something outside the work failed.
+    ///
+    /// The phase stays open. Taking it up again is not a new attempt, since
+    /// nothing died: attempts count the times a phase was found open without
+    /// this record.
+    #[serde(rename = "phase.suspended")]
+    PhaseSuspended {
+        /// Iteration the phase belongs to.
+        iter: u64,
+        /// The phase.
+        phase: Phase,
+        /// Why the engine stopped working on it.
+        reason: String,
     },
     /// A phase ended. This is the "finish record" of the phase.
     #[serde(rename = "phase.finished")]
@@ -254,6 +291,9 @@ pub enum FailureKind {
     ExecutorError,
     /// The merge policy rejected the change.
     PolicyRejected,
+    /// The change holds something shaped like a credential. It was not
+    /// pushed.
+    SecretFound,
     /// An unexpected error inside the engine.
     Internal,
 }
@@ -345,7 +385,7 @@ pub enum EventCodecError {
 }
 
 /// Every kind string, in declaration order.
-const KINDS: [&str; 19] = [
+const KINDS: [&str; 21] = [
     "campaign.created",
     "campaign.paused",
     "campaign.resumed",
@@ -365,6 +405,8 @@ const KINDS: [&str; 19] = [
     "ledger.repaired",
     "ledger.rewound",
     "budget.charged",
+    "campaign.attached",
+    "phase.suspended",
 ];
 
 impl Event {
@@ -391,6 +433,8 @@ impl Event {
             Self::LedgerRepaired { .. } => KINDS[16],
             Self::LedgerRewound { .. } => KINDS[17],
             Self::BudgetCharged { .. } => KINDS[18],
+            Self::CampaignAttached { .. } => KINDS[19],
+            Self::PhaseSuspended { .. } => KINDS[20],
         }
     }
 
@@ -688,6 +732,27 @@ mod tests {
                         "cost_micros": 0, "agent_runs": 0, "iterations": 0
                     },
                     "source": "doctor"
+                }),
+            ),
+            (
+                Event::CampaignAttached {
+                    repo: "/srv/git/demo.git".into(),
+                    base: "main".into(),
+                },
+                "campaign.attached",
+                json!({"repo": "/srv/git/demo.git", "base": "main"}),
+            ),
+            (
+                Event::PhaseSuspended {
+                    iter: 7,
+                    phase: Phase::Build,
+                    reason: "waiting for the usage limit to reset".into(),
+                },
+                "phase.suspended",
+                json!({
+                    "iter": 7,
+                    "phase": "build",
+                    "reason": "waiting for the usage limit to reset"
                 }),
             ),
         ]

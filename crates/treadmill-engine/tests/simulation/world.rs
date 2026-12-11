@@ -1,0 +1,1761 @@
+//! A world in memory for the engine to run in: a clock that jumps, a
+//! repository and a forge that are maps, agents and gates that follow a
+//! script, and a switch that kills everything at a chosen moment.
+//!
+//! # Dying
+//!
+//! Every operation that changes the world passes two *points*: one before
+//! the change and one after it. [`Faults::die_at`] names a point by its
+//! number. When the engine arrives there, the world is dead: that operation
+//! and every later one fail, the ledger included, so nothing the engine does
+//! from then on leaves a trace. That is what a killed process looks like
+//! from outside. Dying before a change and dying after it are both
+//! rehearsed, because the second is the case that matters: the change is in
+//! the world and the engine never got to write it down.
+//!
+//! # Checks at the source
+//!
+//! The world checks what it can at the moment it happens and panics when a
+//! rule is broken: a merge of something that no full run of the gates
+//! passed on, a merge that touches a protected path, a second change for
+//! one branch.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use treadmill_agent::{AgentError, AgentFiles, AgentOutcome, AgentRequest, AgentUsage, End};
+use treadmill_core::{
+    CampaignState, Event, ExecutorConfig, FailedGate, GateOutcome, GateStatus, MergeConfig,
+    PathChange, Timestamp, failure_fingerprint, gate_verdict, looks_like_test,
+};
+use treadmill_engine::gates::{GateAttempt, GateError, GateReport, GateResult, GateRun};
+use treadmill_engine::names;
+use treadmill_engine::ports::{
+    Changed, Host, Ledger, PortError, RecordError, Runner, StopRequest, TakeIn, Workspace,
+};
+use treadmill_forge::{
+    Change, ChangeId, ChangeSpec, ChangeState, CheckSummary, ControlSignals, Forge, ForgeError,
+    MergeRequest, MergeResult, Oid,
+};
+use treadmill_proc::Cancel;
+
+use crate::agents::{self, Act};
+use crate::checks::Checker;
+
+/// The base branch of every simulated campaign.
+pub(crate) const BASE: &str = "main";
+
+/// Files below this directory are ignored by the simulated repository, as
+/// a build cache would be.
+pub(crate) const IGNORED_DIR: &str = "cache/";
+
+// ---------------------------------------------------------------------------
+// Faults
+// ---------------------------------------------------------------------------
+
+/// Where the world dies, and how often it merely stumbles.
+#[derive(Default)]
+pub(crate) struct Faults {
+    points: Cell<u64>,
+    die_at: Cell<Option<u64>>,
+    dead: Cell<bool>,
+    /// State of the generator behind [`hiccup`](Self::hiccup) and the
+    /// chance of one, in a thousand. Zero means never.
+    noise: Cell<(u64, u32)>,
+}
+
+impl Faults {
+    /// How many points have been passed.
+    pub(crate) fn points(&self) -> u64 {
+        self.points.get()
+    }
+
+    /// The world dies at the point with this number, counted from the next
+    /// one as 1.
+    pub(crate) fn die_at(&self, point: u64) {
+        self.die_at.set(Some(self.points.get() + point));
+    }
+
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead.get()
+    }
+
+    /// A new process starts in the world the dead one left.
+    pub(crate) fn revive(&self) {
+        self.dead.set(false);
+        self.die_at.set(None);
+    }
+
+    /// Operations fail at random from now on, `per_mille` times in a
+    /// thousand, without the world dying.
+    pub(crate) fn stumble(&self, seed: u64, per_mille: u32) {
+        self.noise.set((seed | 1, per_mille));
+    }
+
+    fn dead_error() -> PortError {
+        PortError::new("the simulated process is dead")
+    }
+
+    /// Fails when the world is dead.
+    pub(crate) fn alive(&self) -> Result<(), PortError> {
+        if self.dead.get() {
+            Err(Self::dead_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A place where the process can die.
+    pub(crate) fn point(&self) -> Result<(), PortError> {
+        self.alive()?;
+        let point = self.points.get() + 1;
+        self.points.set(point);
+        if self.die_at.get() == Some(point) {
+            self.dead.set(true);
+            return Err(Self::dead_error());
+        }
+        Ok(())
+    }
+
+    /// Whether this operation stumbles.
+    pub(crate) fn hiccup(&self) -> bool {
+        let (mut state, per_mille) = self.noise.get();
+        if per_mille == 0 {
+            return false;
+        }
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        self.noise.set((state, per_mille));
+        state % 1000 < u64::from(per_mille)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The ledger
+// ---------------------------------------------------------------------------
+
+/// A ledger in memory. It dies with the world.
+pub(crate) struct SimLedger {
+    faults: Rc<Faults>,
+    state: CampaignState,
+    checker: Checker,
+    /// Every event recorded, when the test wants them kept.
+    pub(crate) events: Option<Vec<Event>>,
+    pub(crate) recorded: u64,
+}
+
+impl SimLedger {
+    /// A ledger with a campaign that is attached to the simulated
+    /// repository.
+    pub(crate) fn new(faults: Rc<Faults>, breaker_threshold: u32, keep_events: bool) -> Self {
+        let mut ledger = Self {
+            faults,
+            state: CampaignState::new(),
+            checker: Checker::new(breaker_threshold),
+            events: keep_events.then(Vec::new),
+            recorded: 0,
+        };
+        let start = Timestamp::UNIX_EPOCH;
+        for event in [
+            Event::CampaignCreated {
+                name: "sim".to_owned(),
+                mission: "keep the wheel turning".to_owned(),
+            },
+            Event::CampaignAttached {
+                repo: "/sim/remote".to_owned(),
+                base: BASE.to_owned(),
+            },
+        ] {
+            ledger.state.apply(start, &event).unwrap();
+        }
+        ledger
+    }
+
+    pub(crate) fn checker(&self) -> &Checker {
+        &self.checker
+    }
+
+    /// An operator's command, written straight into the ledger.
+    pub(crate) fn operator(&mut self, now: Timestamp, event: &Event) {
+        self.checker.observe(&self.state, event);
+        self.state.apply(now, event).unwrap();
+    }
+}
+
+impl Ledger for SimLedger {
+    fn state(&self) -> &CampaignState {
+        &self.state
+    }
+
+    fn record(&mut self, now: Timestamp, event: &Event) -> Result<(), RecordError> {
+        let storage = |error: PortError| RecordError::Storage(error.message.into());
+        self.faults.point().map_err(storage)?;
+        self.checker.observe(&self.state, event);
+        self.state
+            .apply(now, event)
+            .map_err(|error| RecordError::Refused {
+                kind: event.kind(),
+                reason: error.to_string(),
+            })?;
+        if let Some(events) = &mut self.events {
+            events.push(event.clone());
+        }
+        self.recorded += 1;
+        // Dying here is dying after the record was made durable and before
+        // the engine learned that it was.
+        self.faults.point().map_err(storage)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Objects
+// ---------------------------------------------------------------------------
+
+/// The content of a file, with a hash that makes trees cheap to compare.
+#[derive(Clone, Debug)]
+pub(crate) struct Blob {
+    hash: u64,
+    pub(crate) bytes: Rc<[u8]>,
+}
+
+impl PartialEq for Blob {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.bytes == other.bytes
+    }
+}
+
+impl Blob {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        let mut hasher = Fnv::new(0xcbf2_9ce4_8422_2325);
+        hasher.write(bytes);
+        Self {
+            hash: hasher.0,
+            bytes: Rc::from(bytes),
+        }
+    }
+}
+
+/// Files by path.
+pub(crate) type Files = BTreeMap<Rc<str>, Blob>;
+
+pub(crate) fn put(files: &mut Files, path: &str, content: impl AsRef<[u8]>) {
+    files.insert(Rc::from(path), Blob::new(content.as_ref()));
+}
+
+pub(crate) fn text(files: &Files, path: &str) -> Option<String> {
+    files
+        .get(path)
+        .map(|blob| String::from_utf8_lossy(&blob.bytes).into_owned())
+}
+
+fn is_ignored(path: &str) -> bool {
+    path.starts_with(IGNORED_DIR)
+}
+
+fn tracked(files: &Files) -> Files {
+    files
+        .iter()
+        .filter(|(path, _)| !is_ignored(path))
+        .map(|(path, blob)| (Rc::clone(path), blob.clone()))
+        .collect()
+}
+
+/// `tree`, with the ignored files of `worktree` left where they are.
+fn checked_out(tree: &Files, worktree: &Files) -> Files {
+    let mut files = tree.clone();
+    for (path, blob) in worktree {
+        if is_ignored(path) {
+            files.insert(Rc::clone(path), blob.clone());
+        }
+    }
+    files
+}
+
+struct Fnv(u64);
+
+impl Fnv {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // A separator, so that ("ab", "c") and ("a", "bc") differ.
+        self.0 ^= 0xff;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn object_id(feed: impl Fn(&mut Fnv)) -> Oid {
+    let mut one = Fnv::new(0xcbf2_9ce4_8422_2325);
+    let mut two = Fnv::new(0x9e37_79b9_7f4a_7c15);
+    feed(&mut one);
+    feed(&mut two);
+    format!("{:016x}{:016x}{:08x}", one.0, two.0, (one.0 ^ two.0) >> 32)
+        .parse()
+        .unwrap()
+}
+
+fn tree_id(files: &Files) -> Oid {
+    object_id(|hasher| {
+        hasher.write(b"tree");
+        for (path, blob) in files {
+            hasher.write(path.as_bytes());
+            hasher.write(&blob.hash.to_le_bytes());
+        }
+    })
+}
+
+#[derive(Clone, Debug)]
+struct Commit {
+    tree: Oid,
+    parents: Vec<Oid>,
+}
+
+/// One run of gates, as the world saw it.
+pub(crate) struct GateNote {
+    pub(crate) iter: u64,
+    /// The tracked files the gates looked at.
+    pub(crate) tree: Rc<Files>,
+    pub(crate) gates: Vec<String>,
+    pub(crate) passed: bool,
+}
+
+/// One merge the forge carried out for the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MergeNote {
+    pub(crate) head_branch: String,
+    pub(crate) head: Oid,
+    pub(crate) commit: Oid,
+}
+
+/// What happened in the world that cannot be taken back, for the checks.
+#[derive(Default)]
+pub(crate) struct Audit {
+    pub(crate) agent_calls: BTreeMap<(u64, &'static str), u32>,
+    pub(crate) gate_runs: Vec<GateNote>,
+    pub(crate) changes_opened: BTreeMap<String, u32>,
+    pub(crate) changes_closed: BTreeMap<String, u32>,
+    pub(crate) merges: Vec<MergeNote>,
+    pub(crate) pushes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Standing {
+    Open,
+    Merged(Option<Oid>),
+    Closed(Option<String>),
+}
+
+#[derive(Clone, Debug)]
+struct SimChange {
+    base: String,
+    title: String,
+    draft: bool,
+    standing: Standing,
+    opened_base: Oid,
+    /// The merge commit, kept from before it is pushed, so that a merge
+    /// that was cut short can be recognised.
+    pin: Option<Oid>,
+    comments: BTreeMap<String, String>,
+    held: bool,
+}
+
+/// Everything in the world that can change.
+#[derive(Default)]
+pub(crate) struct Inner {
+    pub(crate) env: BTreeMap<String, Vec<u8>>,
+    pub(crate) records: BTreeMap<String, Vec<u8>>,
+    pub(crate) stop: Option<StopRequest>,
+
+    trees: BTreeMap<Oid, Rc<Files>>,
+    commits: BTreeMap<Oid, Commit>,
+    pub(crate) remote: BTreeMap<String, Oid>,
+    pub(crate) local: BTreeMap<u64, Oid>,
+    pub(crate) worktrees: BTreeMap<u64, Files>,
+
+    changes: BTreeMap<String, SimChange>,
+
+    pub(crate) audit: Audit,
+    /// The names of all gates of the configuration: a run of exactly these
+    /// is a full run.
+    pub(crate) all_gates: Vec<String>,
+    /// Things that happen once: an agent's usage limit, a push by somebody
+    /// else. The world remembers them across the death of an engine.
+    pub(crate) happened: BTreeSet<(u64, &'static str)>,
+    gate_runs: u64,
+}
+
+impl Inner {
+    fn store_tree(&mut self, files: Files) -> Oid {
+        let id = tree_id(&files);
+        self.trees
+            .entry(id.clone())
+            .or_insert_with(|| Rc::new(files));
+        id
+    }
+
+    /// The files of a tree, or of the tree of a commit.
+    pub(crate) fn files(&self, id: &Oid) -> Result<Rc<Files>, PortError> {
+        let tree = self.commits.get(id).map_or(id, |commit| &commit.tree);
+        self.trees
+            .get(tree)
+            .cloned()
+            .ok_or_else(|| PortError::new(format!("the repository has no object {id}")))
+    }
+
+    fn commit(&mut self, tree: Oid, parents: Vec<Oid>, message: &str) -> Oid {
+        let id = object_id(|hasher| {
+            hasher.write(b"commit");
+            hasher.write(tree.as_str().as_bytes());
+            for parent in &parents {
+                hasher.write(parent.as_str().as_bytes());
+            }
+            hasher.write(message.as_bytes());
+        });
+        self.commits
+            .entry(id.clone())
+            .or_insert(Commit { tree, parents });
+        id
+    }
+
+    fn tree_of(&self, commit: &Oid) -> Result<Oid, PortError> {
+        self.commits
+            .get(commit)
+            .map(|commit| commit.tree.clone())
+            .ok_or_else(|| PortError::new(format!("the repository has no commit {commit}")))
+    }
+
+    fn ancestors(&self, of: &Oid) -> BTreeSet<Oid> {
+        let mut seen = BTreeSet::new();
+        let mut queue = vec![of.clone()];
+        while let Some(next) = queue.pop() {
+            if !seen.insert(next.clone()) {
+                continue;
+            }
+            if let Some(commit) = self.commits.get(&next) {
+                queue.extend(commit.parents.iter().cloned());
+            }
+        }
+        seen
+    }
+
+    /// Whether `old` is `new` or one of the commits `new` was built on.
+    pub(crate) fn is_ancestor(&self, old: &Oid, new: &Oid) -> bool {
+        old == new || self.ancestors(new).contains(old)
+    }
+
+    fn merge_base(&self, one: &Oid, other: &Oid) -> Option<Oid> {
+        let reachable = self.ancestors(one);
+        // Breadth first from the other side: the first hit is the nearest.
+        let mut seen = BTreeSet::new();
+        let mut queue = std::collections::VecDeque::from([other.clone()]);
+        while let Some(next) = queue.pop_front() {
+            if reachable.contains(&next) {
+                return Some(next);
+            }
+            if !seen.insert(next.clone()) {
+                continue;
+            }
+            if let Some(commit) = self.commits.get(&next) {
+                queue.extend(commit.parents.iter().cloned());
+            }
+        }
+        None
+    }
+
+    fn worktree(&self, iter: u64) -> Result<&Files, PortError> {
+        self.worktrees
+            .get(&iter)
+            .ok_or_else(|| PortError::new(format!("iteration {iter} has no working tree")))
+    }
+
+    fn local_head(&self, iter: u64) -> Result<Oid, PortError> {
+        self.local
+            .get(&iter)
+            .cloned()
+            .ok_or_else(|| PortError::new(format!("iteration {iter} has no branch")))
+    }
+
+    /// Brings a change in line with what the remote shows. This is where a
+    /// merge that was cut short after its push is completed, and where what
+    /// a person did by hand is noticed.
+    fn refresh(&mut self, head: &str) {
+        let Some(change) = self.changes.get(head) else {
+            return;
+        };
+        if change.standing != Standing::Open {
+            return;
+        }
+        let base = self.remote.get(&change.base).cloned();
+        let standing = match (&change.pin, &base, self.remote.get(head)) {
+            (Some(pin), Some(base), _) if self.is_ancestor(pin, base) => {
+                Some(Standing::Merged(Some(pin.clone())))
+            }
+            (_, _, None) => Some(Standing::Closed(Some("the branch is gone".to_owned()))),
+            (_, Some(base), Some(tip)) if self.is_ancestor(tip, base) => {
+                Some(if self.is_ancestor(tip, &change.opened_base) {
+                    Standing::Closed(Some("the branch has nothing of its own".to_owned()))
+                } else {
+                    Standing::Merged(None)
+                })
+            }
+            _ => None,
+        };
+        if let (Some(standing), Some(change)) = (standing, self.changes.get_mut(head)) {
+            if matches!(standing, Standing::Closed(_)) {
+                *self
+                    .audit
+                    .changes_closed
+                    .entry(head.to_owned())
+                    .or_default() += 1;
+            }
+            change.standing = standing;
+            change.pin = None;
+        }
+    }
+
+    fn change(&self, head: &str) -> Option<Change> {
+        let change = self.changes.get(head)?;
+        Some(Change {
+            id: ChangeId::new(head),
+            head: head.to_owned(),
+            base: change.base.clone(),
+            title: change.title.clone(),
+            draft: change.draft,
+            state: match &change.standing {
+                Standing::Open => ChangeState::Open,
+                Standing::Merged(commit) => ChangeState::Merged {
+                    commit: commit.clone(),
+                },
+                Standing::Closed(reason) => ChangeState::Closed {
+                    reason: reason.clone(),
+                },
+            },
+            head_commit: self.remote.get(head).cloned(),
+            held: change.held,
+            url: None,
+        })
+    }
+}
+
+/// What differs between two sets of files.
+fn compare(from: &Files, to: &Files) -> Vec<Changed> {
+    let lines = |blob: &Blob| blob.bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
+    let mut changed = Vec::new();
+    for (path, old) in from {
+        match to.get(path) {
+            None => changed.push(Changed {
+                path: path.to_string(),
+                change: PathChange::Deleted,
+                lines: Some((0, lines(old))),
+                nested_repository: false,
+            }),
+            Some(new) if new != old => changed.push(Changed {
+                path: path.to_string(),
+                change: PathChange::Modified,
+                lines: Some((lines(new), lines(old))),
+                nested_repository: false,
+            }),
+            Some(_) => {}
+        }
+    }
+    for (path, new) in to {
+        if !from.contains_key(path) {
+            changed.push(Changed {
+                path: path.to_string(),
+                change: PathChange::Added,
+                lines: Some((lines(new), 0)),
+                nested_repository: false,
+            });
+        }
+    }
+    changed.sort_by(|left, right| left.path.cmp(&right.path));
+    changed
+}
+
+/// Joins two sets of files that grew from `origin`. `Err` lists the paths
+/// both sides changed in different ways.
+fn three_way(origin: &Files, ours: &Files, theirs: &Files) -> Result<Files, Vec<String>> {
+    let mut merged = Files::new();
+    let mut conflicts = Vec::new();
+    let paths: BTreeSet<&Rc<str>> = origin
+        .keys()
+        .chain(ours.keys())
+        .chain(theirs.keys())
+        .collect();
+    for path in paths {
+        let (was, mine, other) = (origin.get(path), ours.get(path), theirs.get(path));
+        let result = if mine == other || other == was {
+            mine
+        } else if mine == was {
+            other
+        } else {
+            conflicts.push(path.to_string());
+            continue;
+        };
+        if let Some(blob) = result {
+            merged.insert(Rc::clone(path), blob.clone());
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(merged)
+    } else {
+        Err(conflicts)
+    }
+}
+
+/// The number of the iteration a branch belongs to.
+pub(crate) fn iteration_of(branch: &str) -> Option<u64> {
+    branch.strip_prefix("treadmill/i")?.parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// The world
+// ---------------------------------------------------------------------------
+
+/// The simulated world. One value is the host, the repository, the forge
+/// and the runner of programs at once.
+pub(crate) struct Sim {
+    pub(crate) faults: Rc<Faults>,
+    clock: Cell<i64>,
+    pub(crate) inner: RefCell<Inner>,
+    /// What the agents do in each iteration.
+    script: Box<dyn Fn(u64) -> Act>,
+}
+
+impl Sim {
+    /// A world whose remote repository holds `seed` on its base branch.
+    pub(crate) fn new(
+        seed: &Files,
+        all_gates: Vec<String>,
+        script: impl Fn(u64) -> Act + 'static,
+    ) -> Self {
+        let mut inner = Inner {
+            all_gates,
+            ..Inner::default()
+        };
+        let tree = inner.store_tree(seed.clone());
+        let commit = inner.commit(tree, Vec::new(), "Seed\n");
+        inner.remote.insert(BASE.to_owned(), commit);
+        Self {
+            faults: Rc::new(Faults::default()),
+            // A round date, so that times in failures are readable.
+            clock: Cell::new(1_800_000_000_000_000),
+            inner: RefCell::new(inner),
+            script: Box::new(script),
+        }
+    }
+
+    pub(crate) fn act(&self, iter: u64) -> Act {
+        (self.script)(iter)
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        let micros = i64::try_from(by.as_micros()).unwrap();
+        self.clock.set(self.clock.get() + micros);
+    }
+
+    /// Moves the clock forward to `time`, if it is not there yet.
+    pub(crate) fn wait_until(&self, time: Timestamp) {
+        self.clock.set(self.clock.get().max(time.as_micros()));
+    }
+
+    /// An operation that only looks.
+    fn look<T>(
+        &self,
+        read: impl FnOnce(&mut Inner) -> Result<T, PortError>,
+    ) -> Result<T, PortError> {
+        self.faults.alive()?;
+        if self.faults.hiccup() {
+            return Err(PortError::new("the simulated world stumbled"));
+        }
+        read(&mut self.inner.borrow_mut())
+    }
+
+    /// An operation that changes the world: the process can die before the
+    /// change and after it, and it can stumble on either side.
+    fn effect<T>(
+        &self,
+        change: impl FnOnce(&mut Inner) -> Result<T, PortError>,
+    ) -> Result<T, PortError> {
+        self.faults.point()?;
+        if self.faults.hiccup() {
+            return Err(PortError::new(
+                "the simulated world stumbled before a change",
+            ));
+        }
+        let value = change(&mut self.inner.borrow_mut())?;
+        self.advance(Duration::from_millis(1));
+        self.faults.point()?;
+        if self.faults.hiccup() {
+            return Err(PortError::new(
+                "the simulated world stumbled after a change",
+            ));
+        }
+        Ok(value)
+    }
+
+    /// A file an agent or a gate writes into a working tree.
+    pub(crate) fn write_in_tree(
+        &self,
+        iter: u64,
+        path: &str,
+        content: &[u8],
+    ) -> Result<(), PortError> {
+        self.faults.point()?;
+        let mut inner = self.inner.borrow_mut();
+        let Some(files) = inner.worktrees.get_mut(&iter) else {
+            return Err(PortError::new(format!(
+                "iteration {iter} has no working tree"
+            )));
+        };
+        put(files, path, content);
+        Ok(())
+    }
+
+    pub(crate) fn remove_in_tree(&self, iter: u64, path: &str) -> Result<(), PortError> {
+        self.faults.point()?;
+        if let Some(files) = self.inner.borrow_mut().worktrees.get_mut(&iter) {
+            files.remove(path);
+        }
+        Ok(())
+    }
+
+    /// The working tree of an iteration as it is now.
+    pub(crate) fn tree(&self, iter: u64) -> Option<Files> {
+        self.inner.borrow().worktrees.get(&iter).cloned()
+    }
+
+    /// The files on the base branch at the remote.
+    pub(crate) fn base_files(&self) -> Rc<Files> {
+        let inner = self.inner.borrow();
+        inner.files(&inner.remote[BASE]).unwrap()
+    }
+
+    // -- People ------------------------------------------------------------
+
+    /// Somebody pushes a commit to the base branch.
+    pub(crate) fn person_pushes(&self, path: &str, content: &str) {
+        let mut inner = self.inner.borrow_mut();
+        let base = inner.remote[BASE].clone();
+        let mut files = (*inner.files(&base).unwrap()).clone();
+        put(&mut files, path, content);
+        let tree = inner.store_tree(files);
+        let commit = inner.commit(tree, vec![base], &format!("A person changes {path}\n"));
+        inner.remote.insert(BASE.to_owned(), commit);
+    }
+
+    /// Somebody removes paths from the base branch: `keep` says which stay.
+    pub(crate) fn person_prunes(&self, keep: impl Fn(&str) -> bool) {
+        let mut inner = self.inner.borrow_mut();
+        let base = inner.remote[BASE].clone();
+        let mut files = (*inner.files(&base).unwrap()).clone();
+        let before = files.len();
+        files.retain(|path, _| keep(path));
+        if files.len() == before {
+            return;
+        }
+        let tree = inner.store_tree(files);
+        let commit = inner.commit(tree, vec![base], "A person tidies up\n");
+        inner.remote.insert(BASE.to_owned(), commit);
+    }
+
+    /// Somebody merges the change of an iteration by hand.
+    pub(crate) fn person_merges(&self, iter: u64) {
+        let mut inner = self.inner.borrow_mut();
+        let branch = names::branch(iter);
+        let (base, head) = (inner.remote[BASE].clone(), inner.remote[&branch].clone());
+        let commit = if inner.is_ancestor(&base, &head) {
+            head
+        } else {
+            let origin = inner
+                .merge_base(&base, &head)
+                .map(|origin| inner.files(&origin).unwrap())
+                .unwrap_or_default();
+            let (ours, theirs) = (inner.files(&base).unwrap(), inner.files(&head).unwrap());
+            let files = three_way(&origin, &ours, &theirs).unwrap();
+            let tree = inner.store_tree(files);
+            inner.commit(tree, vec![base, head], "A person merges\n")
+        };
+        inner.remote.insert(BASE.to_owned(), commit);
+    }
+
+    /// Somebody turns the change of an iteration down by deleting its
+    /// branch.
+    pub(crate) fn person_closes(&self, iter: u64) {
+        self.inner.borrow_mut().remote.remove(&names::branch(iter));
+    }
+
+    /// Forgets what the engine can no longer ask about, so that a long run
+    /// does not keep every object it ever made. Everything that belongs to
+    /// iterations before `oldest` goes, and every object no branch leads to
+    /// within a few steps.
+    pub(crate) fn forget_before(&self, oldest: u64) {
+        let mut guard = self.inner.borrow_mut();
+        let inner = &mut *guard;
+        inner.audit.gate_runs.retain(|run| run.iter >= oldest);
+        inner
+            .audit
+            .agent_calls
+            .retain(|(iter, _), _| *iter >= oldest);
+        inner.happened.retain(|(iter, _)| *iter >= oldest);
+        let old_branch = |branch: &str| iteration_of(branch).is_some_and(|iter| iter < oldest);
+        inner.changes.retain(|head, _| !old_branch(head));
+        inner
+            .audit
+            .changes_opened
+            .retain(|head, _| !old_branch(head));
+        inner
+            .audit
+            .changes_closed
+            .retain(|head, _| !old_branch(head));
+        inner
+            .audit
+            .merges
+            .retain(|merge| !old_branch(&merge.head_branch));
+        inner.local.retain(|iter, _| *iter >= oldest);
+        inner.worktrees.retain(|iter, _| *iter >= oldest);
+        inner.remote.retain(|branch, _| !old_branch(branch));
+        let prefix_of = |path: &str| -> Option<u64> {
+            path.strip_prefix("runs/i")?.split('/').next()?.parse().ok()
+        };
+        inner
+            .records
+            .retain(|path, _| prefix_of(path).is_none_or(|iter| iter >= oldest));
+
+        let mut keep = BTreeSet::new();
+        let mut frontier: Vec<Oid> = inner
+            .remote
+            .values()
+            .chain(inner.local.values())
+            .cloned()
+            .chain(
+                inner
+                    .changes
+                    .values()
+                    .map(|change| change.opened_base.clone()),
+            )
+            .chain(
+                inner
+                    .changes
+                    .values()
+                    .filter_map(|change| change.pin.clone()),
+            )
+            .collect();
+        for _ in 0..40 {
+            let mut next = Vec::new();
+            for id in frontier {
+                if !keep.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(commit) = inner.commits.get(&id) {
+                    next.extend(commit.parents.iter().cloned());
+                }
+            }
+            frontier = next;
+        }
+        inner.commits.retain(|id, _| keep.contains(id));
+        let trees: BTreeSet<Oid> = inner
+            .commits
+            .values()
+            .map(|commit| commit.tree.clone())
+            .collect();
+        inner.trees.retain(|id, _| trees.contains(id));
+    }
+
+    /// How many objects the repository holds, for the test of
+    /// [`forget_before`](Self::forget_before).
+    pub(crate) fn objects(&self) -> usize {
+        let inner = self.inner.borrow();
+        inner.commits.len() + inner.trees.len()
+    }
+
+    // -- What the world looks like, for comparing two runs -------------------
+
+    /// Everything about the world that must be the same whether or not an
+    /// engine died on the way, as text.
+    pub(crate) fn picture(&self) -> String {
+        use std::fmt::Write as _;
+        let inner = self.inner.borrow();
+        let mut text = String::new();
+        for (branch, commit) in &inner.remote {
+            let _ = writeln!(text, "remote {branch} {commit}");
+        }
+        for (path, blob) in inner.files(&inner.remote[BASE]).unwrap().iter() {
+            let _ = writeln!(text, "base file {path} {:016x}", blob.hash);
+        }
+        for (iter, commit) in &inner.local {
+            let _ = writeln!(text, "local i{iter} {commit}");
+        }
+        for iter in inner.worktrees.keys() {
+            let _ = writeln!(text, "worktree i{iter}");
+        }
+        for (head, change) in &inner.changes {
+            let _ = writeln!(
+                text,
+                "change {head} {:?} draft={} held={}",
+                change.standing, change.draft, change.held
+            );
+            for (marker, body) in &change.comments {
+                let _ = writeln!(
+                    text,
+                    "  comment {marker} {:016x}",
+                    Blob::new(body.as_bytes()).hash
+                );
+            }
+        }
+        for (head, count) in &inner.audit.changes_opened {
+            let _ = writeln!(text, "opened {head} x{count}");
+        }
+        for (head, count) in &inner.audit.changes_closed {
+            let _ = writeln!(text, "closed {head} x{count}");
+        }
+        for merge in &inner.audit.merges {
+            let _ = writeln!(
+                text,
+                "merged {} {} as {}",
+                merge.head_branch, merge.head, merge.commit
+            );
+        }
+        for (path, content) in &inner.records {
+            if path.ends_with("summary.json") {
+                let _ = writeln!(text, "record {path} {:016x}", Blob::new(content).hash);
+            }
+        }
+        text
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host
+// ---------------------------------------------------------------------------
+
+impl Host for Sim {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_micros(self.clock.get()).unwrap()
+    }
+
+    fn env_var(&self, name: &str) -> Option<Vec<u8>> {
+        self.inner.borrow().env.get(name).cloned()
+    }
+
+    fn run_dir(&self, relative: &str) -> PathBuf {
+        Path::new("/sim/state").join(relative)
+    }
+
+    fn write_record(&self, relative: &str, content: &[u8]) -> Result<(), PortError> {
+        self.effect(|inner| {
+            inner.records.insert(relative.to_owned(), content.to_vec());
+            Ok(())
+        })
+    }
+
+    fn read_record(&self, relative: &str) -> Result<Option<Vec<u8>>, PortError> {
+        self.look(|inner| Ok(inner.records.get(relative).cloned()))
+    }
+
+    fn stop_request(&self) -> Option<StopRequest> {
+        self.inner.borrow().stop.clone()
+    }
+
+    fn clear_stop_request(&self) -> Result<(), PortError> {
+        self.effect(|inner| {
+            inner.stop = None;
+            Ok(())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace
+// ---------------------------------------------------------------------------
+
+impl Workspace for Sim {
+    fn fetch_base(&self) -> Result<Option<Oid>, PortError> {
+        self.look(|inner| Ok(inner.remote.get(BASE).cloned()))
+    }
+
+    fn file_at(&self, commit: &Oid, path: &str) -> Result<Option<Vec<u8>>, PortError> {
+        self.look(|inner| {
+            Ok(inner
+                .files(commit)?
+                .get(path)
+                .map(|blob| blob.bytes.to_vec()))
+        })
+    }
+
+    fn diff(&self, from: &Oid, to: &Oid) -> Result<Vec<Changed>, PortError> {
+        self.look(|inner| Ok(compare(&*inner.files(from)?, &*inner.files(to)?)))
+    }
+
+    fn tree_dir(&self, iter: u64) -> PathBuf {
+        Path::new("/sim/trees").join(names::label(iter))
+    }
+
+    fn wipe(&self, iter: u64) -> Result<(), PortError> {
+        self.effect(|inner| {
+            inner.worktrees.remove(&iter);
+            Ok(())
+        })?;
+        self.effect(|inner| {
+            inner.local.remove(&iter);
+            Ok(())
+        })?;
+        self.effect(|inner| {
+            inner.remote.remove(&names::branch(iter));
+            Ok(())
+        })
+    }
+
+    fn ensure_tree(&self, iter: u64, start: &Oid) -> Result<Oid, PortError> {
+        self.effect(|inner| {
+            if !inner.local.contains_key(&iter) {
+                inner.tree_of(start)?;
+                inner.local.insert(iter, start.clone());
+            }
+            Ok(())
+        })?;
+        self.effect(|inner| {
+            let head = inner.local_head(iter)?;
+            if !inner.worktrees.contains_key(&iter) {
+                let files = (*inner.files(&head)?).clone();
+                inner.worktrees.insert(iter, files);
+            }
+            Ok(head)
+        })
+    }
+
+    fn discard_tree(&self, iter: u64) -> Result<(), PortError> {
+        self.effect(|inner| {
+            inner.worktrees.remove(&iter);
+            Ok(())
+        })
+    }
+
+    fn read(&self, iter: u64, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, PortError> {
+        self.look(|inner| {
+            Ok(inner.worktrees.get(&iter).and_then(|files| {
+                files.get(path).map(|blob| {
+                    let end = blob.bytes.len().min(max_bytes.saturating_add(1));
+                    blob.bytes[..end].to_vec()
+                })
+            }))
+        })
+    }
+
+    fn write(&self, iter: u64, path: &str, content: &[u8]) -> Result<(), PortError> {
+        self.effect(|inner| {
+            let Some(files) = inner.worktrees.get_mut(&iter) else {
+                return Err(PortError::new(format!(
+                    "iteration {iter} has no working tree"
+                )));
+            };
+            put(files, path, content);
+            Ok(())
+        })
+    }
+
+    fn list(&self, iter: u64, dir: &str) -> Result<Vec<String>, PortError> {
+        self.look(|inner| {
+            let prefix = format!("{dir}/");
+            Ok(inner
+                .worktrees
+                .get(&iter)
+                .into_iter()
+                .flat_map(|files| files.keys())
+                .filter_map(|path| path.strip_prefix(prefix.as_str()))
+                .filter(|name| !name.contains('/'))
+                .map(str::to_owned)
+                .collect())
+        })
+    }
+
+    fn snapshot(&self, iter: u64) -> Result<Oid, PortError> {
+        self.look(|inner| {
+            let files = tracked(inner.worktree(iter)?);
+            Ok(inner.store_tree(files))
+        })
+    }
+
+    fn commit(&self, iter: u64, message: &str) -> Result<Oid, PortError> {
+        self.effect(|inner| {
+            let files = tracked(inner.worktree(iter)?);
+            let tree = inner.store_tree(files);
+            let head = inner.local_head(iter)?;
+            if inner.tree_of(&head)? == tree {
+                return Ok(head);
+            }
+            let commit = inner.commit(tree, vec![head], message);
+            inner.local.insert(iter, commit.clone());
+            Ok(commit)
+        })
+    }
+
+    fn commit_tree(&self, iter: u64, tree: &Oid, message: &str) -> Result<Oid, PortError> {
+        self.effect(|inner| {
+            inner.worktree(iter)?;
+            inner.files(tree)?;
+            let head = inner.local_head(iter)?;
+            if inner.tree_of(&head)? == *tree {
+                return Ok(head);
+            }
+            let commit = inner.commit(tree.clone(), vec![head], message);
+            inner.local.insert(iter, commit.clone());
+            Ok(commit)
+        })
+    }
+
+    fn restore(&self, iter: u64) -> Result<Oid, PortError> {
+        self.effect(|inner| {
+            let head = inner.local_head(iter)?;
+            let files = checked_out(&*inner.files(&head)?, inner.worktree(iter)?);
+            inner.worktrees.insert(iter, files);
+            Ok(head)
+        })
+    }
+
+    fn reset_to(&self, iter: u64, tree: &Oid) -> Result<(), PortError> {
+        self.effect(|inner| {
+            let files = checked_out(&*inner.files(tree)?, inner.worktree(iter)?);
+            inner.worktrees.insert(iter, files);
+            Ok(())
+        })
+    }
+
+    fn head(&self, iter: u64) -> Result<Option<Oid>, PortError> {
+        self.look(|inner| Ok(inner.local.get(&iter).cloned()))
+    }
+
+    fn take_in(&self, iter: u64, base: &Oid, message: &str) -> Result<TakeIn, PortError> {
+        self.effect(|inner| {
+            let head = inner.local_head(iter)?;
+            let ours = inner.files(&head)?;
+            if tracked(inner.worktree(iter)?) != *ours {
+                return Err(PortError::new("the working tree has uncommitted changes"));
+            }
+            if inner.is_ancestor(base, &head) {
+                return Ok(TakeIn::UpToDate);
+            }
+            let origin = match inner.merge_base(&head, base) {
+                Some(origin) => inner.files(&origin)?,
+                None => Rc::new(Files::new()),
+            };
+            let theirs = inner.files(base)?;
+            match three_way(&origin, &ours, &theirs) {
+                Err(paths) => Ok(TakeIn::Conflict { paths }),
+                Ok(merged) => {
+                    let files = checked_out(&merged, inner.worktree(iter)?);
+                    let tree = inner.store_tree(merged);
+                    let commit = inner.commit(tree, vec![head, base.clone()], message);
+                    inner.local.insert(iter, commit.clone());
+                    inner.worktrees.insert(iter, files);
+                    Ok(TakeIn::Merged { commit })
+                }
+            }
+        })
+    }
+
+    fn push(&self, iter: u64, commit: &Oid) -> Result<(), PortError> {
+        self.effect(|inner| {
+            inner.tree_of(commit)?;
+            let branch = names::branch(iter);
+            match inner.remote.get(&branch) {
+                Some(current) if current == commit => return Ok(()),
+                Some(current) if !inner.is_ancestor(current, commit) => {
+                    return Err(PortError::new(format!(
+                        "the remote branch {branch} has commits that {commit} lacks"
+                    )));
+                }
+                _ => {}
+            }
+            inner.remote.insert(branch, commit.clone());
+            inner.audit.pushes += 1;
+            Ok(())
+        })
+    }
+
+    fn remote_head(&self, iter: u64) -> Result<Option<Oid>, PortError> {
+        self.look(|inner| Ok(inner.remote.get(&names::branch(iter)).cloned()))
+    }
+
+    fn drop_remote_branch(&self, iter: u64) -> Result<(), PortError> {
+        self.effect(|inner| {
+            inner.remote.remove(&names::branch(iter));
+            Ok(())
+        })
+    }
+
+    fn drop_local_branch(&self, iter: u64) -> Result<(), PortError> {
+        self.effect(|inner| {
+            if inner.worktrees.contains_key(&iter) {
+                return Err(PortError::new(format!(
+                    "the branch of iteration {iter} is checked out in a working tree"
+                )));
+            }
+            inner.local.remove(&iter);
+            Ok(())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forge
+// ---------------------------------------------------------------------------
+
+fn forge_error(error: PortError) -> ForgeError {
+    ForgeError::InvalidRequest(error.message)
+}
+
+impl Sim {
+    fn open_standing(inner: &mut Inner, id: &ChangeId) -> Result<Standing, PortError> {
+        inner.refresh(id.as_str());
+        inner
+            .changes
+            .get(id.as_str())
+            .map(|change| change.standing.clone())
+            .ok_or_else(|| PortError::new(format!("there is no change {id}")))
+    }
+
+    /// What other people do to the base branch while a change is being
+    /// merged, when the script of the iteration says so. It happens once.
+    fn others_before_merge(&self, head: &str) {
+        let Some(iter) = iteration_of(head) else {
+            return;
+        };
+        let act = self.act(iter);
+        if !matches!(act, Act::BaseMoves | Act::BaseConflicts) {
+            return;
+        }
+        if !self
+            .inner
+            .borrow_mut()
+            .happened
+            .insert((iter, "base moved"))
+        {
+            return;
+        }
+        if act == Act::BaseMoves {
+            self.person_pushes(
+                "docs/elsewhere.md",
+                &format!("written during iteration {iter}\n"),
+            );
+        } else {
+            // The file the change is about, changed in another way.
+            let path = {
+                let inner = self.inner.borrow();
+                let ours = inner.files(&inner.remote[head]).unwrap();
+                let theirs = inner.files(&inner.remote[BASE]).unwrap();
+                compare(&theirs, &ours)
+                    .into_iter()
+                    .map(|changed| changed.path)
+                    .find(|path| path.starts_with("src/"))
+                    .unwrap_or_else(|| "src/unknown.txt".to_owned())
+            };
+            self.person_pushes(&path, "somebody else got here first\n");
+        }
+    }
+}
+
+impl Sim {
+    /// The forge that cannot be reached once, when the script of the
+    /// iteration says so, and the person who puts the change on hold while
+    /// the engine waits to try again.
+    fn unreachable_once_and_then_held(&self, head: &str) -> Result<(), PortError> {
+        let Some(iter) = iteration_of(head) else {
+            return Ok(());
+        };
+        if self.act(iter) != Act::HeldWhileMergeWaits {
+            return Ok(());
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !inner
+            .happened
+            .insert((iter, "merge could not reach the forge"))
+        {
+            return Ok(());
+        }
+        if let Some(change) = inner.changes.get_mut(head) {
+            change.held = true;
+        }
+        Err(PortError::new("the forge could not be reached"))
+    }
+}
+
+impl Forge for Sim {
+    fn kind(&self) -> &'static str {
+        "sim"
+    }
+
+    fn find_change(&self, head: &str) -> Result<Option<Change>, ForgeError> {
+        self.look(|inner| {
+            inner.refresh(head);
+            Ok(inner.change(head))
+        })
+        .map_err(forge_error)
+    }
+
+    fn open_change(&self, spec: &ChangeSpec) -> Result<Change, ForgeError> {
+        let held = iteration_of(&spec.head).is_some_and(|iter| self.act(iter) == Act::Held);
+        self.effect(|inner| {
+            inner.refresh(&spec.head);
+            if let Some(change) = inner.change(&spec.head)
+                && change.state == ChangeState::Open
+            {
+                return Ok(change);
+            }
+            let (Some(base), Some(head)) = (
+                inner.remote.get(&spec.base).cloned(),
+                inner.remote.get(&spec.head).cloned(),
+            ) else {
+                return Err(PortError::new("the remote lacks a branch of the change"));
+            };
+            if inner.is_ancestor(&head, &base) {
+                return Err(PortError::new("the branch has nothing the base lacks"));
+            }
+            let opened = inner
+                .audit
+                .changes_opened
+                .entry(spec.head.clone())
+                .or_default();
+            *opened += 1;
+            assert_eq!(
+                *opened, 1,
+                "I6: a second change was opened for the branch {}",
+                spec.head
+            );
+            inner.changes.insert(
+                spec.head.clone(),
+                SimChange {
+                    base: spec.base.clone(),
+                    title: spec.title.clone(),
+                    draft: spec.draft,
+                    standing: Standing::Open,
+                    opened_base: base,
+                    pin: None,
+                    comments: BTreeMap::new(),
+                    held,
+                },
+            );
+            inner
+                .change(&spec.head)
+                .ok_or_else(|| PortError::new("the change was not stored"))
+        })
+        .map_err(forge_error)
+    }
+
+    fn set_draft(&self, id: &ChangeId, draft: bool) -> Result<(), ForgeError> {
+        self.effect(|inner| {
+            let standing = Self::open_standing(inner, id)?;
+            if standing != Standing::Open {
+                return Err(PortError::new(format!("the change {id} is not open")));
+            }
+            if let Some(change) = inner.changes.get_mut(id.as_str()) {
+                change.draft = draft;
+            }
+            Ok(())
+        })
+        .map_err(forge_error)
+    }
+
+    fn checks(&self, _id: &ChangeId) -> Result<CheckSummary, ForgeError> {
+        Ok(CheckSummary::default())
+    }
+
+    fn merge(&self, id: &ChangeId, request: &MergeRequest) -> Result<MergeResult, ForgeError> {
+        let head_branch = id.as_str();
+        self.faults.alive().map_err(forge_error)?;
+        self.others_before_merge(head_branch);
+        self.unreachable_once_and_then_held(head_branch)
+            .map_err(forge_error)?;
+
+        // The checks, and the commit that is to become the new base.
+        let prepared = self
+            .look(|inner| {
+                let standing = Self::open_standing(inner, id)?;
+                let change = inner.changes[head_branch].clone();
+                match standing {
+                    Standing::Open => {}
+                    Standing::Merged(commit) => return Ok(Err(MergeResult::Merged { commit })),
+                    Standing::Closed(_) => {
+                        return Ok(Err(MergeResult::NotMergeable {
+                            reason: "the change is closed".to_owned(),
+                        }));
+                    }
+                }
+                if change.draft {
+                    return Ok(Err(MergeResult::NotMergeable {
+                        reason: "the change is a draft".to_owned(),
+                    }));
+                }
+                let actual = inner.remote.get(head_branch).cloned();
+                if actual.as_ref() != Some(&request.expected_head) {
+                    return Ok(Err(MergeResult::HeadMoved { actual }));
+                }
+                let base = inner.remote[&change.base].clone();
+                if !inner.is_ancestor(&base, &request.expected_head) {
+                    return Ok(Err(MergeResult::Behind { base }));
+                }
+                let tree = inner.tree_of(&request.expected_head)?;
+                let commit = inner.commit(tree, vec![base.clone()], &request.message);
+                Ok(Ok((change.base, base, commit)))
+            })
+            .map_err(forge_error)?;
+        let (base_branch, base, commit) = match prepared {
+            Ok(prepared) => prepared,
+            Err(answer) => return Ok(answer),
+        };
+
+        self.check_merge(head_branch, &base, &request.expected_head);
+
+        self.effect(|inner| {
+            if let Some(change) = inner.changes.get_mut(head_branch) {
+                change.pin = Some(commit.clone());
+            }
+            Ok(())
+        })
+        .map_err(forge_error)?;
+        self.effect(|inner| {
+            inner.remote.insert(base_branch.clone(), commit.clone());
+            inner.audit.merges.push(MergeNote {
+                head_branch: head_branch.to_owned(),
+                head: request.expected_head.clone(),
+                commit: commit.clone(),
+            });
+            Ok(())
+        })
+        .map_err(forge_error)?;
+        self.effect(|inner| {
+            if let Some(change) = inner.changes.get_mut(head_branch) {
+                change.standing = Standing::Merged(Some(commit.clone()));
+                change.pin = None;
+            }
+            Ok(())
+        })
+        .map_err(forge_error)?;
+        Ok(MergeResult::Merged {
+            commit: Some(commit),
+        })
+    }
+
+    fn close(&self, id: &ChangeId, reason: &str) -> Result<(), ForgeError> {
+        self.effect(|inner| {
+            match Self::open_standing(inner, id)? {
+                Standing::Merged(_) => {
+                    return Err(PortError::new(format!(
+                        "the change {id} is merged, not open"
+                    )));
+                }
+                Standing::Closed(_) => return Ok(()),
+                Standing::Open => {}
+            }
+            if let Some(change) = inner.changes.get_mut(id.as_str()) {
+                change.standing = Standing::Closed(Some(reason.to_owned()));
+            }
+            *inner
+                .audit
+                .changes_closed
+                .entry(id.as_str().to_owned())
+                .or_default() += 1;
+            Ok(())
+        })
+        .map_err(forge_error)
+    }
+
+    fn upsert_comment(&self, id: &ChangeId, marker: &str, body: &str) -> Result<(), ForgeError> {
+        self.effect(|inner| {
+            let Some(change) = inner.changes.get_mut(id.as_str()) else {
+                return Err(PortError::new(format!("there is no change {id}")));
+            };
+            change.comments.insert(marker.to_owned(), body.to_owned());
+            Ok(())
+        })
+        .map_err(forge_error)
+    }
+
+    fn control_signals(&self) -> Result<ControlSignals, ForgeError> {
+        Ok(ControlSignals::default())
+    }
+}
+
+impl Sim {
+    /// The rules a merge has to keep, checked where it happens.
+    fn check_merge(&self, head_branch: &str, base: &Oid, head: &Oid) {
+        let inner = self.inner.borrow();
+        let iter = iteration_of(head_branch).unwrap_or_else(|| {
+            panic!("a merge from the branch {head_branch}, which is no iteration's")
+        });
+        let merged = inner.files(head).unwrap();
+
+        // I7: the gates, all of them, passed on what is merged. Only the
+        // iteration's own documents and the backlog may differ.
+        let judged = inner.audit.gate_runs.iter().any(|run| {
+            run.iter == iter
+                && run.passed
+                && run.gates == inner.all_gates
+                && compare(&run.tree, &merged)
+                    .iter()
+                    .all(|changed| names::is_bookkeeping(&changed.path, iter))
+        });
+        assert!(
+            judged,
+            "I7: iteration {iter} is being merged at {head}, and no full run of the gates passed on that content"
+        );
+
+        // I8: nothing protected, and no test removed, without a person.
+        let policy = MergeConfig::default();
+        for changed in compare(&inner.files(base).unwrap(), &merged) {
+            assert!(
+                policy.protecting(&changed.path).is_none(),
+                "I8: iteration {iter} is being merged with a change to the protected path {}",
+                changed.path
+            );
+            assert!(
+                !(changed.change == PathChange::Deleted && looks_like_test(&changed.path)),
+                "I8: iteration {iter} is being merged with the test {} deleted",
+                changed.path
+            );
+        }
+        assert!(
+            !inner.changes[head_branch].held,
+            "iteration {iter} is being merged although a person holds the change"
+        );
+
+        // What the plan asked for is in what is merged. The plan in the
+        // tree is the accepted one: the engine writes it back with the
+        // report.
+        let plan = text(&merged, &names::plan_file(iter))
+            .unwrap_or_else(|| panic!("iteration {iter} is being merged without its plan"));
+        let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+        for criterion in plan["acceptance"].as_array().into_iter().flatten() {
+            if let Some(path) = criterion["file"].as_str() {
+                assert!(
+                    merged.contains_key(path),
+                    "iteration {iter} is being merged without {path}, which its plan asks for"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+fn agent_error(error: PortError) -> AgentError {
+    AgentError::InvalidRequest(error.message)
+}
+
+fn gate_error(error: PortError) -> GateError {
+    GateError::OutDir {
+        path: PathBuf::from("/sim"),
+        source: io::Error::other(error.message),
+    }
+}
+
+impl Runner for Sim {
+    fn gates(&self, run: &GateRun<'_>, _cancel: &Cancel) -> Result<GateReport, GateError> {
+        self.faults.point().map_err(gate_error)?;
+        if self.faults.hiccup() {
+            return Err(gate_error(PortError::new("the gates could not be started")));
+        }
+        let iter = run
+            .workdir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix('i'))
+            .and_then(|number| number.parse::<u64>().ok())
+            .ok_or_else(|| gate_error(PortError::new("the working directory is no iteration's")))?;
+        let Some(seen) = self.tree(iter) else {
+            return Err(GateError::Workdir {
+                path: run.workdir.to_owned(),
+            });
+        };
+        let seen = tracked(&seen);
+        let run_number = {
+            let mut inner = self.inner.borrow_mut();
+            inner.gate_runs += 1;
+            inner.gate_runs
+        };
+
+        let mut results = Vec::new();
+        let mut failed_output: Vec<(String, String)> = Vec::new();
+        let mut blocked = false;
+        for gate in run.gates {
+            if blocked {
+                results.push(GateResult {
+                    name: gate.name.clone(),
+                    required: gate.required,
+                    status: GateStatus::NotRun,
+                    attempts: Vec::new(),
+                    note: Some("an earlier required gate failed".to_owned()),
+                });
+                continue;
+            }
+            // The command of a simulated gate is a list of clauses:
+            //   refuse WORD   fail when a file under src/ contains WORD
+            //   leave PATH    write a file into the tree, as a build would
+            let mut problem = None;
+            for clause in gate.run.split(';').map(str::trim) {
+                match clause.split_once(' ') {
+                    Some(("refuse", word)) => {
+                        let found = seen.iter().any(|(path, blob)| {
+                            path.starts_with("src/")
+                                && blob
+                                    .bytes
+                                    .windows(word.len())
+                                    .any(|window| window == word.as_bytes())
+                        });
+                        if found {
+                            problem = Some(format!("found {word}"));
+                        }
+                    }
+                    Some(("leave", path)) => {
+                        // Different every time, so that a leftover that
+                        // reaches a commit makes two runs differ.
+                        self.write_in_tree(iter, path, format!("run {run_number}\n").as_bytes())
+                            .map_err(gate_error)?;
+                    }
+                    _ => panic!(
+                        "the simulated gate {} has the unknown clause {clause:?}",
+                        gate.name
+                    ),
+                }
+            }
+            let passed = problem.is_none();
+            if let Some(problem) = problem
+                && gate.required
+            {
+                failed_output.push((gate.name.clone(), problem));
+                blocked = !run.keep_going;
+            }
+            results.push(GateResult {
+                name: gate.name.clone(),
+                required: gate.required,
+                status: if passed {
+                    GateStatus::Passed
+                } else {
+                    GateStatus::Failed
+                },
+                attempts: vec![GateAttempt {
+                    end: "exited",
+                    exit_code: Some(i32::from(!passed)),
+                    signal: None,
+                    duration_ms: 2_000,
+                    timeout_ms: u64::try_from(gate.timeout.as_millis()).unwrap(),
+                    stdout: run.out_dir.join(format!("{}.1.stdout", gate.name)),
+                    stderr: run.out_dir.join(format!("{}.1.stderr", gate.name)),
+                    output_bytes: 0,
+                    truncated: false,
+                    needed_kill: false,
+                    leftover: false,
+                }],
+                note: None,
+            });
+        }
+
+        let outcomes: Vec<GateOutcome> = results
+            .iter()
+            .map(|result| GateOutcome {
+                name: result.name.clone(),
+                required: result.required,
+                status: result.status,
+            })
+            .collect();
+        let verdict = gate_verdict(&outcomes);
+        let failure = (!failed_output.is_empty()).then(|| {
+            let failed: Vec<FailedGate<'_>> = failed_output
+                .iter()
+                .map(|(name, output)| FailedGate {
+                    name,
+                    end: "exited",
+                    output,
+                })
+                .collect();
+            failure_fingerprint(&failed, &[])
+        });
+        let duration_ms: u64 = results.iter().map(GateResult::duration_ms).sum();
+        self.advance(Duration::from_millis(duration_ms));
+        self.inner.borrow_mut().audit.gate_runs.push(GateNote {
+            iter,
+            tree: Rc::new(seen),
+            gates: run.gates.iter().map(|gate| gate.name.clone()).collect(),
+            passed: verdict.passed(),
+        });
+
+        self.faults.point().map_err(gate_error)?;
+        if self.faults.hiccup() {
+            return Err(gate_error(PortError::new(
+                "the result of the gates was lost",
+            )));
+        }
+        Ok(GateReport {
+            results,
+            verdict,
+            failure,
+            cancelled: false,
+            duration_ms,
+        })
+    }
+
+    fn agent(
+        &self,
+        _executor: &ExecutorConfig,
+        request: &AgentRequest<'_>,
+        _cancel: &Cancel,
+    ) -> Result<AgentOutcome, AgentError> {
+        self.faults.point().map_err(agent_error)?;
+        if self.faults.hiccup() {
+            return Err(agent_error(PortError::new(
+                "the agent could not be started",
+            )));
+        }
+        *self
+            .inner
+            .borrow_mut()
+            .audit
+            .agent_calls
+            .entry((request.iter, request.phase.as_str()))
+            .or_default() += 1;
+
+        let status = agents::work(self, self.act(request.iter), request)?;
+        let duration = Duration::from_secs(40);
+        self.advance(duration);
+
+        self.faults.point().map_err(agent_error)?;
+        if self.faults.hiccup() {
+            return Err(agent_error(PortError::new(
+                "the answer of the agent was lost",
+            )));
+        }
+        Ok(AgentOutcome {
+            status,
+            usage: AgentUsage {
+                tokens_in: Some(1_200),
+                tokens_out: Some(300),
+                cost_micros: Some(2_500),
+                ..AgentUsage::default()
+            },
+            duration,
+            end: End::Exited { code: 0 },
+            final_message: None,
+            files: AgentFiles {
+                prompt: request.out_dir.join("prompt.md"),
+                stdout: request.out_dir.join("stdout"),
+                stderr: request.out_dir.join("stderr"),
+                last_message: None,
+            },
+            output_bytes: 0,
+            leftover: false,
+        })
+    }
+}

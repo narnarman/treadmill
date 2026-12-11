@@ -1,0 +1,11 @@
+[package]
+name = "treadmill-failpoint"
+description = "Named places where a debug build of the Treadmill engine can be made to die, for crash tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

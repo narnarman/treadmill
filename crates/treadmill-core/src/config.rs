@@ -16,10 +16,13 @@
 //! * A value that looks like a credential is an error. Configuration names
 //!   the environment variable that holds a secret, never the secret.
 //!
-//! This is the first cut of the format: it covers the campaign, budgets,
-//! loop control, gates and the environment passed to gates. Sections for
-//! executors, the forge, merging and the rest arrive with the milestones
-//! that implement them, and until then they are unknown keys.
+//! The format grows with the engine: it covers the campaign, budgets, loop
+//! control, gates, the environment passed to gates, the agent programs with
+//! the phases they serve, the forge and the merge policy. Sections for
+//! experiments, metrics, notifications and the rest arrive with the
+//! milestones that implement them, and until then they are unknown keys.
+
+mod executor;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,8 +33,16 @@ use serde::Deserialize;
 use crate::backoff::Backoff;
 use crate::budget::{BudgetPolicy, Limits};
 use crate::decide::Policy;
+use crate::merge::{MergeConfig, MergeMode, pattern_problem};
 use crate::phase::Phase;
 use crate::progress::NoProgressPolicy;
+
+pub use executor::{
+    AGENT_PHASES, ExecutorConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_LIMIT_PATTERN_LEN,
+    MAX_LIMIT_PATTERNS, PROMPT_FILE_PLACEHOLDER, PhaseExecutors, PromptVia, UsageParser,
+    preset_names, preset_text,
+};
+use executor::{RawExecutor, RawPhase};
 
 /// The format version this engine reads.
 pub const CONFIG_VERSION: u32 = 1;
@@ -41,6 +52,14 @@ pub const MAX_NAME_LEN: usize = 63;
 
 /// Most retries a gate may ask for.
 pub const MAX_GATE_RETRIES: u32 = 5;
+
+/// How often an agent is called within one phase unless the file says
+/// otherwise: the plan may be written this many times, the build tried this
+/// many times.
+pub const DEFAULT_AGENT_ATTEMPTS: u32 = 4;
+
+/// Most protected patterns a campaign may add.
+pub const MAX_PROTECTED_PATTERNS: usize = 100;
 
 const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_GATE_MAX_OUTPUT: u64 = 256 * 1024 * 1024;
@@ -55,10 +74,41 @@ pub struct Config {
     pub policy: Policy,
     /// When a run of attempts counts as stuck.
     pub no_progress: NoProgressPolicy,
+    /// How often the agent may be called within one phase to get the phase
+    /// to pass. At least 1.
+    pub max_agent_attempts: u32,
     /// The gates, in the order they are declared and run.
     pub gates: Vec<GateConfig>,
     /// How gates and experiments are confined.
     pub sandbox: SandboxConfig,
+    /// The agent programs, in name order.
+    pub executors: Vec<ExecutorConfig>,
+    /// Which executor each agent phase uses. `None` when the file has no
+    /// executor: such a configuration can run gates and nothing more.
+    pub phases: Option<PhaseExecutors>,
+    /// Where changes are proposed and merged.
+    pub forge: ForgeKind,
+    /// What is merged without a person, and what is not.
+    pub merge: MergeConfig,
+}
+
+/// The kind of forge a campaign uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ForgeKind {
+    /// No service: changes are branches at the remote and records in the
+    /// state directory, and a merge is one commit pushed to the base branch.
+    #[default]
+    Local,
+}
+
+impl ForgeKind {
+    /// The word used in the file.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+        }
+    }
 }
 
 /// The `[campaign]` table.
@@ -217,6 +267,15 @@ impl Config {
     pub fn gates_for(&self, stage: Stage) -> impl Iterator<Item = &GateConfig> {
         self.gates.iter().filter(move |gate| gate.stage == stage)
     }
+
+    /// The executor that does the work of `phase`. `None` for the
+    /// experiment phase, which calls no agent, and when the file has no
+    /// executor.
+    #[must_use]
+    pub fn executor_for(&self, phase: Phase) -> Option<&ExecutorConfig> {
+        let name = self.phases.as_ref()?.get(phase)?;
+        self.executors.iter().find(|executor| executor.name == name)
+    }
 }
 
 /// Whether `name` can name a campaign: `[a-z0-9][a-z0-9-]*`, at most
@@ -372,6 +431,14 @@ struct RawConfig {
     gates: Vec<RawGate>,
     #[serde(default)]
     sandbox: RawSandbox,
+    #[serde(default, rename = "executor")]
+    executors: BTreeMap<String, RawExecutor>,
+    #[serde(default, rename = "phase")]
+    phases: BTreeMap<String, RawPhase>,
+    #[serde(default)]
+    forge: RawForge,
+    #[serde(default)]
+    merge: RawMerge,
 }
 
 #[derive(Deserialize)]
@@ -412,7 +479,24 @@ enum Number {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawForge {
+    kind: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMerge {
+    mode: Option<String>,
+    max_changed_lines: Option<i64>,
+    max_changed_files: Option<i64>,
+    protected_paths: Option<Vec<String>>,
+    test_removal_limit: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawLoop {
+    max_agent_attempts: Option<i64>,
     max_phase_attempts: Option<i64>,
     breaker_threshold: Option<i64>,
     backoff_initial: Option<String>,
@@ -484,6 +568,18 @@ impl RawConfig {
         };
 
         let budget = self.budget.check(problems);
+        let max_agent_attempts = small_count(
+            "loop.max_agent_attempts",
+            self.loop_control.max_agent_attempts,
+            DEFAULT_AGENT_ATTEMPTS,
+            problems,
+        );
+        if max_agent_attempts == 0 {
+            problems.add(
+                "loop.max_agent_attempts",
+                "must be at least 1: a phase that may not call its agent cannot pass",
+            );
+        }
         let (policy, no_progress) = self.loop_control.check(budget, problems);
 
         let mut seen = BTreeSet::new();
@@ -503,12 +599,31 @@ impl RawConfig {
             })
             .collect();
 
+        let gates: Vec<GateConfig> = gates;
+        let sandbox = self.sandbox.check(problems);
+        let (executors, phases) = executor::check(self.executors, self.phases, problems);
+        let forge = self.forge.check(problems);
+        let merge = self.merge.check(problems);
+        // Merging unattended needs something that can say no.
+        if merge.mode == MergeMode::Auto && !gates.iter().any(|gate| gate.required) {
+            problems.add(
+                "merge.mode",
+                "\"auto\" needs at least one required gate: without one nothing would judge \
+                 what gets merged. Define a gate or use \"review\"",
+            );
+        }
+
         Config {
             campaign,
             policy,
             no_progress,
+            max_agent_attempts,
             gates,
-            sandbox: self.sandbox.check(problems),
+            sandbox,
+            executors,
+            phases,
+            forge,
+            merge,
         }
     }
 }
@@ -689,6 +804,15 @@ fn positive_duration(key: &str, text: &str, problems: &mut Problems) -> Option<D
     }
 }
 
+/// Whether `name` can name an environment variable: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 /// Reads a small non-negative count, reporting anything else.
 fn small_count(key: &str, value: Option<i64>, default: u32, problems: &mut Problems) -> u32 {
     match value {
@@ -865,12 +989,7 @@ impl RawSandbox {
 
         let mut env_allow = Vec::new();
         for (index, name) in self.env_allow.unwrap_or_default().into_iter().enumerate() {
-            let mut bytes = name.bytes();
-            let valid = bytes
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-            if !valid {
+            if !is_valid_env_name(&name) {
                 problems.add(
                     format!("sandbox.env_allow[{index}]"),
                     format!("{name:?} is not the name of an environment variable"),
@@ -883,6 +1002,105 @@ impl RawSandbox {
         SandboxConfig {
             kind: SandboxKind::None,
             env_allow,
+        }
+    }
+}
+
+impl RawForge {
+    fn check(self, problems: &mut Problems) -> ForgeKind {
+        match self.kind.as_deref() {
+            None | Some("local") => {}
+            Some(later @ ("github" | "gitlab" | "forgejo")) => problems.add(
+                "forge.kind",
+                format!("{later:?} is not supported by this version yet; use \"local\""),
+            ),
+            Some(other) => problems.add(
+                "forge.kind",
+                format!("{other:?} is not a kind of forge; use \"local\""),
+            ),
+        }
+        ForgeKind::Local
+    }
+}
+
+impl RawMerge {
+    fn check(self, problems: &mut Problems) -> MergeConfig {
+        let defaults = MergeConfig::default();
+
+        let mode = match self.mode.as_deref() {
+            None => defaults.mode,
+            Some("auto") => MergeMode::Auto,
+            Some("review") => MergeMode::Review,
+            Some("dry-run") => {
+                problems.add(
+                    "merge.mode",
+                    "\"dry-run\" is not supported by this version yet; use \"review\", which \
+                     merges nothing either",
+                );
+                defaults.mode
+            }
+            Some(other) => {
+                problems.add(
+                    "merge.mode",
+                    format!("{other:?} is not a mode; use \"auto\" or \"review\""),
+                );
+                defaults.mode
+            }
+        };
+
+        // Zero is a real limit here, unlike in the budgets: it means "none
+        // of this goes in unseen", and nobody reads it as "no limit".
+        let mut count = |key: &str, value: Option<i64>, default: u64| match value {
+            None => default,
+            Some(value) => u64::try_from(value).unwrap_or_else(|_| {
+                problems.add(key, "must be a whole number from 0 up");
+                default
+            }),
+        };
+        let max_changed_lines = count(
+            "merge.max_changed_lines",
+            self.max_changed_lines,
+            defaults.max_changed_lines,
+        );
+        let max_changed_files = count(
+            "merge.max_changed_files",
+            self.max_changed_files,
+            defaults.max_changed_files,
+        );
+        let test_removal_limit = count(
+            "merge.test_removal_limit",
+            self.test_removal_limit,
+            defaults.test_removal_limit,
+        );
+
+        let listed = self.protected_paths.unwrap_or_default();
+        if listed.len() > MAX_PROTECTED_PATTERNS {
+            problems.add(
+                "merge.protected_paths",
+                format!(
+                    "lists {} patterns; the limit is {MAX_PROTECTED_PATTERNS}",
+                    listed.len()
+                ),
+            );
+        }
+        let mut protected_paths = Vec::new();
+        for (index, pattern) in listed.into_iter().enumerate() {
+            match pattern_problem(&pattern) {
+                Some(problem) => problems.add(
+                    format!("merge.protected_paths[{index}]"),
+                    format!("{pattern:?} {problem}"),
+                ),
+                None if protected_paths.contains(&pattern) => {}
+                None => protected_paths.push(pattern),
+            }
+        }
+
+        MergeConfig {
+            mode,
+            max_changed_lines,
+            max_changed_files,
+            protected_paths,
+            test_removal_limit,
         }
     }
 }
@@ -1016,6 +1234,11 @@ mod tests {
         assert_eq!(config.no_progress, NoProgressPolicy::default());
         assert!(config.gates.is_empty());
         assert_eq!(config.sandbox, SandboxConfig::default());
+        assert!(config.executors.is_empty());
+        assert_eq!(config.phases, None);
+        assert_eq!(config.max_agent_attempts, DEFAULT_AGENT_ATTEMPTS);
+        assert_eq!(config.forge, ForgeKind::Local);
+        assert_eq!(config.merge, MergeConfig::default());
     }
 
     #[test]
@@ -1188,8 +1411,11 @@ mod tests {
             "[loop.no_progress]\nflip_flop = true\n",
             "[[gate]]\nname = \"a\"\nrun = \"true\"\ncommand = \"true\"\n",
             "[sandbox]\nnetwork = \"deny\"\n",
+            "[merge]\nmethod = \"squash\"\n",
+            "[forge]\ntoken_env = \"X\"\n",
             // Sections that later milestones add are unknown until then.
-            "[merge]\nmode = \"auto\"\n",
+            "[[experiment]]\nname = \"playthrough\"\n",
+            "[notify]\nwebhook_env = \"X\"\n",
         ] {
             let text = if text.starts_with("[campaign]") {
                 format!("version = 1\n{text}")
@@ -1642,5 +1868,115 @@ mod tests {
         parse(&format!(
             "{MINIMAL}[[gate]]\nname = \"a\"\nrun = \"test -n \\\"$ANTHROPIC_API_KEY\\\"\"\n"
         ));
+    }
+
+    #[test]
+    fn the_forge_is_local_and_other_kinds_say_when_they_come() {
+        assert_eq!(parse(MINIMAL).forge, ForgeKind::Local);
+        assert_eq!(
+            parse(&format!("{MINIMAL}[forge]\nkind = \"local\"\n")).forge,
+            ForgeKind::Local
+        );
+        assert_eq!(ForgeKind::Local.as_str(), "local");
+        assert_problem("[forge]\nkind = \"github\"\n", "forge.kind", "yet");
+        assert_problem(
+            "[forge]\nkind = \"cvs\"\n",
+            "forge.kind",
+            "not a kind of forge",
+        );
+        assert!(matches!(
+            Config::from_toml_str(&format!("{MINIMAL}[forge]\nrepo = \"a/b\"\n")),
+            Err(ConfigError::Syntax(_))
+        ));
+    }
+
+    #[test]
+    fn merging_defaults_to_review_with_documented_limits() {
+        let config = parse(MINIMAL);
+        assert_eq!(config.merge, MergeConfig::default());
+        assert_eq!(config.merge.mode, MergeMode::Review);
+        assert_eq!(config.max_agent_attempts, DEFAULT_AGENT_ATTEMPTS);
+
+        let config = parse(&format!(
+            "{MINIMAL}[loop]\nmax_agent_attempts = 2\n\
+             [[gate]]\nname = \"test\"\nrun = \"true\"\n\
+             [merge]\nmode = \"auto\"\nmax_changed_lines = 0\nmax_changed_files = 7\n\
+             test_removal_limit = 2\n\
+             protected_paths = [\"db/migrations/**\", \"*.lock\", \"*.lock\"]\n"
+        ));
+        assert_eq!(config.max_agent_attempts, 2);
+        assert_eq!(
+            config.merge,
+            MergeConfig {
+                mode: MergeMode::Auto,
+                max_changed_lines: 0,
+                max_changed_files: 7,
+                protected_paths: vec!["db/migrations/**".into(), "*.lock".into()],
+                test_removal_limit: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn unattended_merging_needs_a_gate_that_can_say_no() {
+        assert_problem("[merge]\nmode = \"auto\"\n", "merge.mode", "required gate");
+        // A gate that is only informative judges nothing.
+        assert_problem(
+            "[[gate]]\nname = \"lint\"\nrun = \"true\"\nrequired = false\n\
+             [merge]\nmode = \"auto\"\n",
+            "merge.mode",
+            "required gate",
+        );
+        // Review mode needs none: a person judges.
+        assert_eq!(
+            parse(&format!("{MINIMAL}[merge]\nmode = \"review\"\n"))
+                .merge
+                .mode,
+            MergeMode::Review
+        );
+    }
+
+    #[test]
+    fn merge_values_are_checked() {
+        assert_problem("[merge]\nmode = \"dry-run\"\n", "merge.mode", "yet");
+        assert_problem("[merge]\nmode = \"yolo\"\n", "merge.mode", "not a mode");
+        assert_problem(
+            "[merge]\nmax_changed_lines = -1\n",
+            "merge.max_changed_lines",
+            "whole number",
+        );
+        assert_problem(
+            "[merge]\nmax_changed_files = -1\n",
+            "merge.max_changed_files",
+            "whole number",
+        );
+        assert_problem(
+            "[merge]\ntest_removal_limit = -3\n",
+            "merge.test_removal_limit",
+            "whole number",
+        );
+        assert_problem(
+            "[merge]\nprotected_paths = [\"ok/**\", \"/abs\"]\n",
+            "merge.protected_paths[1]",
+            "relative",
+        );
+        assert_problem(
+            "[merge]\nprotected_paths = [\"a/**b\"]\n",
+            "merge.protected_paths[0]",
+            "whole path segment",
+        );
+        let many: Vec<String> = (0..=MAX_PROTECTED_PATTERNS)
+            .map(|n| format!("\"p{n}\""))
+            .collect();
+        assert_problem(
+            &format!("[merge]\nprotected_paths = [{}]\n", many.join(", ")),
+            "merge.protected_paths",
+            "limit",
+        );
+        assert_problem(
+            "[loop]\nmax_agent_attempts = 0\n",
+            "loop.max_agent_attempts",
+            "at least 1",
+        );
     }
 }

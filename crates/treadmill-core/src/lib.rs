@@ -30,43 +30,67 @@
 //! # Ok::<(), treadmill_core::TransitionError>(())
 //! ```
 
+mod backlog;
 mod backoff;
 mod budget;
 mod config;
 mod decide;
 mod event;
 mod fingerprint;
+mod merge;
 mod normalize;
 mod phase;
+mod plan;
 mod progress;
+mod secrets;
 mod state;
 mod time;
 mod verdict;
 
+pub use backlog::{
+    BacklogError, BacklogItem, DEFAULT_PRIORITY, FENCE, ItemSource, ItemStatus, MAX_ITEM_BYTES,
+    is_item_file, set_status,
+};
 pub use backoff::Backoff;
 pub use budget::{
     BudgetPolicy, BudgetState, DAILY_WINDOW, Dimension, Exhausted, Limits, Scope, Usage,
     WindowEntry,
 };
 pub use config::{
-    CONFIG_VERSION, CampaignConfig, Config, ConfigError, GateConfig, MAX_GATE_RETRIES,
-    MAX_NAME_LEN, Problem, SandboxConfig, SandboxKind, Stage, is_valid_campaign_name,
-    is_valid_gate_name, parse_duration, parse_size,
+    AGENT_PHASES, CONFIG_VERSION, CampaignConfig, Config, ConfigError, DEFAULT_AGENT_ATTEMPTS,
+    ExecutorConfig, ForgeKind, GateConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_GATE_RETRIES,
+    MAX_LIMIT_PATTERN_LEN, MAX_LIMIT_PATTERNS, MAX_NAME_LEN, MAX_PROTECTED_PATTERNS,
+    PROMPT_FILE_PLACEHOLDER, PhaseExecutors, Problem, PromptVia, SandboxConfig, SandboxKind, Stage,
+    UsageParser, is_valid_campaign_name, is_valid_gate_name, parse_duration, parse_size,
+    preset_names, preset_text,
 };
-pub use decide::{Action, IdleReason, Policy, decide};
+pub use decide::{Action, IdleReason, Policy, decide, rest};
 pub use event::{
     Disposition, Event, EventCodecError, FailureKind, HaltReason, IterationOutcome, PhaseOutcome,
-    WAIT_BACKOFF, WAIT_DAILY_BUDGET,
+    WAIT_BACKOFF, WAIT_DAILY_BUDGET, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVIEW,
 };
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
+pub use merge::{
+    ChangedPath, Concern, DEFAULT_PROTECTED_PATHS, MAX_LISTED_PATHS, MAX_PATTERN_LEN, MergeConfig,
+    MergeDecision, MergeInput, MergeMode, PathChange, ProtectedHit, evaluate, looks_like_test,
+    pattern_matches, pattern_problem,
+};
 pub use normalize::{normalize_output, strip_control_sequences};
 pub use phase::Phase;
+pub use plan::{
+    Check, Criterion, MAX_CRITERIA, MAX_CRITERION_BYTES, MAX_ITEM_ID_LEN, MAX_PLAN_BYTES,
+    MAX_RATIONALE_BYTES, MAX_SCOPE_PATHS, MAX_TITLE_CHARS, Plan, Risk, WorkKind, is_valid_item_id,
+    relative_path_problem,
+};
 pub use progress::{
     Attempt, FailedGate, NoProgressPolicy, Stall, Tracker, detect_stall, failure_fingerprint,
 };
+pub use secrets::{
+    KNOWN_SECRET_RULE, MAX_FINDINGS, MIN_KNOWN_SECRET_LEN, SecretFinding, scan_secrets,
+};
 pub use state::{
     Breaker, CampaignInfo, CampaignState, CampaignStatus, IterationState, MAX_STEP_KEY_LEN,
-    PhaseState, StepState, Totals, TransitionError, Wait,
+    PhaseState, Source, StepState, Totals, TransitionError, Wait,
 };
 pub use time::{ParseTimestampError, Timestamp, TimestampRangeError};
 pub use verdict::{GateOutcome, GateStatus, Verdict, gate_verdict};

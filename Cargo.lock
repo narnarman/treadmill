@@ -654,6 +654,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
+name = "treadmill-agent"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "treadmill-core",
+ "treadmill-proc",
+]
+
+[[package]]
 name = "treadmill-cli"
 version = "0.0.0"
 dependencies = [
@@ -665,6 +677,9 @@ dependencies = [
  "thiserror",
  "treadmill-core",
  "treadmill-engine",
+ "treadmill-failpoint",
+ "treadmill-forge",
+ "treadmill-git",
  "treadmill-ledger",
  "treadmill-proc",
 ]
@@ -689,7 +704,39 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "treadmill-agent",
  "treadmill-core",
+ "treadmill-failpoint",
+ "treadmill-forge",
+ "treadmill-git",
+ "treadmill-ledger",
+ "treadmill-proc",
+]
+
+[[package]]
+name = "treadmill-failpoint"
+version = "0.0.0"
+
+[[package]]
+name = "treadmill-forge"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "treadmill-failpoint",
+ "treadmill-git",
+ "treadmill-ledger",
+ "treadmill-proc",
+]
+
+[[package]]
+name = "treadmill-git"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
  "treadmill-proc",
 ]
 

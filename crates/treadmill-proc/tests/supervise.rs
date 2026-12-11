@@ -26,6 +26,7 @@ fn sh(dir: &Path, script: &str) -> Spec {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), script.into()],
         cwd: None,
+        stdin: None,
         env: Env {
             inherit: vec!["PATH".into()],
             set: Vec::new(),
@@ -485,6 +486,34 @@ fn standard_input_is_empty_so_a_child_cannot_wait_for_a_keyboard() {
     let (_dir, outcome) = run_sh("cat; echo after-cat");
     assert_eq!(outcome.end, End::Exited { code: 0 });
     assert_eq!(text(&outcome.stdout.path), "after-cat\n");
+}
+
+#[test]
+fn standard_input_can_come_from_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    fs::write(&input, "first line\nsecond line\n").unwrap();
+
+    let mut spec = sh(dir.path(), "cat; echo after-cat");
+    spec.stdin = Some(input);
+    let outcome = run(&spec, &Cancel::new()).unwrap();
+    assert_eq!(outcome.end, End::Exited { code: 0 });
+    assert_eq!(
+        text(&outcome.stdout.path),
+        "first line\nsecond line\nafter-cat\n"
+    );
+
+    // A child that never reads it is not held up by it.
+    let mut spec = sh(dir.path(), "echo did-not-read");
+    spec.stdin = Some(dir.path().join("input"));
+    let outcome = run(&spec, &Cancel::new()).unwrap();
+    assert_eq!(text(&outcome.stdout.path), "did-not-read\n");
+
+    // A file that is not there is an error before anything is started.
+    let mut spec = sh(dir.path(), "echo never-runs");
+    spec.stdin = Some(dir.path().join("missing"));
+    let error = run(&spec, &Cancel::new()).unwrap_err();
+    assert!(matches!(error, Error::Stdin { .. }), "{error}");
 }
 
 #[test]

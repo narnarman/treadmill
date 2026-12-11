@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use treadmill_core::{
-    Config, Dimension, GateConfig, GateStatus, Limits, Phase, Scope, Stage, Timestamp, Verdict,
-    parse_duration, strip_control_sequences,
+    AGENT_PHASES, Config, Dimension, ExecutorConfig, GateConfig, GateStatus, Limits, Phase, Scope,
+    Stage, Timestamp, UsageParser, Verdict, parse_duration, strip_control_sequences,
 };
 use treadmill_engine::gates::{GateReport, GateResult, GateRun, run_gates};
 
@@ -113,6 +113,49 @@ fn describe_gate(gate: &GateConfig) -> String {
     text
 }
 
+/// One argument the way a person would type it: bare when that is
+/// unambiguous, quoted otherwise.
+fn shown_argument(argument: &str) -> String {
+    let plain = !argument.is_empty()
+        && argument
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@{}+".contains(c));
+    if plain {
+        argument.to_owned()
+    } else {
+        format!("{argument:?}")
+    }
+}
+
+fn describe_executor(executor: &ExecutorConfig) -> String {
+    let mut text = format!("{}: ", executor.name);
+    if let Some((preset, version)) = &executor.preset {
+        text.push_str(&format!("preset {preset} v{version}, "));
+    }
+    let command: Vec<String> = executor
+        .argv
+        .iter()
+        .map(|argument| shown_argument(argument))
+        .collect();
+    text.push_str(&format!(
+        "runs `{}`, prompt by {}, usage from {}, at most {}",
+        command.join(" "),
+        executor.prompt_via.as_str(),
+        match executor.usage_parser {
+            UsageParser::None => "nothing (time only)",
+            parser => parser.as_str(),
+        },
+        human_duration(executor.timeout)
+    ));
+    if let Some(idle) = executor.idle_timeout {
+        text.push_str(&format!(" and {} of silence", human_duration(idle)));
+    }
+    if !executor.env_allow.is_empty() {
+        text.push_str(&format!(", also sees {}", executor.env_allow.join(", ")));
+    }
+    text
+}
+
 /// `treadmill config check`
 pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError> {
     let config = load(path)?;
@@ -157,6 +200,7 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
             .map(|phase| (format!("{phase} phase"), Scope::Phase(phase))),
     );
     let mut any_budget = false;
+    let mut limited = Vec::new();
     for (name, scope) in scopes {
         let limits = budget.limits(scope);
         if !limits.is_unlimited() {
@@ -164,6 +208,11 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
             row(key, format!("{name}: {}", describe_limits(limits)))?;
             any_budget = true;
         }
+        limited.extend(
+            [Dimension::Tokens, Dimension::Cost]
+                .into_iter()
+                .filter(|dimension| limits.get(*dimension).is_some()),
+        );
     }
     if !any_budget {
         row("budget", "no limits".to_owned())?;
@@ -217,8 +266,57 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
             format!("gates also see {}", config.sandbox.env_allow.join(", ")),
         )?;
     }
+    if config.executors.is_empty() {
+        row("executors", "none".to_owned())?;
+    }
+    for (index, executor) in config.executors.iter().enumerate() {
+        let key = if index == 0 { "executors" } else { "" };
+        row(key, describe_executor(executor))?;
+    }
+    if let Some(phases) = &config.phases {
+        row(
+            "phases",
+            AGENT_PHASES
+                .into_iter()
+                .filter_map(|phase| Some(format!("{phase}: {}", phases.get(phase)?)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )?;
+    }
 
     // Acceptable, and worth a second look.
+    for executor in &config.executors {
+        let used = config.phases.as_ref().is_some_and(|phases| {
+            AGENT_PHASES
+                .into_iter()
+                .any(|phase| phases.get(phase) == Some(executor.name.as_str()))
+        });
+        if !used {
+            io.note(format_args!(
+                "warning: no phase uses the executor {}",
+                executor.name
+            ));
+            continue;
+        }
+        // A limit can only stop what it can see.
+        let parser = executor.usage_parser;
+        if limited.contains(&Dimension::Tokens) && !parser.reports_tokens() {
+            io.note(format_args!(
+                "warning: the token limits do not see what the executor {} uses: with \
+                 usage_parser = \"{}\" its calls report no tokens",
+                executor.name,
+                parser.as_str()
+            ));
+        }
+        if limited.contains(&Dimension::Cost) && !parser.reports_cost() {
+            io.note(format_args!(
+                "warning: the cost limits do not see what the executor {} spends: with \
+                 usage_parser = \"{}\" its calls report no cost",
+                executor.name,
+                parser.as_str()
+            ));
+        }
+    }
     if !config.gates.iter().any(|gate| gate.required) {
         io.note(format_args!(
             "warning: no required gate is defined, so nothing can fail a change"

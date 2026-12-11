@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use treadmill_core::{CampaignState, Event, Timestamp};
+use treadmill_engine::ports::{Ledger, RecordError};
+use treadmill_failpoint::failpoint;
 use treadmill_ledger::{
     BoxError, Head, Journal, Options, Record, Repair, RunLock, ScanReport, write_atomic,
 };
@@ -28,6 +30,11 @@ use crate::error::CliError;
 
 /// Version of the snapshot file's layout.
 const SNAPSHOT_FORMAT: u32 = 1;
+
+/// The failpoint between the append of a record and everything that
+/// follows it. With a count (`ledger.record@7`) it names the seventh record
+/// this process writes.
+pub(crate) const RECORD_FAILPOINT: &str = "ledger.record";
 
 /// The files of one campaign.
 #[derive(Clone, Debug)]
@@ -291,6 +298,10 @@ impl Campaign {
             .to_parts()
             .map_err(|error| CliError::Internal(error.to_string()))?;
         self.journal.append(&at.to_rfc3339(), kind, &data)?;
+        // Dying here is dying with the record made and nothing after it:
+        // the snapshot is one step behind, and whoever asked for the record
+        // never learned that it was written.
+        failpoint(RECORD_FAILPOINT);
         self.state = next;
         self.write_snapshot(at)
     }
@@ -310,6 +321,23 @@ impl Campaign {
             "the journal is up to date, but the snapshot {} could not be written",
             path.display()
         )))
+    }
+}
+
+/// The campaign on disk is the ledger the engine records in.
+impl Ledger for Campaign {
+    fn state(&self) -> &CampaignState {
+        &self.state
+    }
+
+    fn record(&mut self, now: Timestamp, event: &Event) -> Result<(), RecordError> {
+        Self::record(self, now, event).map_err(|error| match error {
+            CliError::NotAllowed(reason) => RecordError::Refused {
+                kind: event.kind(),
+                reason,
+            },
+            other => RecordError::Storage(Box::new(other)),
+        })
     }
 }
 

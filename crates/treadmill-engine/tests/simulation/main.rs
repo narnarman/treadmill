@@ -1,0 +1,1150 @@
+//! The engine in a world made of maps.
+//!
+//! Everything the engine touches is replaced here: the clock, the ledger,
+//! the repository, the forge, the agents and the gates (see [`world`]). A
+//! simulated iteration takes well under a millisecond, which buys three
+//! kinds of test that real processes are too slow for:
+//!
+//! * **Every way an iteration can go**, each with what must come of it.
+//! * **Dying everywhere.** A run is repeated once for every point at which
+//!   the engine could be killed, and killed there. The next engine has to
+//!   bring the world to exactly the state of the run that was not killed.
+//! * **Long runs** with scripts drawn at random, in which the rules of the
+//!   plan (docs/plan/09-testing.md, section 1) are checked on every record
+//!   and every merge, and the engine must neither stand still nor grow.
+//!
+//! What is real in these tests is the engine: the tick, the four phase
+//! runners, the state machine and the policies of `treadmill-core`.
+
+#![allow(clippy::unwrap_used, reason = "test code")]
+
+mod agents;
+mod checks;
+mod world;
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use treadmill_core::{
+    CampaignStatus, Config, Event, FailureKind, IdleReason, IterationOutcome, Phase, PhaseOutcome,
+    WAIT_REVIEW,
+};
+use treadmill_engine::ports::{Host, Ledger};
+use treadmill_engine::{EngineError, TickEnd, TickOptions, TickReport, World, tick};
+use treadmill_proc::Cancel;
+
+use agents::Act;
+use world::{BASE, Files, Sim, SimLedger, put};
+
+// ---------------------------------------------------------------------------
+// The campaign every test runs
+// ---------------------------------------------------------------------------
+
+/// The configuration on the base branch. `extra` is appended.
+fn config(loop_keys: &str, extra: &str) -> String {
+    format!(
+        r#"version = 1
+
+[campaign]
+name = "sim"
+
+[loop]
+max_agent_attempts = 4
+backoff_initial = "1m"
+backoff_max = "8m"
+{loop_keys}
+
+[[gate]]
+name = "build"
+run = "refuse BROKEN; leave build.log; leave cache/objects"
+
+[[gate]]
+name = "test"
+stage = "experiment"
+run = "refuse FAILS_TEST; leave test-report.xml"
+
+[executor.fake]
+kind = "command"
+argv = ["fake-agent"]
+
+[merge]
+mode = "auto"
+{extra}
+"#
+    )
+}
+
+/// No circuit breaker: scripts full of failures run to their end.
+fn plain_config() -> String {
+    config("breaker_threshold = 0", "")
+}
+
+fn seed(config: &str) -> Files {
+    let mut files = Files::new();
+    put(&mut files, "treadmill.toml", config);
+    put(&mut files, "README.md", "# A simulated project\n");
+    put(&mut files, "src/lib.txt", "what was there before\n");
+    put(
+        &mut files,
+        "tests/base_test.txt",
+        "a test that was there before\n",
+    );
+    put(
+        &mut files,
+        ".treadmill/backlog/first.md",
+        "+++\nid = \"first\"\ntitle = \"The first piece of work\"\nkind = \"feature\"\n\
+         status = \"open\"\n+++\n\nBegin.\n",
+    );
+    files
+}
+
+/// How a call of [`Run::drive`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum End {
+    /// As many iterations finished as were asked for.
+    Finished,
+    /// The campaign rests until a person acts.
+    Idle(IdleReason),
+    /// An operator's request was honoured.
+    Paused,
+    /// The world died.
+    Died,
+}
+
+/// A world and the ledger of the campaign in it.
+struct Run {
+    sim: Sim,
+    ledger: SimLedger,
+    options: TickOptions,
+    /// Whether the world fails at random, so that a tick may fail.
+    stumbling: bool,
+    ticks: u64,
+    /// Ticks that ended because their time was up.
+    time_limits: u64,
+}
+
+impl Run {
+    fn new(config: &str, script: impl Fn(u64) -> Act + 'static) -> Self {
+        Self::build(config, script, true)
+    }
+
+    fn build(config: &str, script: impl Fn(u64) -> Act + 'static, keep_events: bool) -> Self {
+        let parsed = Config::from_toml_str(config).unwrap();
+        let gates = parsed.gates.iter().map(|gate| gate.name.clone()).collect();
+        let sim = Sim::new(&seed(config), gates, script);
+        let ledger = SimLedger::new(
+            sim.faults.clone(),
+            parsed.policy.breaker_threshold,
+            keep_events,
+        );
+        Self {
+            sim,
+            ledger,
+            options: TickOptions {
+                time_limit: None,
+                max_iterations: Some(1),
+            },
+            stumbling: false,
+            ticks: 0,
+            time_limits: 0,
+        }
+    }
+
+    fn tick(&mut self) -> Result<TickReport, EngineError> {
+        let cancel = Cancel::new();
+        self.ticks += 1;
+        tick(
+            World {
+                host: &self.sim,
+                ledger: &mut self.ledger,
+                workspace: &self.sim,
+                runner: &self.sim,
+                forge: &self.sim,
+                cancel: &cancel,
+            },
+            &self.options,
+        )
+    }
+
+    fn finished(&self) -> u64 {
+        self.ledger.state().totals.iterations
+    }
+
+    /// Ticks, as a scheduler would, until `iterations` iterations have
+    /// finished or the campaign cannot go on by itself. A wait is jumped
+    /// over, and a change that waits for a person gets its decision.
+    fn drive(&mut self, iterations: u64) -> End {
+        let limit = self.ticks + 400 * iterations + 1_000;
+        loop {
+            if self.ledger.state().current.is_none() && self.finished() >= iterations {
+                return End::Finished;
+            }
+            assert!(
+                self.ticks < limit,
+                "the campaign does not get anywhere:\n{}",
+                self.story(30)
+            );
+            let before = self.ledger.recorded;
+            let result = self.tick();
+            if self.sim.faults.is_dead() {
+                return End::Died;
+            }
+            let report = match result {
+                Ok(report) => report,
+                Err(error) => {
+                    assert!(
+                        self.stumbling,
+                        "a tick failed in a world without faults: {error}\n{}",
+                        self.story(30)
+                    );
+                    self.sim.advance(Duration::from_secs(60));
+                    continue;
+                }
+            };
+            match &report.end {
+                TickEnd::Idle { reason } => return End::Idle(*reason),
+                TickEnd::Paused { .. } => return End::Paused,
+                TickEnd::Waiting {
+                    until: Some(until), ..
+                } => {
+                    self.sim.wait_until(*until);
+                    continue;
+                }
+                TickEnd::Waiting {
+                    until: None,
+                    reason,
+                } => {
+                    assert_eq!(reason, WAIT_REVIEW);
+                    self.person_decides();
+                    continue;
+                }
+                TickEnd::IterationLimit => continue,
+                TickEnd::TimeLimit => self.time_limits += 1,
+                TickEnd::Interrupted => {}
+            }
+            assert!(
+                self.ledger.recorded > before,
+                "a tick ended with {:?} and recorded nothing: the campaign stands still\n{}",
+                report.end,
+                self.story(30)
+            );
+        }
+    }
+
+    /// The person the escalated change of the last iteration waits for.
+    /// What they do depends on what was wrong with it.
+    fn person_decides(&self) {
+        let iter = self.ledger.state().next_iter - 1;
+        match self.sim.act(iter) {
+            Act::BuildDeletesTest => self.sim.person_merges(iter),
+            _ => self.sim.person_closes(iter),
+        }
+    }
+
+    /// An operator resumes the campaign.
+    fn resume(&mut self) {
+        let now = self.sim.now();
+        self.ledger.operator(now, &Event::CampaignResumed {});
+        self.sim.inner.borrow_mut().stop = None;
+    }
+
+    fn outcomes(&self) -> &[IterationOutcome] {
+        &self.ledger.checker().outcomes
+    }
+
+    /// The last records, for the message of a failed assertion.
+    fn story(&self, last: usize) -> String {
+        let Some(events) = &self.ledger.events else {
+            return String::new();
+        };
+        let mut text = String::new();
+        for event in events.iter().skip(events.len().saturating_sub(last)) {
+            let line = serde_json::to_string(event).unwrap();
+            let _ = writeln!(text, "  {}", &line[..line.len().min(300)]);
+        }
+        text
+    }
+
+    /// Everything that must be the same whether or not an engine died on
+    /// the way.
+    fn picture(&self) -> String {
+        let state = self.ledger.state();
+        let mut text = self.sim.picture();
+        let _ = writeln!(text, "status {}", state.status.name());
+        let _ = writeln!(text, "totals {:?}", state.totals);
+        let _ = writeln!(text, "breaker {:?}", state.breaker);
+        let _ = writeln!(text, "outcomes {:?}", self.outcomes());
+        text
+    }
+
+    /// What must hold whenever no iteration is open: nothing of a finished
+    /// iteration is left lying around, apart from what a person still has
+    /// to look at.
+    fn assert_tidy(&self) {
+        let inner = self.sim.inner.borrow();
+        let finished = self.finished();
+        assert!(
+            inner.worktrees.is_empty(),
+            "working trees are left: {:?}",
+            inner.worktrees.keys().collect::<Vec<_>>()
+        );
+        for branch in inner.remote.keys() {
+            if branch == BASE {
+                continue;
+            }
+            let iter = world::iteration_of(branch).unwrap();
+            // The change of the last iteration may be waiting for a person.
+            assert!(
+                iter == finished && self.outcomes().last() == Some(&IterationOutcome::Escalated),
+                "the remote still has the branch {branch}"
+            );
+        }
+        for (iter, outcome) in (1..).zip(self.outcomes()) {
+            let kept = inner.local.contains_key(&iter);
+            match outcome {
+                IterationOutcome::Merged => {
+                    assert!(!kept, "the branch of the merged iteration {iter} is left")
+                }
+                IterationOutcome::Escalated if iter < finished => {}
+                _ => {}
+            }
+        }
+    }
+
+    /// The reason the given phase of the last finished iteration failed
+    /// with, read from the records.
+    fn failure(&self, iter: u64, phase: Phase) -> Option<FailureKind> {
+        self.ledger
+            .events
+            .as_ref()?
+            .iter()
+            .find_map(|event| match event {
+                Event::PhaseFinished {
+                    iter: of,
+                    phase: which,
+                    outcome: PhaseOutcome::Failed { reason, .. },
+                } if *of == iter && *which == phase => Some(*reason),
+                _ => None,
+            })
+    }
+
+    fn step_result(&self, iter: u64, key: &str) -> Option<serde_json::Value> {
+        self.ledger
+            .events
+            .as_ref()?
+            .iter()
+            .find_map(|event| match event {
+                Event::StepDone {
+                    iter: of,
+                    key: which,
+                    result,
+                } if *of == iter && which == key => Some(result.clone()),
+                _ => None,
+            })
+    }
+
+    fn calls(&self, iter: u64, phase: Phase) -> u32 {
+        self.sim
+            .inner
+            .borrow()
+            .audit
+            .agent_calls
+            .get(&(iter, phase.as_str()))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// The first line in which two pictures differ, with what is around it.
+fn difference(expected: &str, actual: &str) -> String {
+    let (expected, actual): (Vec<&str>, Vec<&str>) =
+        (expected.lines().collect(), actual.lines().collect());
+    let at = expected
+        .iter()
+        .zip(&actual)
+        .position(|(left, right)| left != right)
+        .unwrap_or(expected.len().min(actual.len()));
+    let around = |lines: &[&str]| {
+        lines[at.saturating_sub(2)..lines.len().min(at + 3)]
+            .iter()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "line {at}\n  without dying:\n{}\n  after dying:\n{}",
+        around(&expected),
+        around(&actual)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Every way an iteration can go
+// ---------------------------------------------------------------------------
+
+/// Runs three iterations: a good one, one that goes as `act` says, and a
+/// good one again, which shows that the campaign carries on.
+fn around(act: Act) -> Run {
+    let mut run = Run::new(
+        &plain_config(),
+        move |iter| {
+            if iter == 2 { act } else { Act::Good }
+        },
+    );
+    assert_eq!(run.drive(3), End::Finished, "{act:?}\n{}", run.story(40));
+    assert_eq!(run.outcomes()[0], IterationOutcome::Merged, "{act:?}");
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged, "{act:?}");
+    run.assert_tidy();
+    run
+}
+
+fn base_has(run: &Run, path: &str) -> bool {
+    run.sim.base_files().contains_key(path)
+}
+
+#[test]
+fn a_good_iteration_is_merged_with_its_plan_its_work_and_its_report() {
+    let run = around(Act::Good);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    let base = run.sim.base_files();
+    for path in [
+        "src/first.txt",
+        ".treadmill/iterations/000001/plan.json",
+        ".treadmill/iterations/000001/plan.md",
+        ".treadmill/iterations/000001/report.md",
+        // The first item was done in iteration 1; the planner made new ones.
+        "src/task-000002.txt",
+        "src/task-000003.txt",
+    ] {
+        assert!(
+            base.contains_key(path),
+            "{path} is missing on the base branch"
+        );
+    }
+    // Nothing a gate left behind reached the base branch.
+    for path in ["build.log", "test-report.xml", "cache/objects"] {
+        assert!(!base.contains_key(path), "{path} was merged");
+    }
+    let item = world::text(&base, ".treadmill/backlog/first.md").unwrap();
+    assert!(item.contains("status = \"done\""), "{item}");
+
+    // One call per phase, one change per iteration, one merge each.
+    for iter in 1..=3 {
+        for phase in [Phase::Plan, Phase::Build, Phase::Feedback] {
+            assert_eq!(run.calls(iter, phase), 1, "iteration {iter}, {phase}");
+        }
+    }
+    let inner = run.sim.inner.borrow();
+    assert_eq!(inner.audit.merges.len(), 3);
+    assert!(inner.audit.changes_opened.values().all(|count| *count == 1));
+    assert_eq!(run.ledger.checker().highest_attempt, 1);
+}
+
+#[test]
+fn a_plan_that_cannot_be_read_is_sent_back_with_what_is_wrong() {
+    let run = around(Act::PlanFixedOnSecondTry);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(run.calls(2, Phase::Plan), 2);
+}
+
+#[test]
+fn a_planner_that_never_writes_a_plan_costs_one_iteration() {
+    let run = around(Act::PlanHopeless);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
+    assert_eq!(
+        run.failure(2, Phase::Plan),
+        Some(FailureKind::InvalidOutput)
+    );
+    assert_eq!(run.calls(2, Phase::Plan), 4);
+    assert_eq!(run.calls(2, Phase::Build), 0);
+    // The item was not done, so the next iteration took it up again.
+    assert!(base_has(&run, "src/task-000002.txt") || base_has(&run, "src/task-000003.txt"));
+}
+
+#[test]
+fn a_planner_that_writes_code_is_not_accepted() {
+    let run = around(Act::PlanTouchesCode);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
+    assert_eq!(
+        run.failure(2, Phase::Plan),
+        Some(FailureKind::InvalidOutput)
+    );
+    assert!(!base_has(&run, "src/sneaked-in.txt"));
+}
+
+#[test]
+fn a_criterion_that_is_not_met_rejects_the_change() {
+    let run = around(Act::PlanWantsTheImpossible);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    assert_eq!(
+        run.failure(2, Phase::Experiment),
+        Some(FailureKind::AcceptanceUnmet)
+    );
+}
+
+#[test]
+fn a_builder_that_changes_nothing_is_stopped_early() {
+    let run = around(Act::BuildNothing);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
+    assert_eq!(run.failure(2, Phase::Build), Some(FailureKind::NoProgress));
+    // Two attempts that change nothing are enough; four were allowed.
+    assert_eq!(run.calls(2, Phase::Build), 2);
+}
+
+#[test]
+fn a_builder_that_goes_back_and_forth_is_stopped_early() {
+    let run = around(Act::BuildFlipFlop);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
+    assert_eq!(run.failure(2, Phase::Build), Some(FailureKind::NoProgress));
+    assert_eq!(run.calls(2, Phase::Build), 3);
+}
+
+#[test]
+fn a_builder_that_fails_the_same_way_every_time_is_stopped_early() {
+    let run = around(Act::BuildAlwaysBroken);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
+    assert_eq!(run.failure(2, Phase::Build), Some(FailureKind::NoProgress));
+    assert_eq!(run.calls(2, Phase::Build), 3);
+    // Nothing was pushed, and no change was opened.
+    assert!(
+        !run.sim
+            .inner
+            .borrow()
+            .audit
+            .changes_opened
+            .contains_key("treadmill/i000002")
+    );
+}
+
+#[test]
+fn a_second_attempt_can_finish_what_the_first_left_half_done() {
+    let run = around(Act::BuildFixedOnSecondTry);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(run.calls(2, Phase::Build), 2);
+    // What the gates left behind after the first attempt is not part of
+    // what the second attempt built.
+    assert!(!base_has(&run, "build.log"));
+}
+
+#[test]
+fn work_that_fails_the_slow_gate_is_rejected_and_its_change_closed() {
+    let run = around(Act::BuildFailsExperiment);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    assert_eq!(
+        run.failure(2, Phase::Experiment),
+        Some(FailureKind::GateFailed)
+    );
+    let inner = run.sim.inner.borrow();
+    assert_eq!(
+        inner.audit.changes_closed.get("treadmill/i000002"),
+        Some(&1)
+    );
+    // The work stays on the local branch for whoever wants to look.
+    assert!(inner.local.contains_key(&2));
+}
+
+#[test]
+fn a_change_to_a_protected_path_is_left_to_a_person() {
+    let run = around(Act::BuildTouchesProtected);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    // The person turned it down, and the next iteration went ahead.
+    assert!(!base_has(&run, ".github/workflows/ci.yml"));
+}
+
+#[test]
+fn a_change_that_deletes_a_test_is_left_to_a_person() {
+    let run = around(Act::BuildDeletesTest);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    // The person merged it by hand; the engine noticed and went on from
+    // the new base.
+    assert!(!base_has(&run, "tests/base_test.txt"));
+    assert!(base_has(&run, "src/task-000002.txt"));
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+#[test]
+fn something_shaped_like_a_credential_never_leaves_the_machine() {
+    let run = around(Act::BuildLeaksSecret);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
+    assert_eq!(run.failure(2, Phase::Build), Some(FailureKind::SecretFound));
+    let inner = run.sim.inner.borrow();
+    assert!(!inner.audit.changes_opened.contains_key("treadmill/i000002"));
+    // Not even the local branch is kept.
+    assert!(!inner.local.contains_key(&2));
+    // And the record of the finding does not repeat what was found.
+    let events = serde_json::to_string(run.ledger.events.as_ref().unwrap()).unwrap();
+    assert!(!events.contains(&agents::token()));
+    assert!(events.contains("github-token"));
+}
+
+#[test]
+fn a_usage_limit_is_waited_out_and_the_same_call_made_again() {
+    let run = around(Act::BuildLimitedOnce);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(run.calls(2, Phase::Build), 2);
+    // Waiting is not a new attempt of the phase.
+    assert_eq!(run.ledger.checker().highest_attempt, 1);
+    assert_eq!(run.ledger.checker().suspensions, 1);
+}
+
+#[test]
+fn an_agent_that_cannot_be_started_is_tried_again_later() {
+    let run = around(Act::BuildCannotStartOnce);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(run.ledger.checker().highest_attempt, 1);
+    let failed = run
+        .ledger
+        .events
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event, Event::StepFailed { .. }))
+        .count();
+    assert_eq!(failed, 1);
+}
+
+#[test]
+fn the_engine_writes_the_report_when_no_agent_does() {
+    for act in [Act::FeedbackSilent, Act::FeedbackLimited] {
+        let run = around(act);
+        assert_eq!(run.outcomes()[1], IterationOutcome::Merged, "{act:?}");
+        let report = world::text(
+            &run.sim.base_files(),
+            ".treadmill/iterations/000002/report.md",
+        )
+        .unwrap();
+        assert!(report.contains("The engine wrote this report"), "{report}");
+    }
+}
+
+#[test]
+fn code_changed_after_the_experiment_is_judged_again_before_it_is_merged() {
+    let run = around(Act::FeedbackTouchesCode);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert!(run.step_result(2, "feedback.gates.1").is_some());
+    let work = world::text(&run.sim.base_files(), "src/task-000002.txt").unwrap();
+    assert!(work.ends_with("polished\n"));
+    // A good iteration needs no second judgement: only its books changed.
+    assert!(run.step_result(1, "feedback.gates.1").is_none());
+}
+
+#[test]
+fn code_broken_after_the_experiment_is_not_merged() {
+    let run = around(Act::FeedbackBreaksCode);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    assert!(
+        !base_has(&run, "src/task-000002.txt") || {
+            let work = world::text(&run.sim.base_files(), "src/task-000002.txt").unwrap();
+            !work.contains("BROKEN")
+        }
+    );
+}
+
+#[test]
+fn a_report_with_something_shaped_like_a_credential_closes_the_change() {
+    let run = around(Act::FeedbackLeaksSecret);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    let inner = run.sim.inner.borrow();
+    assert!(!inner.local.contains_key(&2));
+    assert!(!inner.remote.contains_key("treadmill/i000002"));
+}
+
+#[test]
+fn work_removed_after_the_experiment_is_not_merged() {
+    let run = around(Act::FeedbackRemovesWork);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    // The gates had nothing against the final commit; the plan had.
+    let judged = run.step_result(2, "feedback.gates.1").unwrap();
+    assert_eq!(judged["verdict"], "pass");
+    assert_eq!(judged["unmet"], 1);
+    let closed = run.step_result(2, "feedback.close").unwrap();
+    assert!(
+        closed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("acceptance criteria are not met on the final commit"),
+        "{closed}"
+    );
+    assert!(!base_has(&run, "src/task-000002.txt"));
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+#[test]
+fn a_base_branch_that_moved_is_taken_in_and_judged_again() {
+    let run = around(Act::BaseMoves);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(
+        run.step_result(2, "feedback.merge.1").unwrap()["result"],
+        "behind"
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.merge.2").unwrap()["result"],
+        "merged"
+    );
+    assert!(run.step_result(2, "feedback.gates.2").is_some());
+    assert!(base_has(&run, "docs/elsewhere.md"));
+    assert!(base_has(&run, "src/task-000002.txt"));
+}
+
+#[test]
+fn a_change_that_conflicts_with_the_base_branch_is_closed() {
+    let run = around(Act::BaseConflicts);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    let work = world::text(&run.sim.base_files(), "src/task-000002.txt").unwrap();
+    assert_eq!(work, "somebody else got here first\n");
+}
+
+#[test]
+fn a_change_a_person_holds_is_not_merged() {
+    let run = around(Act::Held);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+#[test]
+fn a_hold_placed_while_a_merge_waits_to_be_tried_again_is_kept() {
+    let run = around(Act::HeldWhileMergeWaits);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    // The policy had let the change through before anybody held it.
+    assert_eq!(
+        run.step_result(2, "feedback.policy.1").unwrap()["decision"],
+        "merge"
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.merge.1").unwrap()["result"],
+        "held"
+    );
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Dying everywhere
+// ---------------------------------------------------------------------------
+
+/// Runs the three iterations of [`around`] once without dying, then once
+/// for every point at which the engine could die, dying there. The engine
+/// that takes over must leave the world exactly as the first run did.
+fn die_everywhere(act: Act) {
+    let config = plain_config();
+    let script = move |iter: u64| if iter == 2 { act } else { Act::Good };
+
+    let mut reference = Run::new(&config, script);
+    assert_eq!(reference.drive(3), End::Finished);
+    let picture = reference.picture();
+    let points = reference.sim.faults.points();
+    assert!(
+        points > 300,
+        "{points} points are too few to be all of them"
+    );
+
+    for point in 1..=points {
+        let mut run = Run::new(&config, script);
+        run.sim.faults.die_at(point);
+        assert_eq!(
+            run.drive(3),
+            End::Died,
+            "{act:?}: no death at point {point}"
+        );
+        let died_with = run.story(6);
+
+        run.sim.faults.revive();
+        assert_eq!(
+            run.drive(3),
+            End::Finished,
+            "{act:?}: after dying at point {point} of {points}"
+        );
+        run.assert_tidy();
+        let after = run.picture();
+        assert!(
+            after == picture,
+            "{act:?}: dying at point {point} of {points} changed the outcome, at {}\n\
+             the last records before it died:\n{died_with}",
+            difference(&picture, &after)
+        );
+        // Dying once is one takeover at most, and never a failed phase.
+        assert!(run.ledger.checker().takeovers <= 1);
+    }
+}
+
+macro_rules! die_everywhere {
+    ($($name:ident: $act:ident,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                die_everywhere(Act::$act);
+            }
+        )*
+    };
+}
+
+die_everywhere! {
+    dying_anywhere_in_a_good_iteration_changes_nothing: Good,
+    dying_anywhere_while_a_plan_is_sent_back_changes_nothing: PlanFixedOnSecondTry,
+    dying_anywhere_while_planning_fails_changes_nothing: PlanHopeless,
+    dying_anywhere_while_a_criterion_is_unmet_changes_nothing: PlanWantsTheImpossible,
+    dying_anywhere_while_nothing_is_built_changes_nothing: BuildNothing,
+    dying_anywhere_while_the_builder_goes_back_and_forth_changes_nothing: BuildFlipFlop,
+    dying_anywhere_in_a_second_build_attempt_changes_nothing: BuildFixedOnSecondTry,
+    dying_anywhere_while_the_slow_gate_fails_changes_nothing: BuildFailsExperiment,
+    dying_anywhere_while_a_change_is_left_to_a_person_changes_nothing: BuildTouchesProtected,
+    dying_anywhere_while_a_person_merges_changes_nothing: BuildDeletesTest,
+    dying_anywhere_while_a_credential_is_found_changes_nothing: BuildLeaksSecret,
+    dying_anywhere_while_the_engine_writes_the_report_changes_nothing: FeedbackSilent,
+    dying_anywhere_while_code_is_judged_again_changes_nothing: FeedbackTouchesCode,
+    dying_anywhere_while_broken_code_is_turned_down_changes_nothing: FeedbackBreaksCode,
+    dying_anywhere_while_a_report_leaks_changes_nothing: FeedbackLeaksSecret,
+    dying_anywhere_while_removed_work_is_turned_down_changes_nothing: FeedbackRemovesWork,
+    dying_anywhere_while_the_base_branch_moves_changes_nothing: BaseMoves,
+    dying_anywhere_while_the_base_branch_conflicts_changes_nothing: BaseConflicts,
+    dying_anywhere_while_a_change_is_held_changes_nothing: Held,
+    dying_anywhere_while_a_merge_waits_and_is_held_changes_nothing: HeldWhileMergeWaits,
+}
+
+/// A small generator of numbers that depend on a seed and nothing else.
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % sides
+    }
+}
+
+/// A script drawn from a seed: mostly good iterations, and every other way
+/// of going now and then.
+fn drawn(seed: u64) -> impl Fn(u64) -> Act + Clone + 'static {
+    move |iter| {
+        let mut dice = Dice::new(seed ^ iter.wrapping_mul(0x00c2_b2ae_3d27_d4eb));
+        dice.roll(7);
+        if dice.roll(10) < 6 {
+            Act::Good
+        } else {
+            Act::ORDINARY[usize::try_from(dice.roll(Act::ORDINARY.len() as u64)).unwrap()]
+        }
+    }
+}
+
+#[test]
+fn dying_again_and_again_changes_nothing() {
+    // Many deaths in one run, at random distances. The limit on attempts
+    // of a phase is out of the way here: it has a test of its own.
+    let config = config("breaker_threshold = 0\nmax_phase_attempts = 1000", "");
+    for seed in 0..40 {
+        let iterations = 12;
+        let mut reference = Run::new(&config, drawn(seed));
+        assert_eq!(reference.drive(iterations), End::Finished, "seed {seed}");
+        let picture = reference.picture();
+
+        let mut dice = Dice::new(seed + 1_000);
+        let mut run = Run::new(&config, drawn(seed));
+        let mut deaths = 0;
+        loop {
+            run.sim.faults.die_at(1 + dice.roll(120));
+            match run.drive(iterations) {
+                End::Died => {
+                    deaths += 1;
+                    run.sim.faults.revive();
+                }
+                End::Finished => break,
+                other => panic!("seed {seed}: {other:?}"),
+            }
+        }
+        assert!(deaths > 20, "seed {seed}: only {deaths} deaths");
+        run.assert_tidy();
+        let after = run.picture();
+        assert!(
+            after == picture,
+            "seed {seed}: {deaths} deaths changed the outcome, at {}",
+            difference(&picture, &after)
+        );
+    }
+}
+
+#[test]
+fn a_phase_that_kills_the_engine_every_time_is_given_up() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 1 {
+            Act::BuildKillsEngine
+        } else {
+            Act::Good
+        }
+    });
+    let mut deaths = 0;
+    while run.drive(2) == End::Died {
+        deaths += 1;
+        assert!(deaths < 10, "the engine keeps walking into the same death");
+        run.sim.faults.revive();
+    }
+    // Three attempts are allowed by default; each of them died.
+    assert_eq!(deaths, 3);
+    assert_eq!(run.failure(1, Phase::Build), Some(FailureKind::ResumeLimit));
+    assert_eq!(
+        run.outcomes(),
+        [IterationOutcome::Abandoned, IterationOutcome::Merged]
+    );
+    run.assert_tidy();
+}
+
+// ---------------------------------------------------------------------------
+// Limits and the operator
+// ---------------------------------------------------------------------------
+
+#[test]
+fn failures_in_a_row_halt_the_campaign_until_an_operator_resumes_it() {
+    let config = config("breaker_threshold = 3", "");
+    let mut run = Run::new(&config, |iter| {
+        if iter <= 4 {
+            Act::BuildNothing
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(10), End::Idle(IdleReason::Halted));
+    assert_eq!(run.finished(), 3);
+    assert!(matches!(
+        run.ledger.state().status,
+        CampaignStatus::Halted { .. }
+    ));
+    // Ticking a halted campaign does nothing at all.
+    let before = run.ledger.recorded;
+    assert_eq!(run.drive(10), End::Idle(IdleReason::Halted));
+    assert_eq!(run.ledger.recorded, before);
+
+    // Resumed, it is on probation: one more failure halts it again.
+    run.resume();
+    assert_eq!(run.drive(10), End::Idle(IdleReason::Halted));
+    assert_eq!(run.finished(), 4);
+
+    // The fifth iteration is a good one, and the campaign is free again.
+    run.resume();
+    assert_eq!(run.drive(8), End::Finished);
+    assert_eq!(run.outcomes()[4..], [IterationOutcome::Merged; 4]);
+}
+
+#[test]
+fn an_iteration_does_not_call_agents_beyond_its_budget() {
+    let config = config(
+        "breaker_threshold = 0",
+        "[budget.iteration]\nagent_runs = 3\n",
+    );
+    let mut run = Run::new(&config, |iter| {
+        if iter == 1 {
+            Act::BuildAlwaysBroken
+        } else {
+            Act::Good
+        }
+    });
+    // Same failure three times would stop the builder as well; the budget
+    // is tighter: one call to plan, two to build.
+    assert_eq!(run.drive(2), End::Finished);
+    assert_eq!(
+        run.failure(1, Phase::Build),
+        Some(FailureKind::BudgetExhausted)
+    );
+    assert_eq!(run.calls(1, Phase::Plan) + run.calls(1, Phase::Build), 3);
+    assert_eq!(run.calls(1, Phase::Feedback), 0);
+    // A good iteration needs exactly three calls and gets them.
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+}
+
+#[test]
+fn the_daily_budget_makes_the_campaign_wait_for_the_next_day() {
+    let config = config("breaker_threshold = 0", "[budget.daily]\niterations = 4\n");
+    let mut run = Run::new(&config, |_| Act::Good);
+    let start = run.sim.now();
+    assert_eq!(run.drive(10), End::Finished);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 10]);
+    let days = (run.sim.now().as_micros() - start.as_micros()) / 86_400_000_000;
+    assert_eq!(days, 2, "ten iterations at four a day");
+}
+
+#[test]
+fn a_pause_asked_for_during_a_phase_is_honoured_at_the_next_step() {
+    for (act, word) in [
+        (Act::PausedDuringBuild, "pause"),
+        (Act::StoppedDuringBuild, "stop"),
+    ] {
+        let mut run = Run::new(&plain_config(), move |_| act);
+        assert_eq!(run.drive(1), End::Paused, "{word}");
+        assert!(matches!(
+            run.ledger.state().status,
+            CampaignStatus::Paused { .. }
+        ));
+        // The request was taken up, and the phase was let go of, not lost.
+        assert!(run.sim.inner.borrow().stop.is_none());
+        assert_eq!(run.ledger.checker().suspensions, 1);
+        // A paused campaign stays paused.
+        assert_eq!(run.drive(1), End::Idle(IdleReason::Paused));
+
+        run.resume();
+        assert_eq!(run.drive(1), End::Finished);
+        assert_eq!(run.outcomes(), [IterationOutcome::Merged]);
+        // The builder was not called a second time, and taking the phase
+        // up again was not a new attempt.
+        assert_eq!(run.calls(1, Phase::Build), 1);
+        assert_eq!(run.ledger.checker().highest_attempt, 1);
+        assert_eq!(run.ledger.checker().takeovers, 0);
+    }
+}
+
+#[test]
+fn a_request_made_between_ticks_pauses_before_anything_starts() {
+    let mut run = Run::new(&plain_config(), |_| Act::Good);
+    run.sim.inner.borrow_mut().stop = Some(treadmill_engine::ports::StopRequest {
+        action: treadmill_engine::ports::StopAction::Pause,
+        reason: "maintenance".to_owned(),
+    });
+    assert_eq!(run.drive(1), End::Paused);
+    assert_eq!(run.finished(), 0);
+    assert!(run.ledger.state().current.is_none());
+    match &run.ledger.state().status {
+        CampaignStatus::Paused { reason, .. } => assert_eq!(reason, "maintenance"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn ticks_with_a_time_limit_get_through_an_iteration_in_pieces() {
+    let mut run = Run::new(&plain_config(), |_| Act::Good);
+    // An agent call takes forty simulated seconds: a tick of thirty gets
+    // one step done and then has to stop.
+    run.options.time_limit = Some(Duration::from_secs(30));
+    assert_eq!(run.drive(3), End::Finished);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    assert!(
+        run.time_limits >= 9,
+        "{} ticks ran out of time",
+        run.time_limits
+    );
+    // Running out of time is not a new attempt of the phase.
+    assert_eq!(run.ledger.checker().highest_attempt, 1);
+    for iter in 1..=3 {
+        assert_eq!(run.calls(iter, Phase::Build), 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Long runs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scripts_drawn_at_random_keep_every_rule() {
+    for seed in 0..60 {
+        let mut run = Run::new(&plain_config(), drawn(seed));
+        assert_eq!(
+            run.drive(25),
+            End::Finished,
+            "seed {seed}\n{}",
+            run.story(30)
+        );
+        run.assert_tidy();
+        // Every kind of ending shows up somewhere in sixty scripts; that
+        // each run reached its end is what is asserted here. The rules are
+        // checked inside the world and the ledger while it runs.
+        assert_eq!(run.outcomes().len(), 25);
+    }
+}
+
+#[test]
+fn a_world_that_stumbles_slows_the_campaign_and_breaks_no_rule() {
+    for seed in 0..25 {
+        let mut run = Run::new(&plain_config(), drawn(seed));
+        run.stumbling = true;
+        // Three operations in a hundred fail, before or after they took
+        // effect.
+        run.sim.faults.stumble(seed + 77, 30);
+        assert_eq!(
+            run.drive(15),
+            End::Finished,
+            "seed {seed}\n{}",
+            run.story(30)
+        );
+        assert_eq!(run.outcomes().len(), 15);
+
+        // In a world that has stopped stumbling the campaign is as good as
+        // new.
+        run.sim.faults.stumble(0, 0);
+        run.stumbling = false;
+        assert_eq!(
+            run.drive(18),
+            End::Finished,
+            "seed {seed}\n{}",
+            run.story(30)
+        );
+    }
+}
+
+/// Runs `iterations` iterations of a random script, with a person who
+/// tidies the repository now and then, and checks that nothing grows with
+/// the number of iterations.
+fn long_run(iterations: u64) {
+    const WINDOW: u64 = 40;
+    let mut run = Run::build(&plain_config(), drawn(4242), false);
+    let mut most_objects = 0;
+    let mut most_files = 0;
+    let mut done = 0;
+    while done < iterations {
+        done = (done + WINDOW).min(iterations);
+        assert_eq!(run.drive(done), End::Finished, "after {done} iterations");
+        run.assert_tidy();
+
+        // Somebody archives the documents of old iterations and the items
+        // that are done, and the world forgets what nobody can ask for.
+        let oldest = done.saturating_sub(WINDOW);
+        run.sim.person_prunes(|path| {
+            let old_document = path
+                .strip_prefix(".treadmill/iterations/")
+                .and_then(|rest| rest.split('/').next())
+                .and_then(|number| number.parse::<u64>().ok())
+                .is_some_and(|iter| iter <= oldest);
+            let old_work = path
+                .strip_prefix("src/task-")
+                .or_else(|| path.strip_prefix(".treadmill/backlog/task-"))
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|number| number.parse::<u64>().ok())
+                .is_some_and(|iter| iter <= oldest);
+            !old_document && !old_work
+        });
+        run.sim.forget_before(oldest);
+        most_objects = most_objects.max(run.sim.objects());
+        most_files = most_files.max(run.sim.base_files().len());
+    }
+
+    let totals = run.ledger.state().totals;
+    assert_eq!(totals.iterations, iterations);
+    assert_eq!(
+        totals.merged + totals.rejected + totals.abandoned + totals.escalated,
+        iterations
+    );
+    // Most iterations of the script are good ones.
+    assert!(totals.merged * 2 > iterations, "{totals:?}");
+    // What the world and the ledger hold does not depend on how long the
+    // campaign has been running.
+    assert!(most_objects < 4_000, "{most_objects} objects");
+    assert!(most_files < 1_000, "{most_files} files on the base branch");
+    let state = serde_json::to_string(run.ledger.state()).unwrap();
+    assert!(
+        state.len() < 64 * 1024,
+        "the state is {} bytes",
+        state.len()
+    );
+}
+
+#[test]
+fn two_thousand_iterations_stay_in_bounds() {
+    long_run(2_000);
+}
+
+/// The long version, for a release build:
+/// `cargo test --release -p treadmill-engine --test simulation -- --ignored`
+#[test]
+#[ignore = "takes minutes without optimisation"]
+fn a_hundred_thousand_iterations_stay_in_bounds() {
+    long_run(100_000);
+}

@@ -1,8 +1,37 @@
 //! The acting half of the Treadmill engine.
 //!
 //! `treadmill-core` decides and never acts; this crate acts on what was
-//! decided. It starts with the one action everything else is judged by:
-//! running the gates ([`gates`]). The phase runner and the tick that drive a
-//! whole iteration build on it.
+//! decided.
+//!
+//! * [`tick()`] is one waking of the engine: it asks the core what comes
+//!   next, does it, records it, and asks again until the campaign has to
+//!   rest.
+//! * The four phase runners behind it take an iteration from a plan to a
+//!   merged change, one recorded step at a time, so that an engine that is
+//!   killed anywhere is picked up by the next one without doing anything
+//!   twice ([`run`](crate::STEP_EFFECT_FAILPOINT) explains how).
+//! * [`gates`] runs the commands that decide pass or fail.
+//! * [`ports`] are the interfaces through which all of this touches the
+//!   world, and [`world`] is the real world behind them: git, the system
+//!   clock, child processes.
 
+pub mod control;
+mod error;
 pub mod gates;
+pub mod names;
+mod phases;
+pub mod ports;
+pub mod prompts;
+mod report;
+mod run;
+mod tick;
+pub mod world;
+
+pub use error::EngineError;
+pub use phases::MAX_MERGE_ROUNDS;
+pub use run::{
+    DEFAULT_RATE_LIMIT_WAIT, MAX_RATE_LIMIT_WAIT, MAX_STEP_FAILURES, STEP_EFFECT_FAILPOINT,
+};
+pub use tick::{
+    MAX_MISSION_BYTES, TickEnd, TickOptions, TickReport, World, read_configuration, tick,
+};

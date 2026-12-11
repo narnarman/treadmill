@@ -1,0 +1,36 @@
+# Claude Code, run without a terminal.
+#
+# Checked against the documentation on the day below, not against a running
+# program. `treadmill doctor` compares it with the installed version.
+#
+#   https://code.claude.com/docs/en/headless
+#   https://code.claude.com/docs/en/agent-sdk/cost-tracking
+version = 1
+checked = "2026-12-11"
+
+[executor]
+kind = "command"
+# -p                           run once and exit; the prompt comes on standard input
+# --output-format stream-json  one JSON object per line while it works, and a
+#                              `result` object at the end with cost and tokens.
+#                              The steady output is what the idle watch needs:
+#                              plain `json` prints nothing until the very end.
+# --verbose                    required by stream-json
+# --permission-mode acceptEdits
+#                              the agent may write files. Shell commands other
+#                              than the read-only ones are refused. To let it
+#                              build and test by itself, add
+#                              "--allowedTools", "Bash" to your own argv, and
+#                              know that this runs commands as your user.
+argv = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"]
+prompt_via = "stdin"
+usage_parser = "claude-json"
+# Only needed with an API key. A subscription login is read from the home
+# directory, which every executor can see.
+env_allow = ["ANTHROPIC_API_KEY"]
+timeout = "45m"
+idle_timeout = "15m"
+# "You've hit your session limit · resets 3:45pm" and its siblings for the
+# weekly, per-model and spend limits. The second entry is the same words
+# with a typographic apostrophe, in case the program prints that one.
+limit_patterns = ["You've hit your", "You\u2019ve hit your"]

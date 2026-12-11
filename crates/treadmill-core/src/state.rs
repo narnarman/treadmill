@@ -50,6 +50,18 @@ pub struct CampaignInfo {
     pub mission: String,
     /// When the campaign was created.
     pub created_at: Timestamp,
+    /// The repository the campaign works on, once it was attached to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+/// The repository a campaign works on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Source {
+    /// Where the repository is: a URL or an absolute path.
+    pub repo: String,
+    /// The branch the work is merged into.
+    pub base: String,
 }
 
 /// Whether the campaign may start new work.
@@ -138,6 +150,11 @@ pub struct IterationState {
     pub phases: [PhaseState; 4],
     /// Side-effect steps recorded so far, by key.
     pub steps: BTreeMap<String, StepState>,
+    /// How often each step has failed since it last succeeded, by key. This
+    /// is what bounds the retries of a step that keeps failing for a reason
+    /// outside the work.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_failures: BTreeMap<String, u32>,
     /// What happened to the change, once feedback has decided.
     pub disposition: Option<Disposition>,
     /// What the iteration has spent.
@@ -153,6 +170,7 @@ impl IterationState {
             started_at,
             phases: [const { PhaseState::Pending }; 4],
             steps: BTreeMap::new(),
+            step_failures: BTreeMap::new(),
             disposition: None,
             usage: Usage::ZERO,
             phase_usage: [Usage::ZERO; 4],
@@ -218,6 +236,10 @@ pub enum PhaseState {
         attempt: u32,
         /// When the first attempt started.
         started_at: Timestamp,
+        /// Why the engine let go of the phase on purpose, when it did. A
+        /// suspended phase is taken up again as the same attempt.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        suspended: Option<String>,
     },
     /// Finished, passed or failed.
     Finished {
@@ -450,6 +472,7 @@ impl CampaignState {
                     name: name.clone(),
                     mission: mission.clone(),
                     created_at: at,
+                    source: None,
                 });
                 self.status = CampaignStatus::Active;
                 self.next_iter = 1;
@@ -460,6 +483,19 @@ impl CampaignState {
             }
             _ if self.campaign.is_none() => return Err(TransitionError::NotCreated),
 
+            Event::CampaignAttached { repo, base } => {
+                // The working tree and the branch of an open iteration
+                // belong to the repository it started in.
+                if let Some(open) = &self.current {
+                    return Err(TransitionError::IterationOpen { open: open.iter });
+                }
+                if let Some(campaign) = &mut self.campaign {
+                    campaign.source = Some(Source {
+                        repo: repo.clone(),
+                        base: base.clone(),
+                    });
+                }
+            }
             Event::CampaignPaused { reason } => {
                 self.require_active(event)?;
                 self.status = CampaignStatus::Paused {
@@ -548,6 +584,7 @@ impl CampaignState {
                     PhaseState::Running {
                         attempt: 1,
                         started_at: at,
+                        suspended: None,
                     },
                 );
             }
@@ -562,6 +599,7 @@ impl CampaignState {
                 let PhaseState::Running {
                     attempt: previous,
                     started_at,
+                    suspended,
                 } = iteration.phase(*phase)
                 else {
                     return Err(wrong_phase_state(
@@ -571,7 +609,13 @@ impl CampaignState {
                         "running",
                     ));
                 };
-                let expected = previous.saturating_add(1);
+                // Only a phase that was found open without a word of
+                // explanation counts as a new attempt.
+                let expected = if suspended.is_some() {
+                    *previous
+                } else {
+                    previous.saturating_add(1)
+                };
                 if *attempt != expected {
                     return Err(TransitionError::WrongAttempt {
                         phase: *phase,
@@ -585,6 +629,36 @@ impl CampaignState {
                     PhaseState::Running {
                         attempt: *attempt,
                         started_at,
+                        suspended: None,
+                    },
+                );
+            }
+            Event::PhaseSuspended {
+                iter,
+                phase,
+                reason,
+            } => {
+                let iteration = self.open_iteration(event, *iter)?;
+                let PhaseState::Running {
+                    attempt,
+                    started_at,
+                    suspended: None,
+                } = iteration.phase(*phase)
+                else {
+                    return Err(wrong_phase_state(
+                        event,
+                        *phase,
+                        iteration.phase(*phase),
+                        "running and not suspended",
+                    ));
+                };
+                let (attempt, started_at) = (*attempt, *started_at);
+                self.set_phase(
+                    *phase,
+                    PhaseState::Running {
+                        attempt,
+                        started_at,
+                        suspended: Some(reason.clone()),
                     },
                 );
             }
@@ -671,6 +745,9 @@ impl CampaignState {
                         result: result.clone(),
                     },
                 );
+                if let Some(iteration) = &mut self.current {
+                    iteration.step_failures.remove(key);
+                }
             }
             Event::StepFailed { iter, key, error } => {
                 let iteration = self.open_iteration(event, *iter)?;
@@ -682,6 +759,10 @@ impl CampaignState {
                         error: error.clone(),
                     },
                 );
+                if let Some(iteration) = &mut self.current {
+                    let failures = iteration.step_failures.entry(key.clone()).or_insert(0);
+                    *failures = failures.saturating_add(1);
+                }
             }
 
             Event::ChangeDisposed { iter, disposition } => {
@@ -1388,6 +1469,48 @@ mod tests {
     }
 
     #[test]
+    fn failures_of_a_step_are_counted_until_it_succeeds() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+        );
+        let intent = Event::StepIntent {
+            iter: 1,
+            key: "plan.tree".into(),
+            detail: Value::Null,
+        };
+        let step_failed = Event::StepFailed {
+            iter: 1,
+            key: "plan.tree".into(),
+            error: "the remote cannot be reached".into(),
+        };
+        let failures = |state: &CampaignState| {
+            state
+                .current
+                .as_ref()
+                .and_then(|iteration| iteration.step_failures.get("plan.tree").copied())
+        };
+        assert_eq!(failures(&state), None);
+        apply_all(&mut state, &[intent.clone(), step_failed.clone()]);
+        assert_eq!(failures(&state), Some(1));
+        apply_all(&mut state, &[intent.clone(), step_failed]);
+        assert_eq!(failures(&state), Some(2));
+        apply_all(
+            &mut state,
+            &[
+                intent,
+                Event::StepDone {
+                    iter: 1,
+                    key: "plan.tree".into(),
+                    result: Value::Null,
+                },
+            ],
+        );
+        assert_eq!(failures(&state), None);
+    }
+
+    #[test]
     fn disposition_is_recorded_once_and_only_during_feedback() {
         let mut state = created();
         apply_all(
@@ -1762,5 +1885,138 @@ mod tests {
         assert_eq!(json["current"]["phases"][0]["state"], "running");
         assert_eq!(json["current"]["phases"][1]["state"], "pending");
         assert_eq!(json["next_iter"], 1);
+    }
+
+    #[test]
+    fn a_suspension_keeps_the_attempt_and_a_death_adds_one() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+        );
+        let suspend = Event::PhaseSuspended {
+            iter: 1,
+            phase: Phase::Plan,
+            reason: "waiting for the limit".into(),
+        };
+        let resume = |attempt| Event::PhaseResumed {
+            iter: 1,
+            phase: Phase::Plan,
+            attempt,
+            cause: "c".into(),
+        };
+        let attempt_of =
+            |state: &CampaignState| match state.current.as_ref().unwrap().phase(Phase::Plan) {
+                PhaseState::Running {
+                    attempt, suspended, ..
+                } => (*attempt, suspended.clone()),
+                other => panic!("not running: {other:?}"),
+            };
+
+        apply_all(&mut state, std::slice::from_ref(&suspend));
+        assert_eq!(
+            attempt_of(&state),
+            (1, Some("waiting for the limit".to_owned()))
+        );
+        // Suspended twice in a row says nothing new and is refused.
+        assert!(matches!(
+            state.apply(T0, &suspend),
+            Err(TransitionError::WrongPhaseState { .. })
+        ));
+        // After a suspension the attempt number stays; one more is refused.
+        assert_eq!(
+            state.apply(T0, &resume(2)),
+            Err(TransitionError::WrongAttempt {
+                phase: Phase::Plan,
+                expected: 1,
+                given: 2
+            })
+        );
+        apply_all(&mut state, &[resume(1)]);
+        assert_eq!(attempt_of(&state), (1, None));
+        // Found open without a suspension: that is a new attempt.
+        assert_eq!(
+            state.apply(T0, &resume(1)),
+            Err(TransitionError::WrongAttempt {
+                phase: Phase::Plan,
+                expected: 2,
+                given: 1
+            })
+        );
+        apply_all(&mut state, &[resume(2), suspend.clone()]);
+        // A suspended phase can still be closed, and steps of it recorded.
+        apply_all(&mut state, &[failed(1, Phase::Plan)]);
+        assert!(matches!(
+            state.current.as_ref().unwrap().phase(Phase::Plan),
+            PhaseState::Finished { attempts: 2, .. }
+        ));
+        // Only a running phase can be suspended.
+        assert!(matches!(
+            state.apply(T0, &suspend),
+            Err(TransitionError::WrongPhaseState { .. })
+        ));
+        assert!(matches!(
+            state.apply(
+                T0,
+                &Event::PhaseSuspended {
+                    iter: 1,
+                    phase: Phase::Build,
+                    reason: "r".into()
+                }
+            ),
+            Err(TransitionError::WrongPhaseState { .. })
+        ));
+    }
+
+    #[test]
+    fn a_campaign_is_attached_between_iterations_only() {
+        let attach = |repo: &str| Event::CampaignAttached {
+            repo: repo.into(),
+            base: "main".into(),
+        };
+        let mut state = CampaignState::new();
+        assert_eq!(
+            state.apply(T0, &attach("/srv/a.git")),
+            Err(TransitionError::NotCreated)
+        );
+
+        let mut state = created();
+        assert_eq!(state.campaign.as_ref().unwrap().source, None);
+        apply_all(&mut state, &[attach("/srv/a.git")]);
+        // Attaching again moves the campaign, for a repository that moved.
+        apply_all(&mut state, &[attach("/srv/b.git")]);
+        assert_eq!(
+            state.campaign.as_ref().unwrap().source,
+            Some(Source {
+                repo: "/srv/b.git".into(),
+                base: "main".into()
+            })
+        );
+        // Paused campaigns can be attached too: that is when one would.
+        apply_all(
+            &mut state,
+            &[
+                Event::CampaignPaused { reason: "x".into() },
+                attach("/srv/c.git"),
+                Event::CampaignResumed {},
+            ],
+        );
+
+        apply_all(&mut state, &[Event::IterationStarted { iter: 1 }]);
+        assert_eq!(
+            state.apply(T0, &attach("/srv/d.git")),
+            Err(TransitionError::IterationOpen { open: 1 })
+        );
+        assert_eq!(
+            state
+                .campaign
+                .as_ref()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .repo,
+            "/srv/c.git"
+        );
     }
 }

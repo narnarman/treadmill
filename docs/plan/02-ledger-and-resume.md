@@ -153,20 +153,22 @@ for record in journal:  state.apply(record.ts, decode(record))
 | kind | data | 뜻 |
 |---|---|---|
 | `campaign.created` | `name`, `mission` | 캠페인 시작. 저널의 첫 레코드. |
+| `campaign.attached` | `repo`, `base` | 캠페인이 일할 레포와 base 브랜치(M2). 이터레이션이 열려 있으면 거절한다. 워크트리와 브랜치가 시작한 레포에 묶여 있기 때문이다. |
 | `campaign.paused` | `reason` | 새 작업 단위를 시작하지 않는다. |
 | `campaign.resumed` | | 일시정지나 정지를 푼다. |
 | `campaign.halted` | `reason` | 차단기나 치명 오류로 섰다. 사람이 풀어야 한다. |
 | `iteration.started` | `iter` | 이터레이션 시작. |
 | `phase.started` | `iter`, `phase`, `attempt` | 단계 시작. `attempt`는 1. |
-| `phase.resumed` | `iter`, `phase`, `attempt`, `cause` | 끝 기록이 없는 단계를 이어받음. |
+| `phase.resumed` | `iter`, `phase`, `attempt`, `cause` | 끝 기록이 없는 단계를 다시 잡음. 엔진이 죽어서 남은 단계면 `attempt`가 하나 늘고, 엔진이 스스로 놓았던 단계면 그대로다(7.2). |
+| `phase.suspended` | `iter`, `phase`, `reason` | 엔진이 단계를 일부러 놓음(M2). 정지 요청, 틱의 시간 한도, 대기, 단계 밖의 문제. 놓은 단계를 다시 잡는 것은 새 시도가 아니다. |
 | `phase.finished` | `iter`, `phase`, `outcome` | 단계 끝. 성공 또는 실패와 사유. |
 | `phase.skipped` | `iter`, `phase`, `reason` | 실패 경로에서 건너뜀. |
 | `step.intent` | `iter`, `key`, `detail` | 부작용 스텝을 하려 함. |
 | `step.done` | `iter`, `key`, `result` | 스텝 완료. |
-| `step.failed` | `iter`, `key`, `error` | 스텝 실패. |
+| `step.failed` | `iter`, `key`, `error` | 스텝이 작업 밖의 이유로 실패(원격에 닿지 않음, 디스크가 참). 상태가 스텝별 횟수를 센다(7.3). |
 | `change.disposed` | `iter`, `disposition` | 변경의 처분: 병합, 닫음, 사람에게 넘김. |
 | `iteration.finished` | `iter`, `outcome` | 이터레이션 끝. |
-| `wait.set` | `until`, `reason` | 대기 시작. 엔진이 스스로 거는 사유는 `backoff`(실패 뒤 간격)와 `budget.daily`(하루 예산이 풀릴 때까지)다. |
+| `wait.set` | `until`, `reason` | 대기 시작. 사유는 `backoff`(실패한 이터레이션 뒤 간격), `budget.daily`(하루 예산이 풀릴 때까지), `rate_limit`(에이전트의 요금제 한도), `error`(실패한 스텝의 재시도 간격), `human_review`(사람이 정할 변경. `until`이 없고, 틱마다 포지를 본다)다. |
 | `wait.cleared` | | 대기 해제. |
 | `budget.charged` | `usage`, `source`, 선택: `iter`, `phase`, `estimated` | 사용량 차감(M1). `usage`는 벽시계 밀리초, 입력·출력 토큰, 비용(백만분의 일 달러), 에이전트 실행 횟수다. |
 | `ledger.repaired` | `dropped_bytes` | 찢긴 꼬리를 잘라냄. |
@@ -176,7 +178,7 @@ for record in journal:  state.apply(record.ts, decode(record))
 
 `budget.charged`의 규칙은 다음과 같다. `phase`를 적으려면 `iter`가 있어야 하고, `iter`는 열려 있는 이터레이션이어야 하며, `phase`는 실행 중인 단계여야 한다. 끝난 단계에 뒤늦게 비용을 얹을 수 없다. 이터레이션 수는 이 이벤트로 차감하지 않는다. `iteration.started`가 스스로 센다. `iter` 없이 차감하면 하루와 누적 범위에만 들어간다. 캠페인이 일시정지나 정지 상태여도 차감은 기록할 수 있다. 이미 쓴 돈은 상태와 상관없이 사실이기 때문이다.
 
-M2 이후에 추가될 것: `exec.started`, `exec.finished`(사용량 포함), `gate.result`, `experiment.result`, `verdict.recorded`, `plan.accepted`.
+초안은 M2에서 `exec.started`, `exec.finished`, `gate.result`, `verdict.recorded`, `plan.accepted` 같은 이벤트를 더할 계획이었다. 더하지 않았다. 에이전트 호출, 게이트 판정, 받아들인 계획은 모두 스텝이고, 그 결과는 `step.done`의 `result`에 들어간다(7.3). 이벤트 종류를 늘리지 않고도 같은 사실이 원장에 남고, 이어받기 규칙이 한 가지로 유지된다.
 
 ## 7. 이어받기
 
@@ -205,36 +207,55 @@ M2 이후에 추가될 것: `exec.started`, `exec.finished`(사용량 포함), `
 
 시도 상한은 첫 시작을 포함해 센다. 기본값 3이면 한 단계는 처음 한 번과 이어받기 두 번까지 돈다. 상한이 없으면 같은 지점에서 죽는 단계 하나가 엔진을 영원히 붙잡는다.
 
+**놓은 단계는 시도로 세지 않는다(M2).** 단계는 몇 시간씩 걸리고, 틱이 늘 끝까지 가지는 못한다. 엔진이 단계를 일부러 놓을 때는 `phase.suspended`를 사유와 함께 남긴다. 그 기록이 있는 단계를 다시 잡으면 `phase.resumed`의 `attempt`가 그대로다. 그 기록 **없이** 열려 있는 단계만 "엔진이 죽었다"로 보고 시도를 하나 쓴다. 운영자가 하루에 열 번 멈췄다 풀어도 단계가 실패하지 않고, 엔진을 매번 죽이는 단계는 세 번 만에 포기된다.
+
+놓는 사유는 셋이다. 누가 시켰다(신호, `stop`, `pause`, 틱의 시간 한도). 기다려야 한다(에이전트의 요금제 한도). 작업 밖에서 문제가 났다(스텝 실패. 간격을 두고 다시 한다).
+
 ### 7.3 스텝 대사
 
-단계는 결정적 키를 가진 스텝의 나열이다. 키는 `<단계>.<이름>[.<번호>]` 꼴이고 이터레이션 안에서 유일하다. 스텝은 세 종류다.
+단계는 결정적 키를 가진 스텝의 나열이다. 키는 `<단계>.<이름>[.<번호>]` 꼴이고 이터레이션 안에서 유일하다. 단계 러너는 **언제나 처음부터 시작하는 것처럼** 쓰여 있고, 이미 한 스텝은 원장이 대신 답한다.
 
-| 종류 | 예 | 재개 시 처리 |
+```
+step(key, detail, 행동):
+  원장에 step.done(key)가 있으면      → 기록된 결과를 돌려주고 끝. 행동은 하지 않는다
+  정지 요청이나 취소가 와 있으면       → 단계를 놓는다
+  step.intent(key, detail) 기록       (이미 intent 상태면 다시 쓰지 않는다)
+  result = 행동()                     바깥 세계를 바꾸는 곳은 여기뿐이다
+  step.done(key, result) 기록
+```
+
+`step.intent`만 있고 `step.done`이 없으면 엔진이 행동 도중이나 직후에 죽은 것이다. 다음 엔진은 같은 행동을 다시 한다. 그래서 **모든 행동은 다시 해도 같은 결과가 되게** 만든다. 방법은 행동의 종류마다 다르다.
+
+| 종류 | 예 | 다시 할 때 |
 |---|---|---|
-| 탐침 가능 | 브랜치 생성, 푸시, PR 생성, 병합, 코멘트 | 바깥 세계를 조회해 이미 됐는지 확인한다. 됐으면 `step.done`만 기록한다. 안 됐으면 실행한다. |
-| 재실행 가능 | 게이트, 실험 | 결과 기록이 없으면 다시 실행한다. 결과는 커밋 SHA에 묶인다. |
-| 한 번 이상 | 에이전트 호출 | 완료 기록이 없으면 새 시도로 다시 호출한다. 예산에서 다시 차감한다. 작업 트리의 변경은 유지하고, 프롬프트에 "이전 시도가 중단됐다"고 알린다. |
+| 확인 후 실행 | 브랜치 푸시, 변경 열기, 병합, 닫기, 코멘트 | 바깥을 먼저 본다. 원격 브랜치가 이미 그 커밋이면 푸시하지 않고, 변경이 이미 있으면 그것을 쓰고, 이미 병합됐으면 병합 커밋을 읽어 온다 |
+| 내용으로 정해지는 것 | 스냅숏, 스냅숏의 커밋, 게이트 판정 | 입력이 `detail`에 커밋이나 트리 id로 적혀 있다. 같은 id에 다시 하면 같은 결과다. 커밋은 "브랜치 머리가 이미 그 트리면 그것"이다 |
+| 한 번 이상 | 에이전트 호출 | 같은 키로 다시 부른다. 워크트리의 변경은 그대로 둔다. 죽은 호출이 쓴 토큰과 비용은 보고받지 못했으므로 차감되지 않는다. 끝까지 간 호출만 차감된다 |
 
-탐침 가능 스텝은 모두 **확인 후 실행** 형태로 만든다.
+행동이 작업 밖의 이유로 실패하면 `step.failed`를 남기고 단계를 놓는다. 다음 재시도까지 `error` 대기를 건다. 간격은 1분에서 시작해 두 배씩, 최대 32분이다. 같은 스텝이 5번 실패하면 단계를 실패로 닫는다. 세계가 계속 고장 나 있다는 사실이 차단기에 닿아야 하기 때문이다.
 
-```
-ensure_change(head, base):
-  기록: step.intent(key)
-  existing = forge.find_change(head)        # 탐침
-  change = existing 또는 forge.open_change(..)
-  기록: step.done(key, change.id)
-```
+원장 기록은 힌트이고, 사실은 항상 바깥 세계에서 다시 읽는다(P2). 사람이 그 사이에 브랜치를 지우거나 변경을 닫았어도 같은 경로로 처리된다. 한 가지 예외를 M2의 시뮬레이션이 찾아냈다. 병합이나 닫기 스텝이 intent 상태로 남아 있으면, 변경이 이미 병합됐거나 닫혀 있어도 "사람이 했다"로 읽지 않고 **그 스텝을 다시 지나간다.** 엔진 자신이 한 일이고, 다시 지나가야 그 결과와 사유가 원장에 남는다.
 
-`step.intent`만 있고 `step.done`이 없는 상태에서 재개하면 같은 함수를 다시 부른다. 탐침이 기존 PR을 찾으므로 두 번 만들지 않는다. 원장 기록은 힌트이고, 사실은 항상 바깥 세계에서 다시 읽는다(P2). 사람이 그 사이에 브랜치를 지우거나 PR을 닫았어도 같은 경로로 처리된다.
-
-탐침에 쓰는 식별자는 모두 이터레이션 번호에서 결정적으로 만든다.
+식별자는 모두 이터레이션 번호에서 결정적으로 만든다.
 
 | 대상 | 식별자 |
 |---|---|
-| 브랜치 | `treadmill/i000007-<슬러그>` |
-| PR | head 브랜치 이름으로 조회 |
-| 코멘트 | 본문의 숨은 표식 `<!-- treadmill:i000007:report -->` |
-| 실험 산출물 | `runs/i000007/experiment/<이름>/` |
+| 브랜치 | `treadmill/i000007` |
+| 변경(PR) | head 브랜치 이름으로 조회 |
+| 코멘트 | 표식 `treadmill:i000007:experiment`, `treadmill:i000007:review`. 같은 표식의 코멘트는 한 번 쓰고 그 뒤로는 고쳐 쓴다 |
+| 실행 기록 | `runs/i000007/<단계>/` |
+
+초안은 브랜치 이름에 작업 항목의 슬러그를 붙였다. 뺐다. 이름이 계획 내용에 따라 달라지면 "이 이터레이션의 브랜치"를 번호만으로 찾을 수 없다.
+
+M2의 스텝 키는 다음과 같다. `<n>`은 시도 번호, `<r>`은 병합 회차다.
+
+| 단계 | 스텝 |
+|---|---|
+| PLAN | `plan.tree`(base에서 새 워크트리와 브랜치), `plan.agent.<n>`, `plan.accept`(받아들인 계획 파일 전문을 원장에 보관) |
+| BUILD | `build.start`, `build.agent.<n>`(호출 뒤의 트리 스냅숏 포함), `build.check.<n>`(그 스냅숏에 build 게이트), `build.commit`(통과한 스냅숏을 커밋), `build.scan`, `build.push`, `build.change` |
+| EXPERIMENT | `experiment.gates`(커밋 하나에 전 게이트와 수용 기준), `experiment.comment` |
+| FEEDBACK (통과 뒤) | `feedback.tidy`, `feedback.agent`, `feedback.report`, `feedback.commit`, `feedback.scan`, `feedback.push`, 회차마다 `feedback.gates.<r>`, `feedback.policy.<r>`, `feedback.ready`, `feedback.merge.<r>`, `feedback.sync.<r>`, 끝으로 `feedback.comment`, `feedback.cleanup` |
+| FEEDBACK (실패 뒤) | `feedback.close`, `feedback.keep`, `feedback.cleanup` |
 
 ### 7.4 충돌 창 점검
 
@@ -247,7 +268,7 @@ ensure_change(head, base):
 | 병합 요청 후 기록 전 | 병합됐을 수 있음 | 탐침이 병합 상태를 확인하고 `step.done` 기록 |
 | `phase.finished` 기록 도중 | 찢긴 꼬리 | 꼬리 절단 후 단계가 열린 것으로 보고 재개. 모든 스텝이 탐침으로 통과하고 끝 기록만 다시 쓴다 |
 
-이 표의 각 줄은 충돌 주입 테스트 하나에 대응한다([09 테스트 전략](09-testing.md)).
+M2의 충돌 주입은 이 표보다 촘촘하다. 표의 줄마다 지점을 하나씩 두는 대신, **모든 기록의 직후**(`ledger.record`)와 **모든 스텝의 행동과 기록 사이**(`step.effect`), 그리고 병합 한가운데의 두 지점에서 죽인다. 표의 어느 줄도 이 가운데 하나에 해당한다([09 테스트 전략](09-testing.md) 5절).
 
 ## 8. 락
 
@@ -256,6 +277,7 @@ ensure_change(head, base):
 - 락 파일은 close-on-exec로 연다. `flock`은 프로세스가 아니라 열린 파일에 걸리고 자식 프로세스는 부모의 열린 파일을 물려받으므로, 이 표시가 없으면 엔진이 띄운 게이트나 에이전트가 락을 함께 쥐게 된다. 표시가 있으면 자식이 자기 프로그램을 시작하는 순간 사본이 닫힌다. 엔진보다 오래 사는 자식이 있어도 다음 엔진은 락을 잡을 수 있다(`crates/treadmill-ledger/tests/lock.rs`).
 - fork와 exec 사이의 짧은 순간에는 자식이 사본을 쥔다. 그래서 여러 스레드가 프로세스를 띄우는 중인 프로세스에서는 락을 놓은 직후에도 한순간 더 잡혀 있을 수 있다. 엔진은 락을 프로세스가 사는 동안 쥐고 종료로 놓으므로 영향이 없다. 테스트에서 "엔진이 도는 중"을 흉내 낼 때는 같은 이유로 락을 별도 프로세스가 쥐게 한다.
 - 읽기 전용 명령(`status`, `ledger verify`)은 락을 쥐지 않고 읽는다. 추가 전용 파일이므로 읽는 쪽은 마지막 줄이 쓰이는 중일 수 있다는 것만 감안한다. 그 모습은 찢긴 꼬리와 같고, 읽기 전용 명령은 꼬리를 보고만 하고 자르지 않는다.
+- `pause`와 `stop`은 원장에 써야 하는 명령인데, 엔진이 일하는 동안에는 락을 잡지 못한다. 그때는 `control/request.json`에 요청을 남긴다. 일하는 엔진은 스텝마다 그 파일을 보고, 요청을 발견하면 원장에 일시정지를 기록하고 파일을 지운다. 아무도 읽지 못한 요청은 다음 틱이 가장 먼저 읽는다. 읽을 수 없는 요청 파일은 "일시정지 요청"으로 친다. 누군가 엔진을 세우려 했다는 뜻이고, 서는 쪽이 가장 싼 실수다.
 - `status`는 엔진이 도는지 알려 주려고 락을 한순간 잡았다 놓는다. 그 순간에 시작한 틱은 락을 못 잡고 다음 틱으로 넘어간다. M4에서 생존 신호 파일이 이 탐침을 대신한다.
 
 ## 9. 원장 미러 (M3)

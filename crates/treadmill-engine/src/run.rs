@@ -1,0 +1,510 @@
+//! One tick at work: the state it carries and the moves every phase uses.
+//!
+//! # Steps
+//!
+//! Everything a phase does to the world is a *step* with a name of its own
+//! in the iteration: `build.commit`, `feedback.merge.1`. A step goes
+//! through three records. `step.intent` is written before anything is
+//! touched, `step.done` with the result once the effect is in place, and
+//! `step.failed` when the world refused.
+//!
+//! [`Run::step`] is the only way a phase performs one, and it makes the
+//! rule that the rest of the engine leans on: **a step whose `step.done`
+//! is on record is never performed again; its recorded result is returned
+//! instead.** A phase runner is therefore written as if it always ran from
+//! the top. After a crash it does run from the top, and every step that had
+//! finished answers from the ledger, until the runner arrives at the step
+//! the dead engine was working on. That step is performed again, which is
+//! why the action of every step has to be safe to repeat: it looks at the
+//! world first and does only what is still missing.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use treadmill_agent::{AgentRequest, AgentStatus, Rendered};
+use treadmill_core::{
+    CampaignState, Config, Event, FailureKind, GateConfig, IterationState, Phase, PhaseOutcome,
+    StepState, Timestamp, Usage, WAIT_ERROR, WAIT_RATE_LIMIT,
+};
+use treadmill_failpoint::failpoint;
+use treadmill_forge::ForgeError;
+use treadmill_git::Oid;
+
+use crate::error::EngineError;
+use crate::gates::{GateError, GateReport, GateRun};
+use crate::names;
+use crate::ports::PortError;
+use crate::prompts::Prompts;
+use crate::tick::{TickOptions, World};
+
+/// The failpoint between the effect of a step and its `step.done` record.
+/// With a count (`step.effect@3`) it names the third step this process
+/// performs.
+pub const STEP_EFFECT_FAILPOINT: &str = "step.effect";
+
+/// How often a step may fail for a reason outside the work before the phase
+/// is given up.
+pub const MAX_STEP_FAILURES: u32 = 5;
+
+/// How long the engine waits for an agent's usage limit when the agent does
+/// not say when it resets.
+pub const DEFAULT_RATE_LIMIT_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// The longest wait for a usage limit the engine takes an agent's word for.
+pub const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Longest text of an error or a summary that goes into a ledger record, in
+/// bytes.
+pub(crate) const MAX_NOTE_BYTES: usize = 600;
+
+/// The wait before the next try of a step that has failed `failures` times:
+/// one minute, then double each time.
+pub(crate) fn retry_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(5);
+    Duration::from_secs(60 << doublings)
+}
+
+/// Cuts `text` to at most `max` bytes at a character boundary.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max.saturating_sub(3);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// Why a phase runner returned without an outcome.
+#[derive(Debug)]
+pub(crate) enum Flow {
+    /// The phase ends here, with this outcome.
+    Finished(PhaseOutcome),
+    /// Somebody asked the engine to stop. Nothing failed.
+    Interrupted(String),
+    /// The phase has to wait and goes on afterwards.
+    Wait {
+        until: Option<Timestamp>,
+        reason: &'static str,
+        note: String,
+    },
+    /// Something outside the work failed. Becomes a failed step and a wait,
+    /// or the end of the phase when it has happened too often.
+    Trouble { kind: FailureKind, error: String },
+    /// The engine cannot go on at all.
+    Fatal(EngineError),
+}
+
+impl Flow {
+    /// The phase failed.
+    pub(crate) fn failed(reason: FailureKind, detail: impl AsRef<str>) -> Self {
+        Self::Finished(PhaseOutcome::Failed {
+            reason,
+            detail: clip(detail.as_ref(), MAX_NOTE_BYTES),
+        })
+    }
+
+    fn trouble(error: impl AsRef<str>) -> Self {
+        Self::Trouble {
+            kind: FailureKind::Internal,
+            error: clip(error.as_ref(), MAX_NOTE_BYTES),
+        }
+    }
+}
+
+impl From<EngineError> for Flow {
+    fn from(error: EngineError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<PortError> for Flow {
+    fn from(error: PortError) -> Self {
+        if error.interrupted {
+            Self::Interrupted("the engine was asked to stop".to_owned())
+        } else {
+            Self::trouble(error.message)
+        }
+    }
+}
+
+impl From<ForgeError> for Flow {
+    fn from(error: ForgeError) -> Self {
+        if error.is_interruption() {
+            Self::Interrupted("the engine was asked to stop".to_owned())
+        } else {
+            Self::trouble(PortError::from_error(&error).message)
+        }
+    }
+}
+
+impl From<GateError> for Flow {
+    fn from(error: GateError) -> Self {
+        Self::trouble(PortError::from_error(&error).message)
+    }
+}
+
+/// What a tick has read from the repository: the configuration and what
+/// belongs to it, all from one commit of the base branch.
+#[derive(Debug)]
+pub(crate) struct Loaded {
+    /// The commit everything here was read from.
+    pub(crate) base: Oid,
+    pub(crate) config: Config,
+    pub(crate) prompts: Prompts,
+    pub(crate) mission: String,
+    pub(crate) campaign: String,
+    /// Values of the engine's own environment that must not show up in a
+    /// change.
+    pub(crate) secrets: Vec<Vec<u8>>,
+}
+
+/// A tick at work.
+pub(crate) struct Run<'a> {
+    pub(crate) world: World<'a>,
+    pub(crate) options: TickOptions,
+    pub(crate) started: Timestamp,
+    pub(crate) loaded: Option<Loaded>,
+    pub(crate) iterations: u64,
+    pub(crate) records: u64,
+    pub(crate) trouble: Option<String>,
+}
+
+impl Run<'_> {
+    pub(crate) fn now(&self) -> Timestamp {
+        self.world.host.now()
+    }
+
+    pub(crate) fn state(&self) -> &CampaignState {
+        self.world.ledger.state()
+    }
+
+    pub(crate) fn iteration(&self) -> Option<&IterationState> {
+        self.state().current.as_ref()
+    }
+
+    /// Records one event.
+    pub(crate) fn record(&mut self, event: &Event) -> Result<(), EngineError> {
+        let now = self.now();
+        self.world.ledger.record(now, event)?;
+        self.records += 1;
+        Ok(())
+    }
+
+    /// What the tick read from the repository. A phase never runs before
+    /// that has happened.
+    pub(crate) fn loaded(&self) -> Result<&Loaded, Flow> {
+        self.loaded.as_ref().ok_or_else(|| {
+            Flow::failed(
+                FailureKind::Internal,
+                "the configuration was not loaded before the phase",
+            )
+        })
+    }
+
+    pub(crate) fn step_state(&self, key: &str) -> Option<&StepState> {
+        self.iteration()?.steps.get(key)
+    }
+
+    /// The recorded result of a step, when it is done.
+    pub(crate) fn done(&self, key: &str) -> Option<&Value> {
+        match self.step_state(key)? {
+            StepState::Done { result } => Some(result),
+            _ => None,
+        }
+    }
+
+    /// A text field of the recorded result of a step.
+    pub(crate) fn done_text(&self, key: &str, field: &str) -> Option<&str> {
+        self.done(key)?.get(field)?.as_str()
+    }
+
+    /// An object id in the recorded result of a step.
+    pub(crate) fn done_oid(&self, key: &str, field: &str) -> Option<Oid> {
+        self.done_text(key, field)?.parse().ok()
+    }
+
+    /// Whether the tick has used up its time.
+    pub(crate) fn out_of_time(&self) -> bool {
+        let Some(limit) = self.options.time_limit else {
+            return false;
+        };
+        self.started
+            .checked_add(limit)
+            .is_some_and(|deadline| self.now() >= deadline)
+    }
+
+    /// Stops the phase at a place where stopping costs nothing: before a
+    /// step begins.
+    pub(crate) fn checkpoint(&self) -> Result<(), Flow> {
+        if self.world.cancel.is_cancelled() {
+            return Err(Flow::Interrupted("the engine was asked to stop".to_owned()));
+        }
+        if let Some(request) = self.world.host.stop_request() {
+            return Err(Flow::Interrupted(format!(
+                "operator request: {}",
+                clip(&request.reason, 200)
+            )));
+        }
+        if self.out_of_time() {
+            return Err(Flow::Interrupted(
+                "the time limit of the tick was reached".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Performs a step, or returns its recorded result when it is done
+    /// already. See the module documentation.
+    pub(crate) fn step(
+        &mut self,
+        iter: u64,
+        key: &str,
+        detail: Value,
+        act: impl FnOnce(&mut Self) -> Result<Value, Flow>,
+    ) -> Result<Value, Flow> {
+        if let Some(result) = self.done(key) {
+            return Ok(result.clone());
+        }
+        self.checkpoint()?;
+        // A step found announced was announced by an engine that died; the
+        // record of the takeover says so, and one announcement is enough.
+        if !matches!(self.step_state(key), Some(StepState::Intent)) {
+            self.record(&Event::StepIntent {
+                iter,
+                key: key.to_owned(),
+                detail,
+            })?;
+        }
+        match act(self) {
+            Ok(result) => {
+                failpoint(STEP_EFFECT_FAILPOINT);
+                self.record(&Event::StepDone {
+                    iter,
+                    key: key.to_owned(),
+                    result: result.clone(),
+                })?;
+                Ok(result)
+            }
+            Err(Flow::Trouble { kind, error }) => {
+                self.record(&Event::StepFailed {
+                    iter,
+                    key: key.to_owned(),
+                    error: error.clone(),
+                })?;
+                let failures = self
+                    .iteration()
+                    .and_then(|iteration| iteration.step_failures.get(key).copied())
+                    .unwrap_or(1);
+                if failures >= MAX_STEP_FAILURES {
+                    Err(Flow::failed(
+                        kind,
+                        format!("the step {key} failed {failures} times, last with: {error}"),
+                    ))
+                } else {
+                    let until = self
+                        .now()
+                        .checked_add(retry_delay(failures))
+                        .unwrap_or(Timestamp::MAX);
+                    Err(Flow::Wait {
+                        until: Some(until),
+                        reason: WAIT_ERROR,
+                        note: clip(&format!("the step {key} failed: {error}"), MAX_NOTE_BYTES),
+                    })
+                }
+            }
+            Err(flow) => Err(flow),
+        }
+    }
+
+    /// Records what a step spent.
+    pub(crate) fn charge(
+        &mut self,
+        iter: u64,
+        phase: Phase,
+        usage: Usage,
+        estimated: bool,
+        source: &str,
+    ) -> Result<(), Flow> {
+        if usage.is_zero() {
+            return Ok(());
+        }
+        self.record(&Event::BudgetCharged {
+            iter: Some(iter),
+            phase: Some(phase),
+            usage,
+            estimated,
+            source: source.to_owned(),
+        })?;
+        Ok(())
+    }
+
+    /// Fails the phase when a budget that covers its next step is used up.
+    pub(crate) fn require_budget(&self, phase: Phase) -> Result<(), Flow> {
+        let budget = &self.loaded()?.config.policy.budget;
+        match budget.check(self.state(), self.now(), Some(phase)) {
+            Some(exhausted) => Err(Flow::failed(
+                FailureKind::BudgetExhausted,
+                exhausted.to_string(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Calls the agent of a phase once and records what the call spent.
+    /// This is the action of an agent step; the result says how the call
+    /// ended.
+    ///
+    /// A call that ran into a usage limit, or was cut short because the
+    /// engine was asked to stop, is not a result: the step stays open and
+    /// the same call is made again later.
+    pub(crate) fn call_agent(
+        &mut self,
+        iter: u64,
+        phase: Phase,
+        attempt: u32,
+        key: &str,
+        prompt: &Rendered,
+    ) -> Result<Value, Flow> {
+        let loaded = self.loaded()?;
+        let Some(executor) = loaded.config.executor_for(phase) else {
+            return Err(Flow::failed(
+                FailureKind::ExecutorError,
+                format!("the configuration names no executor for the {phase} phase"),
+            ));
+        };
+        let time_left =
+            loaded
+                .config
+                .policy
+                .budget
+                .remaining_wall_clock(self.state(), self.now(), Some(phase));
+        let out_dir = self
+            .world
+            .host
+            .run_dir(&names::run_dir(iter, phase.as_str()));
+        let workdir = self.world.workspace.tree_dir(iter);
+        let request = AgentRequest {
+            iter,
+            phase,
+            attempt,
+            prompt: &prompt.text,
+            workdir: &workdir,
+            out_dir: &out_dir,
+            time_left,
+        };
+        let name = executor.name.clone();
+        let outcome = self
+            .world
+            .runner
+            .agent(executor, &request, self.world.cancel)
+            .map_err(|error| Flow::Trouble {
+                kind: FailureKind::ExecutorError,
+                error: clip(&PortError::from_error(&error).message, MAX_NOTE_BYTES),
+            })?;
+
+        let (usage, estimated) = outcome.usage.charge(outcome.duration);
+        self.charge(iter, phase, usage, estimated, key)?;
+
+        let mut result = json!({
+            "status": outcome.status.name(),
+            "executor": name,
+            "prompt": prompt.fingerprint.to_string(),
+            "template": prompt.template.to_string(),
+        });
+        match outcome.status {
+            AgentStatus::Cancelled => Err(Flow::Interrupted(
+                "the agent was stopped because the engine was asked to stop".to_owned(),
+            )),
+            AgentStatus::RateLimited { until } => {
+                let now = self.now();
+                let latest = now
+                    .checked_add(MAX_RATE_LIMIT_WAIT)
+                    .unwrap_or(Timestamp::MAX);
+                let until = until
+                    .filter(|until| *until > now)
+                    .or_else(|| now.checked_add(DEFAULT_RATE_LIMIT_WAIT))
+                    .map_or(latest, |until| until.min(latest));
+                Err(Flow::Wait {
+                    until: Some(until),
+                    reason: WAIT_RATE_LIMIT,
+                    note: format!("the executor {name} reached its usage limit"),
+                })
+            }
+            AgentStatus::Failed { reason } => {
+                result["reason"] = Value::String(clip(&reason, 200));
+                Ok(result)
+            }
+            AgentStatus::Completed | AgentStatus::TimedOut | AgentStatus::Stalled => Ok(result),
+        }
+    }
+
+    /// Runs gates in the iteration's working tree and records the time
+    /// they took. `part` names the directory of the output files below the
+    /// iteration's run directory.
+    pub(crate) fn run_gates(
+        &mut self,
+        iter: u64,
+        phase: Phase,
+        part: &str,
+        gates: &[GateConfig],
+        keep_going: bool,
+        source: &str,
+    ) -> Result<GateReport, Flow> {
+        let loaded = self.loaded()?;
+        let time_limit =
+            loaded
+                .config
+                .policy
+                .budget
+                .remaining_wall_clock(self.state(), self.now(), Some(phase));
+        let out_dir = self.world.host.run_dir(&names::run_dir(iter, part));
+        let workdir = self.world.workspace.tree_dir(iter);
+        let run = GateRun {
+            env_allow: &loaded.config.sandbox.env_allow,
+            time_limit,
+            keep_going,
+            ..GateRun::new(gates, &workdir, &out_dir)
+        };
+        let report = self.world.runner.gates(&run, self.world.cancel)?;
+        self.charge(
+            iter,
+            phase,
+            Usage::from_wall_clock(Duration::from_millis(report.duration_ms)),
+            false,
+            source,
+        )?;
+        if report.cancelled {
+            return Err(Flow::Interrupted(
+                "the gates were stopped because the engine was asked to stop".to_owned(),
+            ));
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_are_spaced_out_and_the_spacing_has_a_ceiling() {
+        let minutes: Vec<u64> = (1..=8)
+            .map(|failures| retry_delay(failures).as_secs() / 60)
+            .collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 32, 32]);
+        assert_eq!(retry_delay(0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn long_text_is_cut_at_a_character_boundary() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("0123456789", 10), "0123456789");
+        assert_eq!(clip("0123456789a", 10), "0123456...");
+        // Three bytes per character: the cut may not land inside one.
+        let cut = clip(&"가".repeat(10), 10);
+        assert_eq!(cut, "가가...");
+        assert!(cut.len() <= 10);
+    }
+}

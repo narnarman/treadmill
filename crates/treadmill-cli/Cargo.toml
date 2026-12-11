@@ -14,6 +14,9 @@ path = "src/main.rs"
 [dependencies]
 treadmill-core = { workspace = true }
 treadmill-engine = { workspace = true }
+treadmill-failpoint = { workspace = true }
+treadmill-forge = { workspace = true }
+treadmill-git = { workspace = true }
 treadmill-ledger = { workspace = true }
 treadmill-proc = { workspace = true }
 

@@ -1,0 +1,417 @@
+//! What the engine needs from the world around it.
+//!
+//! The tick and the phase runners reach everything outside themselves
+//! through the interfaces in this module: the clock, the ledger, the
+//! repository, the programs they run. Two sets of implementations exist.
+//! [`crate::world`] has the real ones: the system clock, git, child
+//! processes. The simulation in this crate's tests has the others: a clock
+//! that jumps, a repository in memory, agents that follow a script, and a
+//! switch that makes everything fail from a chosen moment on, which is how
+//! a crash at any point is rehearsed thousands of times a second.
+//!
+//! The forge is reached through [`treadmill_forge::Forge`], which already
+//! is such an interface.
+
+use std::error::Error;
+use std::path::{Path, PathBuf};
+
+use treadmill_agent::{AgentError, AgentOutcome, AgentRequest};
+use treadmill_core::{CampaignState, ChangedPath, Event, ExecutorConfig, PathChange, Timestamp};
+use treadmill_git::Oid;
+use treadmill_proc::Cancel;
+
+use crate::gates::{GateError, GateReport, GateRun};
+
+/// Something outside the engine did not work.
+///
+/// The engine does not look into the reason. It writes the message down,
+/// lets go of what it was doing and tries again later; see
+/// [`crate::tick()`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct PortError {
+    /// What went wrong, for a person.
+    pub message: String,
+    /// True when nothing failed and the operation was cut short because the
+    /// engine was asked to stop.
+    pub interrupted: bool,
+}
+
+impl PortError {
+    /// A failure with the given account of it.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            interrupted: false,
+        }
+    }
+
+    /// The account of an error and everything that caused it, in one line.
+    #[must_use]
+    pub fn from_error(error: &(dyn Error + 'static)) -> Self {
+        let mut message = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            let text = cause.to_string();
+            if !message.contains(&text) {
+                message.push_str(": ");
+                message.push_str(&text);
+            }
+            source = cause.source();
+        }
+        Self::new(message)
+    }
+}
+
+/// What an operator asked a running engine to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopAction {
+    /// Finish the step that is running, then start nothing new.
+    Pause,
+    /// End the step that is running now, then start nothing new.
+    Stop,
+}
+
+/// A request left by `treadmill pause` or `treadmill stop` for an engine
+/// that was busy when it was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopRequest {
+    /// How urgent it is.
+    pub action: StopAction,
+    /// The operator's reason, recorded with the pause.
+    pub reason: String,
+}
+
+/// The machine the engine runs on: its clock, its environment, the
+/// campaign's state directory, and what the operator left there.
+pub trait Host {
+    /// The time now.
+    fn now(&self) -> Timestamp;
+
+    /// The value of an environment variable of the engine's own process.
+    fn env_var(&self, name: &str) -> Option<Vec<u8>>;
+
+    /// The directory for the files of one run, such as the transcripts of
+    /// an agent call. `relative` is a path below the state directory, such
+    /// as `runs/i000007/build`. The directory need not exist yet.
+    fn run_dir(&self, relative: &str) -> PathBuf;
+
+    /// Writes a file below the state directory, replacing what is there.
+    /// These files are derived: reports and summaries for people and for
+    /// the next planner. Nothing the engine decides depends on one of them
+    /// having been written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be written.
+    fn write_record(&self, relative: &str, content: &[u8]) -> Result<(), PortError>;
+
+    /// Reads a file written by [`write_record`](Self::write_record), or
+    /// `None` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file exists and cannot be read.
+    fn read_record(&self, relative: &str) -> Result<Option<Vec<u8>>, PortError>;
+
+    /// The request an operator left for the running engine, if any.
+    fn stop_request(&self) -> Option<StopRequest>;
+
+    /// Removes the request, once it has been honoured.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request cannot be removed.
+    fn clear_stop_request(&self) -> Result<(), PortError>;
+}
+
+/// The event could not be recorded.
+#[derive(Debug, thiserror::Error)]
+pub enum RecordError {
+    /// The state machine does not allow the event now. This is a bug in the
+    /// engine: it asked for something that does not follow from the state.
+    #[error("the ledger refused a {kind} record: {reason}")]
+    Refused {
+        /// The kind of the event.
+        kind: &'static str,
+        /// What the state machine said.
+        reason: String,
+    },
+    /// The event is allowed and could not be made durable.
+    #[error("the ledger could not be written: {0}")]
+    Storage(#[source] Box<dyn Error + Send + Sync + 'static>),
+}
+
+/// The campaign's record of what it intended and what it did.
+pub trait Ledger {
+    /// The state all records so far add up to.
+    fn state(&self) -> &CampaignState;
+
+    /// Makes one event durable and folds it into the state. When this
+    /// returns `Ok`, the event has happened for good.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecordError`] when the event was not recorded. The state is
+    /// then as it was.
+    fn record(&mut self, now: Timestamp, event: &Event) -> Result<(), RecordError>;
+}
+
+/// One path that differs between two commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    /// The path from the root of the repository.
+    pub path: String,
+    /// What happened to it.
+    pub change: PathChange,
+    /// Lines added and deleted, or `None` when lines cannot be counted, as
+    /// for a binary file.
+    pub lines: Option<(u64, u64)>,
+    /// True when the path is another repository recorded as a pointer.
+    pub nested_repository: bool,
+}
+
+impl Changed {
+    /// The form the merge policy takes.
+    #[must_use]
+    pub fn as_policy_input(&self) -> ChangedPath<'_> {
+        ChangedPath {
+            path: &self.path,
+            change: self.change,
+            lines: self.lines,
+            nested_repository: self.nested_repository,
+        }
+    }
+}
+
+/// How taking the base branch into an iteration's branch came out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeIn {
+    /// The branch already contained that commit.
+    UpToDate,
+    /// The branch has a new commit that joins the two.
+    Merged {
+        /// The new head of the branch.
+        commit: Oid,
+    },
+    /// The two do not go together. The working tree is as it was.
+    Conflict {
+        /// The files in conflict.
+        paths: Vec<String>,
+    },
+}
+
+/// The repository the campaign works on, seen one iteration at a time.
+///
+/// An iteration has one branch and one working tree, both named after its
+/// number. Every operation says which iteration it means; none of them
+/// takes a branch name or a directory, so the engine cannot reach outside
+/// what belongs to an iteration.
+///
+/// Operations that change something are safe to repeat: an engine that was
+/// killed after one of them and before it could write that down does it
+/// again and gets the same result.
+pub trait Workspace {
+    /// Asks the remote where the base branch is and fetches it. `None`
+    /// when the remote has no such branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote cannot be reached.
+    fn fetch_base(&self) -> Result<Option<Oid>, PortError>;
+
+    /// The content of a file in a commit or a tree, or `None` when it has
+    /// no file at that path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the object is not there or cannot be read.
+    fn file_at(&self, commit: &Oid, path: &str) -> Result<Option<Vec<u8>>, PortError>;
+
+    /// What differs between two commits or trees, by path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an object is not there or cannot be read.
+    fn diff(&self, from: &Oid, to: &Oid) -> Result<Vec<Changed>, PortError>;
+
+    /// The directory of the iteration's working tree. It need not exist.
+    fn tree_dir(&self, iter: u64) -> PathBuf;
+
+    /// Removes whatever carries the iteration's name: its working tree, its
+    /// branch here and its branch at the remote. An iteration starts from
+    /// nothing of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when something could not be removed.
+    fn wipe(&self, iter: u64) -> Result<(), PortError>;
+
+    /// Makes sure the iteration's working tree exists, on the iteration's
+    /// branch. A branch that does not exist yet starts at `start`. Returns
+    /// the commit the tree is at.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree cannot be made.
+    fn ensure_tree(&self, iter: u64, start: &Oid) -> Result<Oid, PortError>;
+
+    /// Removes the iteration's working tree with everything in it. The
+    /// branch stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree cannot be removed.
+    fn discard_tree(&self, iter: u64) -> Result<(), PortError>;
+
+    /// Reads a file of the working tree. `None` when there is no ordinary
+    /// file at that path; a symbolic link anywhere on the way is not
+    /// followed and counts as no file. At most `max_bytes + 1` bytes are
+    /// returned, so that the caller can tell a file that is too long.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file exists and cannot be read.
+    fn read(&self, iter: u64, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, PortError>;
+
+    /// Writes a file of the working tree, making its directories. A
+    /// symbolic link on the way is an error: the engine writes inside the
+    /// tree or not at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be written there.
+    fn write(&self, iter: u64, path: &str, content: &[u8]) -> Result<(), PortError>;
+
+    /// The names of the ordinary files directly in a directory of the
+    /// working tree, sorted. Empty when there is no such directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the directory exists and cannot be read.
+    fn list(&self, iter: u64, dir: &str) -> Result<Vec<String>, PortError>;
+
+    /// Takes stock of the working tree as it is now, uncommitted work
+    /// included, and returns the id of that content. Equal content gives
+    /// equal ids.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree cannot be read.
+    fn snapshot(&self, iter: u64) -> Result<Oid, PortError>;
+
+    /// Commits everything in the working tree and returns the head of the
+    /// branch. With nothing to commit, that is the commit that was there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the commit cannot be made.
+    fn commit(&self, iter: u64, message: &str) -> Result<Oid, PortError>;
+
+    /// Commits the content `tree`, an id that
+    /// [`snapshot`](Self::snapshot) returned earlier, and returns the head
+    /// of the branch. What was written to the working tree after that
+    /// snapshot is not part of the commit. When the branch already ends in
+    /// a commit with this content, that commit is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the commit cannot be made.
+    fn commit_tree(&self, iter: u64, tree: &Oid, message: &str) -> Result<Oid, PortError>;
+
+    /// Makes the working tree hold exactly its last commit, apart from
+    /// files the repository ignores, and returns that commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree cannot be restored.
+    fn restore(&self, iter: u64) -> Result<Oid, PortError>;
+
+    /// Makes the working tree hold exactly the content `tree`, an id that
+    /// [`snapshot`](Self::snapshot) returned earlier, apart from files the
+    /// repository ignores. The branch is not touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree cannot be put back.
+    fn reset_to(&self, iter: u64, tree: &Oid) -> Result<(), PortError>;
+
+    /// The head of the iteration's branch here, or `None` when there is no
+    /// such branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the repository cannot be read.
+    fn head(&self, iter: u64) -> Result<Option<Oid>, PortError>;
+
+    /// Merges the commit `base` into the iteration's branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the working tree has uncommitted changes or
+    /// the merge cannot be run at all. A conflict is not an error.
+    fn take_in(&self, iter: u64, base: &Oid, message: &str) -> Result<TakeIn, PortError>;
+
+    /// Makes the iteration's branch at the remote point at `commit`, moving
+    /// it forward only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote cannot be reached or has commits
+    /// that `commit` does not contain.
+    fn push(&self, iter: u64, commit: &Oid) -> Result<(), PortError>;
+
+    /// Where the iteration's branch is at the remote right now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote cannot be reached.
+    fn remote_head(&self, iter: u64) -> Result<Option<Oid>, PortError>;
+
+    /// Deletes the iteration's branch at the remote, if it is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote cannot be reached.
+    fn drop_remote_branch(&self, iter: u64) -> Result<(), PortError>;
+
+    /// Deletes the iteration's branch here, if it is there. The working
+    /// tree must be gone first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the branch cannot be deleted.
+    fn drop_local_branch(&self, iter: u64) -> Result<(), PortError>;
+}
+
+/// The programs the engine runs: gates and agents.
+pub trait Runner {
+    /// Runs gates in a working tree and judges the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] when the gates could not be run at all.
+    fn gates(&self, run: &GateRun<'_>, cancel: &Cancel) -> Result<GateReport, GateError>;
+
+    /// Calls an agent once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] when the call could not be made at all. A
+    /// call that was made and went badly is an [`AgentOutcome`].
+    fn agent(
+        &self,
+        executor: &ExecutorConfig,
+        request: &AgentRequest<'_>,
+        cancel: &Cancel,
+    ) -> Result<AgentOutcome, AgentError>;
+}
+
+/// Where a relative path below the state directory is.
+pub(crate) fn below(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .fold(root.to_owned(), |path, part| path.join(part))
+}

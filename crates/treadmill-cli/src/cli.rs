@@ -39,6 +39,43 @@ pub(crate) enum Command {
         /// What the campaign works toward, in a sentence.
         #[arg(long, value_name = "TEXT")]
         mission: String,
+        /// The repository the campaign works on: a URL or a directory. It
+        /// can also be given later, with `attach`.
+        #[arg(long, value_name = "URL|DIR")]
+        repo: Option<String>,
+        /// The branch the work is merged into.
+        #[arg(long, value_name = "BRANCH", default_value = "main", requires = "repo")]
+        base: String,
+    },
+    /// Tell the campaign which repository it works on.
+    ///
+    /// The engine never works in the directory you name. It keeps a
+    /// repository of its own in the state directory, fetches from yours and
+    /// pushes branches called treadmill/... to it. Attaching again moves
+    /// the campaign, for a repository that moved.
+    Attach {
+        /// A URL, or a directory with a repository.
+        #[arg(long, value_name = "URL|DIR")]
+        repo: String,
+        /// The branch the work is merged into.
+        #[arg(long, value_name = "BRANCH", default_value = "main")]
+        base: String,
+    },
+    /// Wake the engine once: it works until the campaign has to rest.
+    ///
+    /// A tick takes up whatever the ledger says is next: it starts an
+    /// iteration, goes on with a phase, or takes over from an engine that
+    /// died. It ends when the campaign is paused or halted, when it waits
+    /// for something, when the time limit is reached, or on a signal. Run
+    /// it from a timer; when another tick is still at work, this one does
+    /// nothing and reports success.
+    Tick(TickArgs),
+    /// Check that everything a tick needs is in place. Changes nothing in
+    /// the campaign.
+    Doctor {
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show where the campaign stands. Reads only; safe at any time.
     Status {
@@ -47,7 +84,18 @@ pub(crate) enum Command {
         json: bool,
     },
     /// Stop new work from starting until `resume`.
+    ///
+    /// An engine that is running finishes the step it is at (an agent call
+    /// can take a while) and then pauses the campaign.
     Pause {
+        /// Recorded in the ledger.
+        #[arg(long, value_name = "TEXT", default_value = "operator request")]
+        reason: String,
+    },
+    /// Like `pause`, and an engine that is running ends what it is running
+    /// now: the agent or the gates are stopped, and the step is done again
+    /// after `resume`.
+    Stop {
         /// Recorded in the ledger.
         #[arg(long, value_name = "TEXT", default_value = "operator request")]
         reason: String,
@@ -69,6 +117,20 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: GateCommand,
     },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TickArgs {
+    /// Start no further step after this much time, such as 50m. A step
+    /// that is running is not cut short. Default: no limit.
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) time_limit: Option<String>,
+    /// End the tick after this many iterations. Default: no limit.
+    #[arg(long, value_name = "N")]
+    pub(crate) max_iterations: Option<u64>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// Which configuration file to read.
@@ -199,6 +261,21 @@ mod tests {
         assert!(args.keep_going);
         assert_eq!(args.file.config, PathBuf::from("x.toml"));
         assert_eq!(args.stage, StageArg::Experiment);
+    }
+
+    #[test]
+    fn a_base_branch_needs_a_repository() {
+        assert!(
+            Cli::try_parse_from(["treadmill", "init", "--mission", "x", "--base", "trunk"])
+                .is_err()
+        );
+        let cli = Cli::try_parse_from(["treadmill", "init", "--mission", "x", "--repo", "/srv/x"])
+            .unwrap();
+        let Command::Init { repo, base, .. } = cli.command else {
+            panic!("not an init");
+        };
+        assert_eq!(repo.as_deref(), Some("/srv/x"));
+        assert_eq!(base, "main");
     }
 
     #[test]
