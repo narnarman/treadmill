@@ -316,13 +316,15 @@ REST 버전은 `X-GitHub-Api-Version: 2022-11-28`로 고정한다. github.com과
    그 밖의 거절은 GitHub의 말을 사유로 한 NotMergeable이고, 엔진은 사람에게 넘긴다.
 ```
 
+`Behind`는 base가 있는 커밋의 이름만 알려 준다. `local` 포지는 엔진의 저장소로 병합하므로 그 커밋이 이미 저장소에 있지만, GitHub는 남의 기계다. 그래서 엔진은 base를 받아들이는 스텝(`feedback.sync.<r>`)에서 **먼저 base를 fetch한다.** 처음 구현에는 이것이 없어서, GitHub에서 base가 움직이면 받아들이기가 "그런 커밋이 없다"로 거듭 실패했다. PR의 자동 리뷰가 찾았다([09](09-testing.md) 4.2절).
+
 2번이 `local` 포지의 "base가 head의 조상이 아니면 Behind"와 같은 규칙이다. GitHub는 base가 앞서 있어도 충돌만 없으면 squash로 합쳐 준다. 그러면 base에 올라가는 트리는 어느 게이트도 본 적 없는 것이다. 그래서 묻기 전에 거른다.
 
 비교와 병합 요청 사이에 base가 움직일 수 있다. 요청 둘 사이의 짧은 틈이다. 이 틈을 완전히 닫는 것은 GitHub 쪽 설정인 "병합 전에 브랜치를 최신으로 요구"다. 무인 병합을 켜는 레포에는 이 설정을 권한다([운영 안내](../guide/cli.md)).
 
 **체크.** 체크 런과 커밋 상태를 합쳐 이름별로 통과, 실패, 진행 중으로 나눈다. 체크 런은 `completed`가 아니면 진행 중이고, 결론이 `success`, `neutral`, `skipped`면 통과다. 그 밖의 결론(실패, 취소, 시간 초과, 조치 필요, 그리고 GitHub가 앞으로 더할 것)은 전부 실패다. 모르는 값을 통과로 읽지 않는다. 한 목록은 100개씩 10쪽까지 읽는다.
 
-**요청 한도.** 429, 또는 403이면서 `retry-after` 헤더가 있거나 `x-ratelimit-remaining`이 0이거나 본문이 한도를 말하면 `RateLimited`다. 권한이 없어서 받는 403과 구별한다. 엔진은 이것을 스텝 실패로 세지 않고 `rate_limit` 사유의 대기로 바꾼다. 기다리는 시간은 GitHub가 알려 준 값(`retry-after`, 없으면 `x-ratelimit-reset`)에 5초를 더한 것이고, 알려 주지 않으면 2분, 길어도 24시간이다. 실행기의 요금제 한도와 같은 길이다([03](03-loop-control.md)).
+**요청 한도.** 429, 또는 403이면서 `retry-after` 헤더가 있거나 `x-ratelimit-remaining`이 0이거나 본문이 한도를 말하면 `RateLimited`다. 권한이 없어서 받는 403과 구별한다. 엔진은 이것을 스텝 실패로 세지 않고 `rate_limit` 사유의 대기로 바꾼다. 기다리는 시간은 GitHub가 알려 준 값(`retry-after`, 없으면 `x-ratelimit-reset`)에 5초를 더한 것이고, 알려 주지 않으면 2분, 길어도 24시간이다. 실행기의 요금제 한도와 같은 길이다([03](03-loop-control.md)). 단계 밖에서 묻다가 만난 한도도 대기가 된다([04](04-heartbeat.md) 5절).
 
 **전송.** 요청은 `Transport` 트레이트를 거치고, 실제 구현은 시스템의 curl을 감독기로 돌린다([01](01-architecture.md) 9.1절).
 
