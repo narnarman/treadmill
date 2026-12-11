@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -541,13 +542,50 @@ fn a_damaged_journal_stops_every_command_and_is_left_alone() {
     assert_eq!(after, before);
 }
 
+/// The variable that turns [`engine_stand_in`] from a test that does nothing
+/// into a process that holds the run lock of the directory it names.
+const HOLD_LOCK: &str = "TREADMILL_TEST_HOLD_LOCK";
+
+/// Not a test of its own: [`a_running_engine_blocks_writers_but_not_status`]
+/// starts this test binary again with [`HOLD_LOCK`] set, and this is what
+/// the copy does. It stands in for a running engine: it takes the run lock,
+/// says so, and holds it until its standard input ends.
+#[test]
+fn engine_stand_in() {
+    let Some(state) = std::env::var_os(HOLD_LOCK) else {
+        return;
+    };
+    let _lock = RunLock::try_acquire(Path::new(&state))
+        .unwrap()
+        .expect("free");
+    println!("locked");
+    let mut rest = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut rest);
+}
+
 #[test]
 fn a_running_engine_blocks_writers_but_not_status() {
     let sandbox = Sandbox::new();
     sandbox.init();
-    let lock = RunLock::try_acquire(&sandbox.state())
-        .unwrap()
-        .expect("free");
+
+    // The engine is a process of its own, as in real use. Holding the lock
+    // in this process instead would not do: an advisory lock belongs to the
+    // open file, and every child that another test's thread forks holds a
+    // copy of that file until it calls exec. Dropping the lock here would
+    // then not always free it at once.
+    let mut engine = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "engine_stand_in", "--nocapture"])
+        .env(HOLD_LOCK, sandbox.state())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let engine_pid = engine.id();
+    let mut said = BufReader::new(engine.stdout.take().unwrap()).lines();
+    assert!(
+        said.by_ref().any(|line| line.unwrap().contains("locked")),
+        "the stand-in for the engine did not take the lock"
+    );
 
     for args in [
         &["pause"][..],
@@ -557,23 +595,21 @@ fn a_running_engine_blocks_writers_but_not_status() {
         let run = sandbox.run(args);
         assert_eq!(run.code, BUSY, "{args:?}: {}", run.stderr);
         assert!(
-            run.stderr
-                .contains(&format!("(process {})", std::process::id())),
+            run.stderr.contains(&format!("(process {engine_pid})")),
             "{}",
             run.stderr
         );
     }
     let status = sandbox.ok(&["status"]).stdout;
     assert!(
-        status.contains(&format!(
-            "engine      running (process {})\n",
-            std::process::id()
-        )),
+        status.contains(&format!("engine      running (process {engine_pid})\n")),
         "{status}"
     );
     sandbox.ok(&["ledger", "verify"]);
 
-    drop(lock);
+    // The engine ends, and with it the lock.
+    drop(engine.stdin.take());
+    assert!(engine.wait().unwrap().success());
     sandbox.ok(&["pause"]);
 }
 

@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use treadmill_core::{GateConfig, GateStatus, Stage, Verdict};
-use treadmill_engine::gates::{GateError, GateReport, GateRun, run_gates};
+use treadmill_engine::gates::{
+    BASE_ENVIRONMENT, GATE_VARIABLE, GateError, GateReport, GateRun, run_gates,
+};
 use treadmill_proc::Cancel;
 
 fn gate(name: &str, run: &str) -> GateConfig {
@@ -420,9 +422,30 @@ fn a_cancel_ends_the_running_gate_and_skips_the_rest() {
 
 #[test]
 fn a_gate_sees_the_basic_environment_and_what_was_allowed_and_nothing_else() {
-    // Cargo sets this for every test run, so it is certain to be there.
-    let secret = "CARGO_MANIFEST_DIR";
-    let value = std::env::var(secret).expect("tests run under cargo");
+    // A variable that this process has and that gates do not get unless it
+    // is allowed. Cargo sets the first choice for every test run; the search
+    // covers a test binary that is started by hand.
+    let outside_the_basics = |name: &str| {
+        !BASE_ENVIRONMENT.contains(&name)
+            && name != GATE_VARIABLE
+            && name.starts_with(|first: char| first.is_ascii_alphabetic())
+            && name
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    };
+    let (secret, value) = std::env::var("CARGO_MANIFEST_DIR")
+        .map(|value| ("CARGO_MANIFEST_DIR".to_owned(), value))
+        .ok()
+        .or_else(|| {
+            std::env::vars_os()
+                .filter_map(|(name, value)| {
+                    Some((name.into_string().ok()?, value.into_string().ok()?))
+                })
+                .find(|(name, value)| {
+                    outside_the_basics(name) && !value.is_empty() && value.trim() == value
+                })
+        })
+        .expect("an environment variable beyond the basic ones to test with");
     let script = format!("printf '%s|%s' \"${{{secret}-unset}}\" \"${{PATH:+path}}\"");
     let dirs = Dirs::new();
     let gates = [gate("env", &script)];
@@ -430,7 +453,7 @@ fn a_gate_sees_the_basic_environment_and_what_was_allowed_and_nothing_else() {
     let report = dirs.go(&gates);
     assert_eq!(text(&report.results[0].attempts[0].stdout), "unset|path");
 
-    let allowed = [secret.to_owned()];
+    let allowed = [secret.clone()];
     let mut run = dirs.run(&gates);
     run.env_allow = &allowed;
     let report = run_gates(&run, &Cancel::new()).unwrap();
