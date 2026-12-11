@@ -105,7 +105,93 @@ pub struct Options {
     pub network_timeout: Duration,
     /// Time between `SIGTERM` and `SIGKILL` when a command is cut short.
     pub term_grace: Duration,
+    /// What git presents when a remote asks who is there. `None` leaves
+    /// that to the git configuration of the machine.
+    pub credential: Option<Credential>,
 }
+
+/// A user name and a password for the remotes at one address.
+///
+/// git gets them from a credential helper that this crate sets up for the
+/// commands that talk to a remote, and for those only. The helper answers
+/// for `url` and for nothing else, so a remote at another host, a
+/// submodule's for example, is never offered them. The password travels in
+/// the environment of the git process, not in its argument list, and the
+/// helpers configured on the machine are not asked for this address, so
+/// none of them stores it either.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credential {
+    url: String,
+    username: String,
+    password: String,
+}
+
+impl Credential {
+    /// A credential for the remotes at `url`, which is a scheme and a host
+    /// and may have a port: `https://github.com`.
+    ///
+    /// Returns `None` when `url` is not of that form, or when one of the
+    /// three has a character in it that cannot be handed to git: a space or
+    /// a control character, or an `=` in the address.
+    #[must_use]
+    pub fn new(url: &str, username: &str, password: &str) -> Option<Self> {
+        let plain = |text: &str| {
+            !text.is_empty()
+                && !text
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+        };
+        let host = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        if !plain(host)
+            || host.contains(['/', '=', '@', '?', '#', '\\', '"', '\''])
+            || !plain(username)
+            || !plain(password)
+        {
+            return None;
+        }
+        Some(Self {
+            url: url.to_owned(),
+            username: username.to_owned(),
+            password: password.to_owned(),
+        })
+    }
+
+    /// The scheme and the host of a remote's address, which is what a
+    /// credential is for: `https://github.com` for
+    /// `https://github.com/owner/name.git`. `None` when the address is not
+    /// an `https` one, or carries a user name of its own.
+    #[must_use]
+    pub fn origin_of(remote: &str) -> Option<String> {
+        let rest = remote.trim().strip_prefix("https://")?;
+        let host = rest.split(['/', '?', '#']).next()?;
+        if host.is_empty() || host.contains('@') {
+            return None;
+        }
+        Some(format!("https://{host}"))
+    }
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &"<hidden>")
+            .finish()
+    }
+}
+
+/// The variables the credential helper reads. They exist in the
+/// environment of a git command that talks to a remote, and nowhere else.
+const USERNAME_VARIABLE: &str = "TREADMILL_GIT_USERNAME";
+const PASSWORD_VARIABLE: &str = "TREADMILL_GIT_PASSWORD";
+
+/// The credential helper: a shell function that answers `get` with the
+/// two variables and does nothing for `store` and `erase`.
+const CREDENTIAL_HELPER: &str = "!f() { test \"$1\" = get && printf 'username=%s\\npassword=%s\\n' \
+                                 \"$TREADMILL_GIT_USERNAME\" \"$TREADMILL_GIT_PASSWORD\"; }; f";
 
 impl Options {
     /// Defaults for everything but the scratch directory.
@@ -121,6 +207,7 @@ impl Options {
             local_timeout: Duration::from_secs(2 * 60),
             network_timeout: Duration::from_secs(10 * 60),
             term_grace: Duration::from_secs(10),
+            credential: None,
         }
     }
 }
@@ -314,6 +401,18 @@ impl Git {
             full.push("-c".into());
             full.push(setting.into());
         }
+        let credential = options
+            .credential
+            .as_ref()
+            .filter(|_| reach == Reach::Network);
+        if let Some(credential) = credential {
+            // An empty value first: it empties the list of helpers that the
+            // machine's configuration has for this address.
+            for helper in ["", CREDENTIAL_HELPER] {
+                full.push("-c".into());
+                full.push(format!("credential.{}.helper={helper}", credential.url).into());
+            }
+        }
         full.extend(args.iter().map(|arg| arg.as_ref().to_owned()));
 
         let mut inherit: Vec<OsString> = vec!["PATH".into(), "XDG_CONFIG_HOME".into()];
@@ -331,6 +430,10 @@ impl Git {
             None => inherit.push("HOME".into()),
         }
         inherit.extend(options.env_allow.iter().map(OsString::from));
+        if let Some(credential) = credential {
+            set.push((USERNAME_VARIABLE.into(), credential.username.clone().into()));
+            set.push((PASSWORD_VARIABLE.into(), credential.password.clone().into()));
+        }
 
         let spec = Spec {
             program: options.program.clone(),
@@ -422,7 +525,156 @@ fn describe<S: AsRef<OsStr>>(args: &[S]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "test code")]
+
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
+
+    /// A server that asks who is there, once, and then says that there is
+    /// no such repository. Joining it gives the requests it got.
+    fn asking_server() -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for answer in [
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                requests.push(String::from_utf8_lossy(&bytes).into_owned());
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+            requests
+        });
+        (origin, handle)
+    }
+
+    #[test]
+    fn a_remote_that_asks_is_given_the_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, server) = asking_server();
+        // Put together here, so that this file has nothing in it that
+        // looks like a credential.
+        let password = ["pass", "word", "0123456789"].join("-");
+        let mut options = Options::new(dir.path().join("scratch"));
+        options.home = Some(dir.path().to_owned());
+        options.credential = Credential::new(&origin, "x-access-token", &password);
+        assert!(options.credential.is_some());
+        let git = Git::new(options, Cancel::new());
+
+        let url = format!("{origin}/acme/widgets.git");
+        let output = git
+            .run(dir.path(), &["ls-remote", url.as_str()], Reach::Network)
+            .unwrap();
+        assert_ne!(output.code, 0, "the server has no repository to list");
+
+        let requests = server.join().unwrap();
+        assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
+        // "x-access-token:pass-word-0123456789" in base64.
+        let expected = "Authorization: Basic eC1hY2Nlc3MtdG9rZW46cGFzcy13b3JkLTAxMjM0NTY3ODk=";
+        assert!(requests[1].contains(expected), "{}", requests[1]);
+        // The password is in no message and no description of the command.
+        assert!(!output.stderr.contains(&password), "{}", output.stderr);
+        assert!(!output.command.contains(&password));
+        assert!(!format!("{git:?}").contains(&password));
+    }
+
+    #[test]
+    fn a_command_that_stays_on_the_machine_does_not_see_the_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let password = ["pass", "word", "0123456789"].join("-");
+        let mut options = Options::new(dir.path().join("scratch"));
+        options.home = Some(dir.path().to_owned());
+        options.credential = Credential::new("https://forge.example", "user", &password);
+        let git = Git::new(options, Cancel::new());
+        // An alias that is a shell command shows what git was started with.
+        let show = "!env; git config --get-regexp '^credential\\.' || true";
+        let local = git
+            .run(
+                dir.path(),
+                &["-c", &format!("alias.seen={show}"), "seen"],
+                Reach::Local,
+            )
+            .unwrap();
+        assert_eq!(local.code, 0, "{}", local.stderr);
+        assert!(!local.text().contains("TREADMILL_GIT_"));
+        assert!(!local.text().contains("credential."));
+
+        let network = git
+            .run(
+                dir.path(),
+                &["-c", &format!("alias.seen={show}"), "seen"],
+                Reach::Network,
+            )
+            .unwrap();
+        let shown = network.text();
+        assert!(shown.contains(&format!("TREADMILL_GIT_PASSWORD={password}")));
+        assert!(shown.contains("credential.https://forge.example.helper"));
+    }
+
+    #[test]
+    fn a_credential_is_for_one_address_and_made_of_plain_text() {
+        assert!(Credential::new("https://github.com", "x-access-token", "t0ken").is_some());
+        assert!(Credential::new("https://ghe.example:8443", "u", "p").is_some());
+        for (url, username, password) in [
+            ("github.com", "u", "p"),
+            ("ssh://github.com", "u", "p"),
+            ("https://", "u", "p"),
+            ("https://github.com/owner", "u", "p"),
+            ("https://user@github.com", "u", "p"),
+            ("https://github.com=x", "u", "p"),
+            ("https://git hub.com", "u", "p"),
+            ("https://github.com", "", "p"),
+            ("https://github.com", "u", ""),
+            ("https://github.com", "u", "p\nusername=other"),
+            ("https://github.com", "u v", "p"),
+        ] {
+            assert!(Credential::new(url, username, password).is_none(), "{url}");
+        }
+        let printed = format!("{:?}", Credential::new("https://github.com", "u", "t0ken"));
+        assert!(!printed.contains("t0ken"), "{printed}");
+    }
+
+    #[test]
+    fn the_address_a_credential_is_for_is_read_from_a_remote() {
+        let cases = [
+            (
+                "https://github.com/acme/widgets.git",
+                Some("https://github.com"),
+            ),
+            (
+                "https://ghe.example:8443/acme/widgets",
+                Some("https://ghe.example:8443"),
+            ),
+            ("https://user@github.com/acme/widgets.git", None),
+            ("http://github.com/acme/widgets.git", None),
+            ("git@github.com:acme/widgets.git", None),
+            ("ssh://git@github.com/acme/widgets.git", None),
+            ("/srv/git/widgets.git", None),
+            ("https:///x", None),
+        ];
+        for (remote, expected) in cases {
+            assert_eq!(
+                Credential::origin_of(remote).as_deref(),
+                expected,
+                "{remote}"
+            );
+        }
+    }
 
     #[test]
     fn versions_are_read_from_what_git_prints() {

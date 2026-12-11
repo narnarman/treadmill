@@ -78,5 +78,5 @@ pub use diff::{ChangeKind, DiffSummary, EntryKind, FileChange};
 pub use error::Error;
 pub use name::{MAX_BRANCH_LEN, Oid, ParseOidError, is_valid_branch_name};
 pub use repo::{Pushed, RemoteLayout};
-pub use run::{Git, Identity, MIN_VERSION, Options, Version};
+pub use run::{Credential, Git, Identity, MIN_VERSION, Options, Version};
 pub use worktree::{Worktree, WorktreeOutcome};
