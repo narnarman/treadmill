@@ -3,11 +3,11 @@
 //!
 //! ```text
 //! build.start      the tree the loop starts from, for the no-progress rules
-//! build.agent.<n>  the builder is called
-//! build.check.<n>  the build-stage gates judge what the call left
+//! build.agent.<n>  the builder is called, and stock is taken of what it left
+//! build.check.<n>  the build-stage gates judge exactly that
 //!                  ... until a check passes, the attempts are used up, or
 //!                  the attempts stop getting anywhere
-//! build.commit     everything in the tree becomes one commit
+//! build.commit     what the passing check looked at becomes one commit
 //! build.scan       the commit is searched for credentials
 //! build.push       the branch goes to the remote
 //! build.change     the branch is proposed as a draft change
@@ -15,6 +15,15 @@
 //!
 //! Nothing reaches the remote before the scan, and what is pushed is the
 //! commit that was scanned, by its id.
+//!
+//! # What the gates leave behind
+//!
+//! A gate writes into the tree it judges: logs, reports, build output. None
+//! of that is the builder's work. Stock is taken of the tree when the
+//! builder returns, the tree is put back to that state before the gates run
+//! and again after them, and it is that state which is committed. Files the
+//! repository ignores are left alone throughout, so that a build cache
+//! survives from one attempt to the next.
 
 use serde_json::{Value, json};
 use treadmill_core::{
@@ -58,10 +67,9 @@ impl Run<'_> {
                 Ok(json!({"tree": tree.as_str()}))
             })?;
             let start = start["tree"].as_str().unwrap_or_default().to_owned();
-            let tree = self.build_until_it_passes(iter, &accepted, &start)?;
+            let tree = self.build_until_it_passes(iter, &accepted, &start, &base)?;
 
-            // What is committed is the tree the check looked at before the
-            // gates ran, not whatever the gates left lying around since.
+            // What is committed is the tree the gates passed on, by its id.
             let message = commit_message(iter, &campaign, &accepted);
             self.step(
                 iter,
@@ -131,6 +139,7 @@ impl Run<'_> {
         iter: u64,
         accepted: &Accepted,
         start: &str,
+        base: &Oid,
     ) -> Result<Oid, Flow> {
         let config = &self.loaded()?.config;
         let attempts = config.max_agent_attempts;
@@ -156,12 +165,29 @@ impl Run<'_> {
                     );
                     let prompt = self.render(Phase::Build, &values)?;
                     self.step(iter, &agent_key, json!({"attempt": attempt}), |run| {
-                        run.call_agent(iter, Phase::Build, attempt, &agent_key, &prompt)
+                        let mut result =
+                            run.call_agent(iter, Phase::Build, attempt, &agent_key, &prompt)?;
+                        let workspace = run.world.workspace;
+                        // The plan stays what was accepted, whatever the
+                        // builder did to the file.
+                        workspace.write(iter, &names::plan_file(iter), accepted.text.as_bytes())?;
+                        let tree = workspace.snapshot(iter)?;
+                        result["tree"] = Value::String(tree.as_str().to_owned());
+                        Ok(result)
                     })?;
                 }
-                self.step(iter, &check_key, json!({"attempt": attempt}), |run| {
-                    run.check_build(iter, attempt, accepted, start, &gates)
-                })?;
+                let Some(tree) = self.done_oid(&agent_key, "tree") else {
+                    return Err(Flow::failed(
+                        FailureKind::Internal,
+                        format!("the step {agent_key} has no tree on record"),
+                    ));
+                };
+                self.step(
+                    iter,
+                    &check_key,
+                    json!({"attempt": attempt, "tree": tree.as_str()}),
+                    |run| run.check_build(iter, attempt, &tree, start, base, &gates),
+                )?;
             }
             let Some(check) = self.done(&check_key).cloned() else {
                 return Err(Flow::failed(
@@ -232,15 +258,11 @@ impl Run<'_> {
         &mut self,
         iter: u64,
         attempt: u32,
-        accepted: &Accepted,
+        tree: &Oid,
         start: &str,
+        base: &Oid,
         gates: &[GateConfig],
     ) -> Result<Value, Flow> {
-        let workspace = self.world.workspace;
-        // The plan stays what was accepted, whatever the builder did to
-        // the file.
-        workspace.write(iter, &names::plan_file(iter), accepted.text.as_bytes())?;
-        let tree = workspace.snapshot(iter)?;
         if tree.as_str() == start {
             // Nothing was built. The gates would pass on what the base
             // branch already has, and that is not a result.
@@ -253,9 +275,16 @@ impl Run<'_> {
                             plan left it. Carry out the plan.",
             }));
         }
+        let workspace = self.world.workspace;
+        // A tree that was lost with its disk comes back from the snapshot.
+        workspace.ensure_tree(iter, base)?;
+        // The gates see what the builder left and nothing else, also when
+        // an engine that died ran them before and they left files behind.
+        workspace.reset_to(iter, tree)?;
         let part = format!("build/check.{attempt}");
         let source = format!("build.check.{attempt}");
         let report = self.run_gates(iter, Phase::Build, &part, gates, false, &source)?;
+        workspace.reset_to(iter, tree)?;
         let passed = report.verdict.passed();
         let lines = gate_lines(&report);
         let summary = if passed {

@@ -24,7 +24,8 @@
 //!
 //! ```text
 //! feedback.close       an open change is closed
-//! feedback.keep        unfinished work is committed to the local branch
+//! feedback.keep        work that never reached a commit is committed to the
+//!                      local branch
 //! ```
 //!
 //! Both ways end with `change.disposed` (when there was a change) and
@@ -123,6 +124,20 @@ impl Run<'_> {
         Ok(PhaseOutcome::Passed)
     }
 
+    /// Whether a step that decides the change was begun and not recorded
+    /// as done: an engine died while it merged or closed.
+    ///
+    /// The change may show as merged or closed already. That is then the
+    /// engine's own doing, not a person's, and the step has to be gone
+    /// through again so that its result reaches the ledger. Looking at the
+    /// change first would take the engine's own act for somebody else's and
+    /// leave the record without the reason.
+    fn deciding(&self) -> bool {
+        let begun = |key: &str| matches!(self.step_state(key), Some(StepState::Intent));
+        begun("feedback.close")
+            || (1..=MAX_MERGE_ROUNDS).any(|round| begun(&format!("feedback.merge.{round}")))
+    }
+
     /// What a person did to the change while the engine was not looking.
     /// `None` when the change is open.
     fn decided_outside(&self, branch: &str) -> Result<Option<Disposition>, Flow> {
@@ -190,16 +205,9 @@ impl Run<'_> {
         };
         let base = self.base()?;
 
-        // A merge of our own that a dead engine left unrecorded shows as
-        // "merged" too. That one is completed further down, not mistaken
-        // for the act of a person.
-        let merging = (1..=MAX_MERGE_ROUNDS).any(|round| {
-            matches!(
-                self.step_state(&format!("feedback.merge.{round}")),
-                Some(StepState::Intent)
-            )
-        });
-        if !merging && let Some(decided) = self.decided_outside(&branch)? {
+        if !self.deciding()
+            && let Some(decided) = self.decided_outside(&branch)?
+        {
             return Ok(decided);
         }
 
@@ -385,6 +393,7 @@ impl Run<'_> {
             // A round whose merge is on record or under way has had its
             // look at the change; looking again would only see the merge.
             if self.step_state(&merge_key).is_none()
+                && !self.deciding()
                 && let Some(decided) = self.decided_outside(branch)?
             {
                 return Ok(decided);
@@ -531,18 +540,25 @@ impl Run<'_> {
                 |run| {
                     let workspace = run.world.workspace;
                     workspace.ensure_tree(iter, &head)?;
-                    workspace.restore(iter)?;
-                    Ok(match workspace.take_in(iter, &moved, &sync_message)? {
-                        TakeIn::Conflict { paths } => json!({
-                            "result": "conflict",
-                            "paths": paths.iter().take(20).map(|path| clip(path, 200)).collect::<Vec<_>>(),
-                        }),
-                        TakeIn::UpToDate => json!({"result": "up_to_date", "head": head.as_str()}),
-                        TakeIn::Merged { commit } => {
-                            workspace.push(iter, &commit)?;
-                            json!({"result": "merged", "head": commit.as_str()})
+                    // The branch may be further than `head` already: an
+                    // engine that died in this step had taken the base in.
+                    let at = workspace.restore(iter)?;
+                    let (result, now) = match workspace.take_in(iter, &moved, &sync_message)? {
+                        TakeIn::Conflict { paths } => {
+                            return Ok(json!({
+                                "result": "conflict",
+                                "paths": paths
+                                    .iter()
+                                    .take(20)
+                                    .map(|path| clip(path, 200))
+                                    .collect::<Vec<_>>(),
+                            }));
                         }
-                    })
+                        TakeIn::UpToDate => ("up_to_date", at),
+                        TakeIn::Merged { commit } => ("merged", commit),
+                    };
+                    workspace.push(iter, &now)?;
+                    Ok(json!({"result": result, "head": now.as_str()}))
                 },
             )?;
             if synced["result"].as_str() == Some("conflict") {
@@ -603,7 +619,13 @@ impl Run<'_> {
         let secret = self
             .done("build.scan")
             .is_some_and(|scan| findings_text(scan).is_some());
-        if !secret && let Some(base) = self.done_oid("plan.tree", "base") {
+        // Work that reached a commit is on the branch already; what is in
+        // the tree beyond it was left by the gates.
+        let committed = self.done("build.commit").is_some();
+        if !secret
+            && !committed
+            && let Some(base) = self.done_oid("plan.tree", "base")
+        {
             let message = format!(
                 "Unfinished work of iteration {iter} (not merged)\n\n{}\n",
                 clip(&why, 300)

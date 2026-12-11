@@ -1,0 +1,212 @@
+//! The rules of the ledger, checked on every record as it is made.
+//!
+//! The state machine in `treadmill-core` refuses records that break these
+//! rules, so in a sense they are checked twice. That is the point: this
+//! checker is written from the list of invariants in the plan
+//! (docs/plan/09-testing.md), not from the state machine, and the two have
+//! to agree on every record of every simulated run.
+
+use treadmill_core::{CampaignState, CampaignStatus, Event, IterationOutcome, Phase};
+
+/// Follows the records of one campaign and panics on the first that breaks
+/// a rule.
+pub(crate) struct Checker {
+    breaker_threshold: u32,
+    open_iteration: Option<u64>,
+    open_phase: Option<Phase>,
+    /// Phases of the open iteration that are finished or skipped.
+    settled: [bool; 4],
+    last_iteration: u64,
+    /// How every finished iteration ended, in order.
+    pub(crate) outcomes: Vec<IterationOutcome>,
+    /// The attempt number of the open phase.
+    open_attempt: u32,
+    /// The highest attempt number any phase reached.
+    pub(crate) highest_attempt: u32,
+    /// Phases let go of on purpose.
+    pub(crate) suspensions: u64,
+    /// Phases taken over from an engine that died.
+    pub(crate) takeovers: u64,
+}
+
+fn index(phase: Phase) -> usize {
+    Phase::ALL
+        .iter()
+        .position(|other| *other == phase)
+        .unwrap_or(0)
+}
+
+impl Checker {
+    pub(crate) fn new(breaker_threshold: u32) -> Self {
+        Self {
+            breaker_threshold,
+            open_iteration: None,
+            open_phase: None,
+            settled: [false; 4],
+            last_iteration: 0,
+            outcomes: Vec::new(),
+            open_attempt: 0,
+            highest_attempt: 0,
+            suspensions: 0,
+            takeovers: 0,
+        }
+    }
+
+    /// Looks at an event that is about to be recorded. `before` is the
+    /// state it will be applied to.
+    pub(crate) fn observe(&mut self, before: &CampaignState, event: &Event) {
+        let active = matches!(before.status, CampaignStatus::Active);
+        let in_open_iteration = |iter: &u64| self.open_iteration == Some(*iter);
+        match event {
+            Event::IterationStarted { iter } => {
+                assert!(
+                    self.open_iteration.is_none(),
+                    "I5: iteration {iter} starts while iteration {:?} is open",
+                    self.open_iteration
+                );
+                assert_eq!(
+                    *iter,
+                    self.last_iteration + 1,
+                    "iterations are numbered without gaps"
+                );
+                assert!(
+                    active,
+                    "I12: iteration {iter} starts in a campaign that is {}",
+                    before.status.name()
+                );
+                assert!(
+                    self.breaker_threshold == 0
+                        || before.breaker.consecutive_failures < self.breaker_threshold
+                        || before.breaker.probation,
+                    "I10: iteration {iter} starts after {} failures in a row",
+                    before.breaker.consecutive_failures
+                );
+                assert!(
+                    before.wait.is_none(),
+                    "iteration {iter} starts while the campaign waits"
+                );
+                self.open_iteration = Some(*iter);
+                self.settled = [false; 4];
+            }
+            Event::PhaseStarted {
+                iter,
+                phase,
+                attempt,
+            } => {
+                assert!(
+                    in_open_iteration(iter),
+                    "{phase} starts outside its iteration"
+                );
+                assert!(
+                    self.open_phase.is_none(),
+                    "I4: {phase} starts while {:?} is open",
+                    self.open_phase
+                );
+                for other in Phase::ALL {
+                    let settled = self.settled[index(other)];
+                    if index(other) < index(*phase) {
+                        assert!(settled, "I3: {phase} starts before {other} has ended");
+                    } else {
+                        assert!(!settled, "I3: {phase} starts after {other} has ended");
+                    }
+                }
+                assert!(
+                    active,
+                    "I12: {phase} starts in a campaign that is {}",
+                    before.status.name()
+                );
+                assert!(
+                    before.wait.is_none(),
+                    "{phase} starts while the campaign waits"
+                );
+                self.open_phase = Some(*phase);
+                self.open_attempt = *attempt;
+                self.highest_attempt = self.highest_attempt.max(*attempt);
+            }
+            Event::PhaseResumed {
+                iter,
+                phase,
+                attempt,
+                ..
+            } => {
+                assert!(
+                    in_open_iteration(iter),
+                    "{phase} is taken up outside its iteration"
+                );
+                assert_eq!(
+                    self.open_phase,
+                    Some(*phase),
+                    "I4: {phase} is taken up, and it is not the open phase"
+                );
+                assert!(
+                    active,
+                    "I12: {phase} is taken up in a campaign that is {}",
+                    before.status.name()
+                );
+                assert!(
+                    before.wait.is_none(),
+                    "{phase} is taken up while the campaign waits"
+                );
+                // Taking up a phase the engine let go of is not a new
+                // attempt; taking over from an engine that died is.
+                if *attempt > self.open_attempt {
+                    self.takeovers += 1;
+                }
+                self.open_attempt = *attempt;
+                self.highest_attempt = self.highest_attempt.max(*attempt);
+            }
+            Event::PhaseSuspended { iter, phase, .. } => {
+                assert!(in_open_iteration(iter) && self.open_phase == Some(*phase));
+                self.suspensions += 1;
+            }
+            Event::PhaseFinished { iter, phase, .. } => {
+                assert!(
+                    in_open_iteration(iter),
+                    "{phase} ends outside its iteration"
+                );
+                assert_eq!(
+                    self.open_phase,
+                    Some(*phase),
+                    "I4: {phase} ends, and it is not the open phase"
+                );
+                self.open_phase = None;
+                self.settled[index(*phase)] = true;
+            }
+            Event::PhaseSkipped { iter, phase, .. } => {
+                assert!(in_open_iteration(iter) && self.open_phase.is_none());
+                assert!(
+                    !self.settled[index(*phase)],
+                    "{phase} is skipped after it ended"
+                );
+                self.settled[index(*phase)] = true;
+            }
+            Event::StepIntent { iter, key, .. }
+            | Event::StepDone { iter, key, .. }
+            | Event::StepFailed { iter, key, .. } => {
+                assert!(
+                    in_open_iteration(iter) && self.open_phase.is_some(),
+                    "the step {key} is recorded outside an open phase"
+                );
+                let phase = self.open_phase.map_or("", Phase::as_str);
+                assert!(
+                    key.starts_with(phase) && key[phase.len()..].starts_with('.'),
+                    "the step {key} is recorded in the {phase} phase"
+                );
+            }
+            Event::ChangeDisposed { iter, .. } => {
+                assert!(in_open_iteration(iter) && self.open_phase == Some(Phase::Feedback));
+            }
+            Event::IterationFinished { iter, outcome } => {
+                assert!(in_open_iteration(iter) && self.open_phase.is_none());
+                assert!(
+                    self.settled.iter().all(|settled| *settled),
+                    "iteration {iter} ends with a phase that never ended"
+                );
+                self.open_iteration = None;
+                self.last_iteration = *iter;
+                self.outcomes.push(*outcome);
+            }
+            _ => {}
+        }
+    }
+}

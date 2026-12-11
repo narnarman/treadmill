@@ -1,0 +1,308 @@
+//! What the simulated agents do. Each [`Act`] is one way an iteration can
+//! go, named after the one thing in it that is not as it should be.
+//!
+//! An agent here is a function of the iteration, the phase, the attempt and
+//! the working tree it finds. It writes file by file, and the world can die
+//! between any two files, as a real agent would be killed half way.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use treadmill_agent::{AgentError, AgentRequest, AgentStatus};
+use treadmill_core::{BacklogItem, Phase};
+use treadmill_engine::names;
+use treadmill_engine::ports::{Host, PortError, StopAction, StopRequest};
+
+use crate::world::{Sim, text};
+
+/// How an iteration goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Act {
+    /// Everything works.
+    Good,
+    /// The first plan cannot be read; the second can.
+    PlanFixedOnSecondTry,
+    /// No plan can ever be read.
+    PlanHopeless,
+    /// The planner writes code as well.
+    PlanTouchesCode,
+    /// The plan promises a file nobody writes.
+    PlanWantsTheImpossible,
+    /// The builder changes nothing.
+    BuildNothing,
+    /// The builder goes back and forth between two broken states.
+    BuildFlipFlop,
+    /// The builder breaks the build in a new way every time, and the gates
+    /// fail in the same way every time.
+    BuildAlwaysBroken,
+    /// The first attempt runs out of time half done; the second finishes.
+    BuildFixedOnSecondTry,
+    /// What is built passes the fast gate and fails the slow one.
+    BuildFailsExperiment,
+    /// The builder changes the continuous integration as well.
+    BuildTouchesProtected,
+    /// The builder deletes a test.
+    BuildDeletesTest,
+    /// The builder writes something shaped like a credential.
+    BuildLeaksSecret,
+    /// The builder's first call runs into a usage limit.
+    BuildLimitedOnce,
+    /// The builder cannot be started the first time.
+    BuildCannotStartOnce,
+    /// The builder's call kills the engine, every time.
+    BuildKillsEngine,
+    /// An operator asks for a pause while the builder is at work.
+    PausedDuringBuild,
+    /// An operator asks for a stop while the builder is at work.
+    StoppedDuringBuild,
+    /// Nobody writes a report.
+    FeedbackSilent,
+    /// The look back is cut short by a usage limit.
+    FeedbackLimited,
+    /// The look back changes the code, and the code still works.
+    FeedbackTouchesCode,
+    /// The look back breaks the code.
+    FeedbackBreaksCode,
+    /// The report contains something shaped like a credential.
+    FeedbackLeaksSecret,
+    /// Somebody else pushes to the base branch just before the merge.
+    BaseMoves,
+    /// Somebody else changes the same file on the base branch.
+    BaseConflicts,
+    /// A person holds the change.
+    Held,
+}
+
+impl Act {
+    /// Every act that leaves the engine alive and the operator out of it:
+    /// the ones a script can mix freely.
+    pub(crate) const ORDINARY: [Self; 22] = [
+        Self::Good,
+        Self::PlanFixedOnSecondTry,
+        Self::PlanHopeless,
+        Self::PlanTouchesCode,
+        Self::PlanWantsTheImpossible,
+        Self::BuildNothing,
+        Self::BuildFlipFlop,
+        Self::BuildAlwaysBroken,
+        Self::BuildFixedOnSecondTry,
+        Self::BuildFailsExperiment,
+        Self::BuildTouchesProtected,
+        Self::BuildDeletesTest,
+        Self::BuildLeaksSecret,
+        Self::BuildLimitedOnce,
+        Self::BuildCannotStartOnce,
+        Self::FeedbackSilent,
+        Self::FeedbackLimited,
+        Self::FeedbackTouchesCode,
+        Self::FeedbackBreaksCode,
+        Self::FeedbackLeaksSecret,
+        Self::BaseMoves,
+        Self::BaseConflicts,
+    ];
+}
+
+/// Text with the shape of an access token. It is put together here, so that
+/// no file of this repository contains one.
+pub(crate) fn token() -> String {
+    format!("{}{}", ["gh", "p_"].concat(), "a".repeat(36))
+}
+
+/// The file the builder writes for a backlog item.
+pub(crate) fn work_file(item: &str) -> String {
+    format!("src/{item}.txt")
+}
+
+fn item_text(id: &str, iter: u64) -> String {
+    format!(
+        "+++\nid = \"{id}\"\ntitle = \"The work of {id}\"\nkind = \"feature\"\nstatus = \"open\"\n\
+         source = \"ideation\"\ncreated_iter = {iter}\n+++\n\nDo the work of {id}.\n"
+    )
+}
+
+/// Does what the agent of the phase does in this act. Returns how the call
+/// ended.
+pub(crate) fn work(
+    sim: &Sim,
+    act: Act,
+    request: &AgentRequest<'_>,
+) -> Result<AgentStatus, AgentError> {
+    let result = match request.phase {
+        Phase::Plan => plan(sim, act, request),
+        Phase::Build => build(sim, act, request),
+        Phase::Feedback => feedback(sim, act, request),
+        Phase::Experiment => panic!("the experiment phase calls no agent"),
+    };
+    result.map_err(|error| AgentError::InvalidRequest(error.message))
+}
+
+fn plan(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, PortError> {
+    let iter = request.iter;
+    let write = |path: &str, content: &str| sim.write_in_tree(iter, path, content.as_bytes());
+    let files = sim
+        .tree(iter)
+        .ok_or_else(|| PortError::new("the planner found no working tree"))?;
+
+    write(
+        &names::plan_doc(iter),
+        &format!("# Plan of iteration {iter}\n\nOne small step.\n"),
+    )?;
+    if act == Act::PlanHopeless || (act == Act::PlanFixedOnSecondTry && request.attempt == 1) {
+        write(&names::plan_file(iter), "{ this is not a plan")?;
+        return Ok(AgentStatus::Completed);
+    }
+
+    // The first item of the backlog that is still open, or a new one.
+    let backlog = format!("{}/", names::BACKLOG_DIR);
+    let open = files
+        .iter()
+        .filter(|(path, _)| path.starts_with(&backlog) && path.ends_with(".md"))
+        .find_map(|(_, blob)| {
+            let text = String::from_utf8_lossy(&blob.bytes);
+            let (item, _) = BacklogItem::parse(&text).ok()?;
+            item.status.is_selectable().then_some(item.id)
+        });
+    let id = match open {
+        Some(id) => id,
+        None => {
+            let id = format!("task-{iter:06}");
+            write(&format!("{backlog}{id}.md"), &item_text(&id, iter))?;
+            id
+        }
+    };
+
+    let mut acceptance = vec![
+        json!({"text": "the fast gate passes", "gate": "build"}),
+        json!({"text": "the work is there", "file": work_file(&id)}),
+    ];
+    if act == Act::PlanWantsTheImpossible {
+        acceptance.push(json!({"text": "a manual exists", "file": "docs/never-written.md"}));
+    }
+    let plan = json!({
+        "item": id,
+        "title": format!("Do the work of {id}"),
+        "kind": "feature",
+        "rationale": format!("The backlog asks for {id}."),
+        "acceptance": acceptance,
+        "scope": [work_file(&id)],
+        "risk": "low",
+    });
+    write(&names::plan_file(iter), &format!("{plan:#}\n"))?;
+    if act == Act::PlanTouchesCode {
+        write("src/sneaked-in.txt", "written while planning\n")?;
+    }
+    Ok(AgentStatus::Completed)
+}
+
+/// The item the accepted plan in the working tree is about.
+fn planned_item(sim: &Sim, iter: u64) -> Result<String, PortError> {
+    let files = sim
+        .tree(iter)
+        .ok_or_else(|| PortError::new("the agent found no working tree"))?;
+    let plan = text(&files, &names::plan_file(iter))
+        .ok_or_else(|| PortError::new("the agent found no plan"))?;
+    let plan: Value = serde_json::from_str(&plan)
+        .map_err(|error| PortError::new(format!("the agent cannot read the plan: {error}")))?;
+    Ok(plan["item"].as_str().unwrap_or("nothing").to_owned())
+}
+
+fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, PortError> {
+    let iter = request.iter;
+    let write = |path: &str, content: &str| sim.write_in_tree(iter, path, content.as_bytes());
+    let first_time = |what: &'static str| sim.inner.borrow_mut().happened.insert((iter, what));
+    let ask = |action: StopAction| {
+        if first_time("operator asked") {
+            sim.inner.borrow_mut().stop = Some(StopRequest {
+                action,
+                reason: "an operator wants a word".to_owned(),
+            });
+        }
+    };
+    let id = planned_item(sim, iter)?;
+    let path = work_file(&id);
+    let good = format!("the work of {id}, done in iteration {iter}\n");
+
+    match act {
+        Act::BuildNothing => {}
+        Act::BuildFlipFlop => write(
+            &path,
+            if request.attempt % 2 == 1 {
+                "BROKEN one way\n"
+            } else {
+                "BROKEN the other way\n"
+            },
+        )?,
+        Act::BuildAlwaysBroken => write(&path, &format!("BROKEN, try {}\n", request.attempt))?,
+        Act::BuildFixedOnSecondTry if request.attempt == 1 => {
+            write(&path, "BROKEN, half done\n")?;
+            return Ok(AgentStatus::TimedOut);
+        }
+        Act::BuildFailsExperiment => write(&path, &format!("{good}FAILS_TEST\n"))?,
+        Act::BuildTouchesProtected => {
+            write(&path, &good)?;
+            write(".github/workflows/ci.yml", "on: push\n")?;
+        }
+        Act::BuildDeletesTest => {
+            write(&path, &good)?;
+            sim.remove_in_tree(iter, "tests/base_test.txt")?;
+        }
+        Act::BuildLeaksSecret => {
+            write(&path, &good)?;
+            write("src/settings.txt", &format!("token = {}\n", token()))?;
+        }
+        Act::BuildLimitedOnce if first_time("limited") => {
+            return Ok(AgentStatus::RateLimited {
+                until: sim.now().checked_add(Duration::from_secs(600)),
+            });
+        }
+        Act::BuildCannotStartOnce if first_time("could not start") => {
+            return Err(PortError::new("the agent program could not be started"));
+        }
+        Act::BuildKillsEngine => {
+            write(&path, "half a line")?;
+            sim.faults.die_at(1);
+            write(&path, &good)?;
+        }
+        Act::PausedDuringBuild => {
+            write(&path, &good)?;
+            ask(StopAction::Pause);
+        }
+        Act::StoppedDuringBuild => {
+            write(&path, &good)?;
+            ask(StopAction::Stop);
+        }
+        _ => write(&path, &good)?,
+    }
+    Ok(AgentStatus::Completed)
+}
+
+fn feedback(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, PortError> {
+    let iter = request.iter;
+    let write = |path: &str, content: &str| sim.write_in_tree(iter, path, content.as_bytes());
+    let report = format!("# Report on iteration {iter}\n\nIt went as planned.\n");
+    let work = work_file(&planned_item(sim, iter)?);
+    match act {
+        Act::FeedbackSilent => {}
+        Act::FeedbackLimited => return Ok(AgentStatus::RateLimited { until: None }),
+        Act::FeedbackTouchesCode => {
+            write(&names::report_file(iter), &report)?;
+            let files = sim.tree(iter).unwrap_or_default();
+            let before = text(&files, &work).unwrap_or_default();
+            if !before.ends_with("polished\n") {
+                write(&work, &format!("{before}polished\n"))?;
+            }
+        }
+        Act::FeedbackBreaksCode => {
+            write(&names::report_file(iter), &report)?;
+            write(&work, "BROKEN by the look back\n")?;
+        }
+        Act::FeedbackLeaksSecret => {
+            write(
+                &names::report_file(iter),
+                &format!("{report}\nThe token was {}.\n", token()),
+            )?;
+        }
+        _ => write(&names::report_file(iter), &report)?,
+    }
+    Ok(AgentStatus::Completed)
+}

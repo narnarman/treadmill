@@ -370,6 +370,10 @@ impl Workspace for GitWorkspace {
         Self::git(self.git.head(&dir))
     }
 
+    fn reset_to(&self, iter: u64, tree: &Oid) -> Result<(), PortError> {
+        Self::git(self.git.restore_snapshot(&self.tree_dir(iter), tree))
+    }
+
     fn head(&self, iter: u64) -> Result<Option<Oid>, PortError> {
         Self::git(self.git.branch_head(&self.repo, &names::branch(iter)))
     }

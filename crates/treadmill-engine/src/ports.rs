@@ -328,6 +328,15 @@ pub trait Workspace {
     /// Returns an error when the tree cannot be restored.
     fn restore(&self, iter: u64) -> Result<Oid, PortError>;
 
+    /// Makes the working tree hold exactly the content `tree`, an id that
+    /// [`snapshot`](Self::snapshot) returned earlier, apart from files the
+    /// repository ignores. The branch is not touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree cannot be put back.
+    fn reset_to(&self, iter: u64, tree: &Oid) -> Result<(), PortError>;
+
     /// The head of the iteration's branch here, or `None` when there is no
     /// such branch.
     ///
