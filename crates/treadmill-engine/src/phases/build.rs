@@ -1,0 +1,280 @@
+//! BUILD: the plan is carried out until the fast gates pass, and the result
+//! is proposed as a change.
+//!
+//! ```text
+//! build.start      the tree the loop starts from, for the no-progress rules
+//! build.agent.<n>  the builder is called
+//! build.check.<n>  the build-stage gates judge what the call left
+//!                  ... until a check passes, the attempts are used up, or
+//!                  the attempts stop getting anywhere
+//! build.commit     everything in the tree becomes one commit
+//! build.scan       the commit is searched for credentials
+//! build.push       the branch goes to the remote
+//! build.change     the branch is proposed as a draft change
+//! ```
+//!
+//! Nothing reaches the remote before the scan, and what is pushed is the
+//! commit that was scanned, by its id.
+
+use serde_json::{Value, json};
+use treadmill_core::{
+    Attempt, FailureKind, Fingerprint, GateConfig, Phase, PhaseOutcome, Stage, Tracker,
+};
+use treadmill_forge::ChangeSpec;
+use treadmill_git::Oid;
+
+use super::{Accepted, findings_text};
+use crate::names;
+use crate::report::{failure_excerpt, gate_lines, section};
+use crate::run::{Flow, Run, clip};
+
+/// The text of a commit message for the work of an iteration.
+fn commit_message(iter: u64, campaign: &str, accepted: &Accepted) -> String {
+    format!(
+        "{}\n\n{}\n\nIteration: {iter}\nItem: {}\nCampaign: {campaign}\n",
+        accepted.plan.title,
+        accepted.plan.rationale.trim(),
+        accepted.plan.item
+    )
+}
+
+fn tree_fingerprint(tree: &str) -> Fingerprint {
+    Fingerprint::of(&["tree", tree])
+}
+
+impl Run<'_> {
+    pub(crate) fn build(&mut self, iter: u64) -> Result<PhaseOutcome, Flow> {
+        let accepted = self.accepted_plan()?;
+        let base = self.base()?;
+
+        let campaign = self.loaded()?.campaign.clone();
+        if self.done("build.commit").is_none() {
+            let start = self.step(iter, "build.start", json!({}), |run| {
+                let workspace = run.world.workspace;
+                // A tree that was lost with its disk comes back from the
+                // branch, without the plan; the checks below then say so.
+                workspace.ensure_tree(iter, &base)?;
+                let tree = workspace.snapshot(iter)?;
+                Ok(json!({"tree": tree.as_str()}))
+            })?;
+            let start = start["tree"].as_str().unwrap_or_default().to_owned();
+            let tree = self.build_until_it_passes(iter, &accepted, &start)?;
+
+            // What is committed is the tree the check looked at before the
+            // gates ran, not whatever the gates left lying around since.
+            let message = commit_message(iter, &campaign, &accepted);
+            self.step(
+                iter,
+                "build.commit",
+                json!({"tree": tree.as_str()}),
+                |run| {
+                    let commit = run.world.workspace.commit_tree(iter, &tree, &message)?;
+                    Ok(json!({"commit": commit.as_str()}))
+                },
+            )?;
+        }
+        let Some(commit) = self.done_oid("build.commit", "commit") else {
+            return Err(Flow::failed(
+                FailureKind::Internal,
+                "the commit step has no commit on record",
+            ));
+        };
+
+        let scan = self.step(
+            iter,
+            "build.scan",
+            json!({"commit": commit.as_str()}),
+            |run| run.scan(&base, &commit),
+        )?;
+        if let Some(found) = findings_text(&scan) {
+            return Err(Flow::failed(
+                FailureKind::SecretFound,
+                format!("{found}; nothing was pushed"),
+            ));
+        }
+
+        self.step(
+            iter,
+            "build.push",
+            json!({"commit": commit.as_str()}),
+            |run| {
+                run.world.workspace.push(iter, &commit)?;
+                Ok(json!({"commit": commit.as_str()}))
+            },
+        )?;
+
+        let base_branch = self.loaded()?.config.campaign.base_branch.clone();
+        let spec = ChangeSpec {
+            head: names::branch(iter),
+            base: base_branch,
+            title: accepted.plan.title.clone(),
+            body: format!(
+                "{}\n\nIteration {iter} of the campaign `{campaign}`, backlog item `{}`.\n\
+                 The plan is in `{}`.\n",
+                accepted.plan.rationale.trim(),
+                accepted.plan.item,
+                names::plan_doc(iter)
+            ),
+            draft: true,
+        };
+        self.step(iter, "build.change", json!({"head": spec.head}), |run| {
+            let change = run.world.forge.open_change(&spec)?;
+            Ok(json!({"id": change.id.as_str(), "url": change.url}))
+        })?;
+        Ok(PhaseOutcome::Passed)
+    }
+
+    /// The attempt loop. Returns the tree of the check that passed; every
+    /// other way out is the end of the phase.
+    fn build_until_it_passes(
+        &mut self,
+        iter: u64,
+        accepted: &Accepted,
+        start: &str,
+    ) -> Result<Oid, Flow> {
+        let config = &self.loaded()?.config;
+        let attempts = config.max_agent_attempts;
+        let gates: Vec<GateConfig> = config.gates_for(Stage::Build).cloned().collect();
+        // The tracker is rebuilt from the recorded checks, so an engine
+        // that takes over counts as the dead one did.
+        let mut tracker = Tracker::new(config.no_progress, tree_fingerprint(start));
+        let mut last: Option<Value> = None;
+
+        for attempt in 1..=attempts {
+            let agent_key = format!("build.agent.{attempt}");
+            let check_key = format!("build.check.{attempt}");
+            if self.done(&check_key).is_none() {
+                if self.done(&agent_key).is_none() {
+                    self.require_budget(Phase::Build)?;
+                    let mut values = self.values(iter, attempt)?;
+                    values.plan = accepted.text.trim().to_owned();
+                    values.problems = section(
+                        "What was wrong after the previous attempt",
+                        last.as_ref()
+                            .and_then(|check| check["summary"].as_str())
+                            .unwrap_or_default(),
+                    );
+                    let prompt = self.render(Phase::Build, &values)?;
+                    self.step(iter, &agent_key, json!({"attempt": attempt}), |run| {
+                        run.call_agent(iter, Phase::Build, attempt, &agent_key, &prompt)
+                    })?;
+                }
+                self.step(iter, &check_key, json!({"attempt": attempt}), |run| {
+                    run.check_build(iter, attempt, accepted, start, &gates)
+                })?;
+            }
+            let Some(check) = self.done(&check_key).cloned() else {
+                return Err(Flow::failed(
+                    FailureKind::Internal,
+                    format!("the step {check_key} left no result"),
+                ));
+            };
+
+            let passed = check["verdict"].as_str() == Some("pass");
+            let stall = tracker.observe(&Attempt {
+                tree: tree_fingerprint(check["tree"].as_str().unwrap_or_default()),
+                failure: if passed {
+                    None
+                } else {
+                    Some(
+                        check["failure"]
+                            .as_str()
+                            .and_then(|text| text.parse().ok())
+                            .unwrap_or_else(|| Fingerprint::of(&["unknown failure"])),
+                    )
+                },
+            });
+            if passed {
+                return check["tree"]
+                    .as_str()
+                    .and_then(|tree| tree.parse().ok())
+                    .ok_or_else(|| {
+                        Flow::failed(
+                            FailureKind::Internal,
+                            format!("the step {check_key} has no tree on record"),
+                        )
+                    });
+            }
+            if let Some(stall) = stall {
+                return Err(Flow::failed(
+                    FailureKind::NoProgress,
+                    format!("after {attempt} attempts: {stall}"),
+                ));
+            }
+            last = Some(check);
+        }
+
+        let empty = last
+            .as_ref()
+            .is_some_and(|check| check["verdict"].as_str() == Some("empty"));
+        Err(if empty {
+            Flow::failed(
+                FailureKind::NoProgress,
+                format!("{attempts} attempts, and the last one changed nothing"),
+            )
+        } else {
+            Flow::failed(
+                FailureKind::GateFailed,
+                format!(
+                    "the build gates did not pass in {attempts} attempts; last: {}",
+                    last.as_ref()
+                        .and_then(|check| check["gates"].as_str())
+                        .unwrap_or("nothing on record")
+                        .replace('\n', "; ")
+                ),
+            )
+        })
+    }
+
+    /// Judges what one call of the builder left. The action of a check
+    /// step.
+    fn check_build(
+        &mut self,
+        iter: u64,
+        attempt: u32,
+        accepted: &Accepted,
+        start: &str,
+        gates: &[GateConfig],
+    ) -> Result<Value, Flow> {
+        let workspace = self.world.workspace;
+        // The plan stays what was accepted, whatever the builder did to
+        // the file.
+        workspace.write(iter, &names::plan_file(iter), accepted.text.as_bytes())?;
+        let tree = workspace.snapshot(iter)?;
+        if tree.as_str() == start {
+            // Nothing was built. The gates would pass on what the base
+            // branch already has, and that is not a result.
+            return Ok(json!({
+                "tree": tree.as_str(),
+                "verdict": "empty",
+                "failure": Fingerprint::of(&["empty"]).to_string(),
+                "gates": "nothing was changed",
+                "summary": "The attempt changed nothing: the working tree is exactly as the \
+                            plan left it. Carry out the plan.",
+            }));
+        }
+        let part = format!("build/check.{attempt}");
+        let source = format!("build.check.{attempt}");
+        let report = self.run_gates(iter, Phase::Build, &part, gates, false, &source)?;
+        let passed = report.verdict.passed();
+        let lines = gate_lines(&report);
+        let summary = if passed {
+            String::new()
+        } else {
+            clip(
+                &format!(
+                    "The gates did not pass:\n\n{lines}\n\n{}",
+                    failure_excerpt(&report, 3000)
+                ),
+                4000,
+            )
+        };
+        Ok(json!({
+            "tree": tree.as_str(),
+            "verdict": if passed { "pass" } else { "fail" },
+            "failure": report.failure.map(|failure| failure.to_string()),
+            "gates": clip(&lines, 1000),
+            "summary": summary,
+        }))
+    }
+}
