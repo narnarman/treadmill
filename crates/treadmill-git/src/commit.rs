@@ -105,6 +105,54 @@ impl Git {
         })
     }
 
+    /// Commits the content `tree`, an id that [`stage_all`](Self::stage_all)
+    /// returned earlier, on the branch of the working tree. Files that were
+    /// written to the working tree since then are not part of the commit.
+    ///
+    /// This is how what was judged becomes what is committed: the gates run
+    /// between the look at the tree and the commit, and whatever they leave
+    /// lying around stays out. Afterwards the working tree may differ from
+    /// its commit; [`restore_worktree`](Self::restore_worktree) makes them
+    /// equal.
+    ///
+    /// Safe to repeat: when the branch already ends in a commit with this
+    /// content, that commit is returned with `created: false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the repository does not have the tree, the
+    /// message is empty, or git fails.
+    pub fn commit_snapshot(
+        &self,
+        worktree: &Path,
+        tree: &Oid,
+        message: &str,
+    ) -> Result<Committed, Error> {
+        let head = self.head(worktree)?;
+        if *tree == self.tree_of(worktree, &head)? {
+            return Ok(Committed {
+                commit: head,
+                created: false,
+            });
+        }
+        // The index becomes exactly the tree; the files are left alone.
+        self.run_ok(worktree, &["read-tree", tree.as_str()], Reach::Local)?;
+        let file = self.message_file(message)?;
+        let args: [&OsStr; 6] = [
+            "commit".as_ref(),
+            "--quiet".as_ref(),
+            "--no-verify".as_ref(),
+            "--cleanup=verbatim".as_ref(),
+            "-F".as_ref(),
+            file.0.as_os_str(),
+        ];
+        self.run_ok(worktree, &args, Reach::Local)?;
+        Ok(Committed {
+            commit: self.head(worktree)?,
+            created: true,
+        })
+    }
+
     /// Makes the working tree hold exactly what its last commit holds:
     /// changed files are put back, and files git does not track are removed.
     /// Files that `.gitignore` excludes stay, so build caches survive.

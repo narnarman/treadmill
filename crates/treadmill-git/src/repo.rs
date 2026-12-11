@@ -319,8 +319,10 @@ impl Git {
         self.optional_oid(repo, &["merge-base", one.as_str(), other.as_str()])
     }
 
-    /// The content of a file as it is in a commit, or `None` when the commit
-    /// has no file at that path.
+    /// The content of a file as it is in a commit or a tree, or `None` when
+    /// there is no file at that path. A directory is not a file, and neither
+    /// is the commit of another repository. For a symbolic link the content
+    /// is the path it points to.
     ///
     /// This is how the engine reads its own configuration and the mission:
     /// from the base branch, never from a working tree that an agent has
@@ -328,7 +330,7 @@ impl Git {
     ///
     /// # Errors
     ///
-    /// Returns an error when the path names a directory or git fails.
+    /// Returns an error when git fails.
     pub fn read_file(
         &self,
         repo: &Path,
@@ -340,6 +342,12 @@ impl Git {
         else {
             return Ok(None);
         };
+        // A directory is a tree, and the commit of another repository is
+        // an object this repository does not have.
+        let kind = self.run(repo, &["cat-file", "-t", blob.as_str()], Reach::Local)?;
+        if kind.code != 0 || kind.text() != "blob" {
+            return Ok(None);
+        }
         let output = self.run_ok(repo, &["cat-file", "blob", blob.as_str()], Reach::Local)?;
         Ok(Some(output.stdout))
     }

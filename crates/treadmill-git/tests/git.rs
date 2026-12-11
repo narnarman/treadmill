@@ -207,6 +207,67 @@ fn a_restored_tree_holds_its_commit_and_keeps_what_is_ignored() {
 }
 
 #[test]
+fn a_snapshot_is_committed_without_what_was_written_after_it() {
+    let fixture = Fixture::new();
+    let (tree, base) = fixture.worktree();
+    write(&tree, "src/lib.rs", "pub fn one() {}\n");
+    let snapshot = fixture.git.stage_all(&tree).unwrap();
+
+    // A gate runs and leaves files behind, and changes one.
+    write(&tree, "coverage.xml", "<coverage/>\n");
+    write(
+        &tree,
+        "src/lib.rs",
+        "pub fn one() {} // touched by a gate\n",
+    );
+
+    let committed = fixture
+        .git
+        .commit_snapshot(&tree, &snapshot, "Add one\n")
+        .unwrap();
+    assert!(committed.created);
+    assert_eq!(
+        fixture.git.tree_of(&tree, &committed.commit).unwrap(),
+        snapshot
+    );
+    let repo = fixture.repo();
+    assert_eq!(
+        fixture
+            .git
+            .read_file(&repo, &committed.commit, "src/lib.rs")
+            .unwrap()
+            .as_deref(),
+        Some(&b"pub fn one() {}\n"[..])
+    );
+    assert_eq!(
+        fixture
+            .git
+            .read_file(&repo, &committed.commit, "coverage.xml")
+            .unwrap(),
+        None
+    );
+    assert!(
+        fixture
+            .git
+            .is_ancestor(&repo, &base, &committed.commit)
+            .unwrap()
+    );
+
+    // Again: nothing new, the same commit.
+    let again = fixture
+        .git
+        .commit_snapshot(&tree, &snapshot, "Add one\n")
+        .unwrap();
+    assert_eq!(again.commit, committed.commit);
+    assert!(!again.created);
+
+    // The tree is brought in line with the commit on request.
+    fixture.git.restore_worktree(&tree).unwrap();
+    assert!(!tree.join("coverage.xml").exists());
+    assert_eq!(fixture.git.stage_all(&tree).unwrap(), snapshot);
+}
+
+#[test]
 fn a_remote_directory_is_described_without_being_touched() {
     let fixture = Fixture::new();
 
@@ -1115,7 +1176,20 @@ fn a_file_is_read_from_a_commit_not_from_a_working_tree() {
     // A directory is not a file.
     write(&tree, "dir/file", "x\n");
     let with_dir = fixture.git.commit_all(&tree, "Dir\n").unwrap().commit;
-    assert!(fixture.git.read_file(&repo, &with_dir, "dir").is_err());
+    assert_eq!(
+        fixture.git.read_file(&repo, &with_dir, "dir").unwrap(),
+        None
+    );
+    // A tree can be asked as well as a commit.
+    let tree_id = fixture.git.tree_of(&repo, &with_dir).unwrap();
+    assert_eq!(
+        fixture
+            .git
+            .read_file(&repo, &tree_id, "dir/file")
+            .unwrap()
+            .as_deref(),
+        Some(&b"x\n"[..])
+    );
     assert_eq!(
         fixture
             .git
