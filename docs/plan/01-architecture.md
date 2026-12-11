@@ -1,0 +1,232 @@
+# 01. 아키텍처
+
+## 1. 전체 그림
+
+```
+          사람                          포지 (GitHub 등)
+            │ 임무, 정책, 정지             ▲   │ PR 상태, CI 결과
+            ▼                             │   ▼
+┌──────────────────────────────── treadmill ────────────────────────────────┐
+│  CLI / 데몬                                                               │
+│     │                                                                     │
+│     ▼                                                                     │
+│  엔진(틱 실행기) ──────────────┬──────────────┬──────────────┐            │
+│     │ 결정 요청                │              │              │            │
+│     ▼                          ▼              ▼              ▼            │
+│  코어(순수)                 원장           프로세스 감독    Git / 포지     │
+│  상태 투영, 전이 결정,      저널, 락,       타임아웃,       워크트리,      │
+│  예산, 무진전, 정책         스냅샷          그룹 종료       브랜치, PR     │
+│                                               │                           │
+└───────────────────────────────────────────────┼───────────────────────────┘
+                                                ▼
+                                   샌드박스 안의 자식 프로세스
+                                   에이전트 CLI, 게이트, 실험
+                                                │
+                                                ▼
+                                   LLM (로컬 서버 또는 클라우드 API)
+```
+
+엔진은 얇은 지휘자다. 판단은 코어의 순수 함수가 하고, 엔진은 그 결정을 실행하고 결과를 원장에 적는다.
+
+## 2. 층 구조
+
+| 층 | 수명 | 한도 | 담당 |
+|---|---|---|---|
+| L0 캠페인 | 무한 | 없음(사람, 차단기만 세움) | 코어의 캠페인 상태 |
+| L1 이터레이션 | 유한 | 이터레이션 예산 | 코어 전이 결정 |
+| L2 단계와 시도 루프 | 유한 | 단계 예산, 시도 상한, 무진전 탐지 | 엔진의 단계 러너 |
+| L3 프로세스 | 유한 | 타임아웃, 유휴 감시, 자원 상한 | 프로세스 감독 |
+
+아래 층의 한도는 항상 위 층의 남은 예산 안으로 잘린다. 예를 들어 이터레이션 예산이 7분 남았으면 타임아웃 20분짜리 게이트도 7분으로 실행한다.
+
+## 3. 크레이트 구조
+
+Cargo 워크스페이스로 구성한다. 경계는 입출력의 종류로 나눈다.
+
+| 크레이트 | 책임 | 입출력 | 도입 |
+|---|---|---|---|
+| `treadmill-core` | 도메인 타입, 이벤트, 상태 투영, 전이 결정, 예산, 무진전 탐지, 머지 정책 판정 | 없음(순수) | M0, M1 |
+| `treadmill-ledger` | 저널 추가와 재생, 해시 체인, 찢긴 꼬리 복구, 락, 원자적 파일 쓰기 | 파일 | M0 |
+| `treadmill-proc` | 자식 프로세스 감독: 타임아웃, 유휴 감시, 출력 상한, 프로세스 그룹 종료, 샌드박스 래핑 | 프로세스 | M1 |
+| `treadmill-git` | git CLI 래퍼: 워크트리, 브랜치, 커밋, 푸시, 트리 해시 | 프로세스 | M2 |
+| `treadmill-forge` | `Forge` 트레이트와 구현(`local`, `github`) | 네트워크 | M2, M3 |
+| `treadmill-agent` | `Executor` 트레이트와 구현(`command`, `openai-compat`), 프롬프트 렌더링 | 프로세스, 네트워크 | M2, M5 |
+| `treadmill-engine` | 틱 실행, 단계 러너, 스텝 대사, 하트비트, 알림 | 위 전부 조합 | M2, M4 |
+| `treadmill-cli` | 바이너리 `treadmill`. 인자 해석과 출력 | 터미널 | M0 |
+
+의존 방향은 한쪽으로만 흐른다.
+
+```
+cli → engine → { core, ledger, proc, git, forge, agent }
+그 외 크레이트는 서로 의존하지 않는다.
+```
+
+`core`는 `std` 외에 직렬화 라이브러리만 쓴다. 시계와 난수도 인자로 받는다. 그래야 결정론 시뮬레이션이 가능하다([09 테스트 전략](09-testing.md)).
+
+`ledger`는 `core`를 모른다. 저널은 `(종류 문자열, JSON 데이터)` 쌍을 내용에 상관없이 저장한다. 이벤트 타입과 저널 레코드 사이의 변환은 엔진과 CLI가 맡는다. 그래서 이벤트 종류가 늘어도 저널 코드는 바뀌지 않는다.
+
+### 왜 이렇게 나누는가
+
+- `core`가 순수하면 상태 기계 전체를 속성 테스트와 시뮬레이션으로 덮을 수 있다. 무한 루프 엔진의 버그는 대부분 전이 규칙에서 나온다.
+- `ledger`, `proc`은 엔진과 무관하게 쓸모 있는 부품이다. 독립 크레이트로 두면 테스트가 작아진다.
+- `forge`, `agent`는 트레이트 뒤에 숨긴다. 가짜 구현으로 엔진을 네트워크 없이 끝까지 돌릴 수 있다.
+
+## 4. 핵심 타입 (요약)
+
+```rust
+// treadmill-core
+pub enum Phase { Plan, Build, Experiment, Feedback }
+
+pub enum Event {                      // 원장에 기록되는 것의 전부
+    CampaignCreated { .. },
+    CampaignPaused { reason }, CampaignResumed, CampaignHalted { reason },
+    IterationStarted { iter, item },
+    PhaseStarted { iter, phase, attempt },
+    PhaseResumed { iter, phase, attempt, cause },
+    PhaseFinished { iter, phase, outcome },
+    PhaseSkipped { iter, phase, reason },
+    StepIntent { key, .. }, StepDone { key, .. }, StepFailed { key, .. },
+    BudgetCharged { .. },
+    WaitSet { until, reason }, WaitCleared,
+    IterationFinished { iter, outcome },
+    BreakerTripped { .. }, BreakerReset,
+    ..
+}
+
+pub struct CampaignState { .. }       // 이벤트를 차례로 적용한 결과
+impl CampaignState {
+    pub fn apply(&mut self, e: &Event) -> Result<(), InvalidTransition>;
+}
+
+pub enum Action {                     // 엔진이 다음에 할 일
+    StartIteration, StartPhase(Phase), ResumePhase(Phase),
+    Wait { until, reason }, Idle { reason }, ..
+}
+pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action;
+```
+
+```rust
+// treadmill-agent
+#[async_trait]
+pub trait Executor {
+    async fn run(&self, req: AgentRequest) -> Result<AgentOutcome, ExecError>;
+}
+
+// treadmill-forge
+#[async_trait]
+pub trait Forge {
+    async fn find_change(&self, head: &BranchName) -> Result<Option<Change>>;
+    async fn open_change(&self, spec: &ChangeSpec) -> Result<Change>;
+    async fn checks(&self, change: &ChangeId) -> Result<CheckSummary>;
+    async fn merge(&self, change: &ChangeId, method: MergeMethod) -> Result<MergeResult>;
+    async fn close(&self, change: &ChangeId, reason: &str) -> Result<()>;
+    async fn upsert_comment(&self, change: &ChangeId, marker: &str, body: &str) -> Result<()>;
+    async fn control_signals(&self) -> Result<ControlSignals>;   // 정지 라벨 등
+}
+```
+
+정확한 정의는 구현 PR에서 확정한다. 이 문서는 책임 범위만 고정한다.
+
+## 5. 한 이터레이션의 데이터 흐름
+
+```
+[PLAN]
+  엔진: 백로그와 최근 결과를 모아 프롬프트 렌더링
+  실행기: 에이전트가 계획 파일 작성 (plan.md, plan.json)
+  엔진: 계획 구조 검증(작업 항목, 수용 기준, 예상 변경 범위)
+[BUILD]
+  엔진: 워크트리와 브랜치 준비
+  반복(유한):
+    실행기: 에이전트가 워크트리에서 작업
+    엔진: 빠른 게이트 실행 → 실패 요약을 다음 시도 프롬프트에 넣음
+    엔진: 무진전·예산 확인
+  엔진: 커밋, 푸시, PR 생성(초안)
+[EXPERIMENT]
+  엔진: 전체 게이트와 실험 명령 실행(필요하면 병렬), 지표 수집
+  엔진: 기준선과 비교해 판정(verdict) 기록
+[FEEDBACK]
+  엔진: 머지 정책 평가 → 병합, 사람 호출, 또는 닫기
+  실행기: 에이전트가 보고서와 백로그·교훈 갱신안 작성
+  엔진: 병합 후 base 검증, 기준선 갱신, 뒷정리
+```
+
+에이전트가 엔진에 결과를 전달하는 통로는 **파일**뿐이다. 엔진은 에이전트의 채팅 출력을 판정에 쓰지 않는다.
+
+## 6. 대상 레포 배치
+
+엔진이 관리하는 레포(작업 대상)에는 다음이 놓인다.
+
+```
+treadmill.toml                 # 캠페인 설정. 보호 경로.
+.treadmill/
+  MISSION.md                   # 임무와 제약. 사람 소유. 보호 경로.
+  LEARNINGS.md                 # 누적 교훈. 에이전트가 PR로 갱신.
+  backlog/
+    0012-dice-roller.md        # 작업 항목 하나당 파일 하나(병렬 충돌 최소화)
+  iterations/
+    000007-dice-roller/
+      plan.md  plan.json       # 기획 산출물
+      experiment.md  metrics.json
+      report.md                # 피드백 산출물
+  prompts/                     # 프롬프트 재정의(선택). 보호 경로.
+  oracle/                      # 판정에 쓰는 스크립트와 기준 데이터. 보호 경로.
+```
+
+이터레이션 문서는 그 이터레이션의 PR에 함께 들어간다. 그래서 병합 이력만 봐도 무엇을 왜 했는지 읽을 수 있다.
+
+## 7. 상태 디렉터리 배치
+
+원장과 실행 중 산출물은 작업 트리 밖에 둔다. 기본 위치는 `$XDG_STATE_HOME/treadmill/<캠페인 ID>/`이고, 시스템 서비스로 돌릴 때는 `/var/lib/treadmill/<캠페인>/`이다.
+
+```
+ledger/
+  journal-00000000000000000001.jsonl   # 세그먼트. 이름은 첫 순번.
+  state.json                           # 상태 투영. 사람과 도구가 읽기 위한 사본.
+  torn-00000000000000000042.bin        # 잘라 낸 미완성 기록의 보관본(있을 때만)
+lock                                   # 실행 락(flock 대상)
+heartbeat.json                         # 생존 신호
+control/                               # 정지, 일시정지 요청
+runs/i000007/build/a02/                # 프로세스별 stdout, stderr, 사용량
+worktrees/i000007/                     # git 워크트리
+```
+
+상태 디렉터리는 로컬 파일 시스템이어야 한다. NFS에서는 `flock`과 `fsync`의 보장이 약하다.
+
+## 8. 동시성 모델
+
+- 런타임은 `tokio` 다중 스레드다. 자식 프로세스 감독, LLM 스트리밍, 시그널, 하트비트가 동시에 돈다.
+- **원장 기록자는 하나다.** 엔진 안의 한 태스크만 저널에 쓴다. 다른 태스크는 채널로 이벤트를 보낸다. 순번은 기록 시점에 매긴다.
+- **한 캠페인에 엔진 프로세스는 하나다.** 실행 락으로 보장한다.
+- 병렬이 들어가는 곳은 세 군데다.
+  1. 단계 안 부채꼴 실행: 독립적인 게이트와 실험 시행을 동시에 돌린다. 동시 실행 수는 설정으로 제한한다.
+  2. 레인(M7): 서로 다른 작업 항목을 각자 워크트리에서 동시에 진행한다. 병합은 머지 큐가 직렬로 처리한다.
+  3. 다중 캠페인(M7): 한 데몬이 여러 레포의 캠페인을 돌린다. 캠페인끼리는 상태를 공유하지 않는다.
+- 원 아이디어의 "순차 접근"은 **레인 안의 규칙**으로 지킨다. 한 레인의 단계는 절대 겹치지 않는다.
+
+## 9. 기술 선택
+
+| 항목 | 선택 | 이유 |
+|---|---|---|
+| 언어, 에디션 | Rust 2024 | 사용자 지정. 단일 정적 바이너리, 동시성 안전. |
+| 비동기 런타임 | tokio | 프로세스, 시그널, 타이머, 네트워크를 한 런타임으로 처리. |
+| git 연동 | `git` CLI 호출 | 워크트리와 인증 동작이 사용자의 git과 같다. 라이브러리 바인딩의 빌드 의존을 피한다. 최소 git 버전은 M2에서 지원 배포판의 기본 git을 조사해 정하고 CI에서 확인한다. |
+| HTTP | reqwest + rustls | 시스템 OpenSSL 의존을 없애 정적 빌드를 쉽게 한다. |
+| 직렬화 | serde, serde_json, toml | 저널은 JSONL, 설정은 TOML. |
+| CLI | clap | 자동 완성과 man 페이지 생성. |
+| 로그 | tracing | 구조화 로그, journald 연동. |
+| 해시 | SHA-256 | 변조·손상 탐지 용도. 널리 검증됐고 도구 호환이 좋다. |
+| 테스트 | 표준 테스트, proptest | 속성 테스트로 저널과 상태 기계를 검증. |
+
+의존성은 적게 유지한다. 새 의존성은 라이선스와 유지 상태를 `cargo-deny`로 검사한 뒤 추가한다.
+
+## 10. 확장 지점
+
+| 지점 | 방법 | 예 |
+|---|---|---|
+| 실행기 | `Executor` 구현 또는 명령 템플릿 설정 | 새 에이전트 CLI |
+| 포지 | `Forge` 구현 | GitLab, Forgejo |
+| 샌드박스 | 프로세스 래퍼 설정 | bubblewrap, podman |
+| 알림 | 웹훅 | 메신저, 이슈 코멘트 |
+| 게이트, 실험 | 설정의 명령 | 어떤 언어·도구든 |
+
+1.0 전에는 플러그인 ABI를 약속하지 않는다. 확장은 설정과 트레이트 구현(소스 수준)으로 한다.
