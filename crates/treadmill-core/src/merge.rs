@@ -6,10 +6,10 @@
 //! gives the same answer, with the reasons spelled out so that they can be
 //! written to the ledger and shown on the change.
 //!
-//! This is the first cut of the policy. It knows the engine's own gates,
-//! protected paths, the size of the change, repositories nested in the
-//! tree, removed tests, and a hold placed by a person. Checks of the forge,
-//! dependency rules and metrics join it with the forge that has them.
+//! The policy knows the engine's own gates, protected paths, dependency
+//! files, the size of the change, repositories nested in the tree, removed
+//! tests, and a hold placed by a person. The checks of a forge are waited
+//! for by the engine after this has said "merge".
 //!
 //! # Protected paths
 //!
@@ -91,6 +91,119 @@ pub const DEFAULT_PROTECTED_PATHS: [&str; 41] = [
     "NOTICE*",
 ];
 
+/// Files that say what a project depends on, in every campaign: the
+/// manifests and lock files of common package managers, the files that say
+/// where packages come from, and directories that hold copies of other
+/// people's code.
+///
+/// A change to one of them changes what is downloaded and run when the
+/// project is built: by the gates, by continuous integration and on a
+/// person's machine. What becomes of such a change is the campaign's
+/// choice ([`DependencyPolicy`]).
+///
+/// The match is by path alone. A manifest changes for other reasons too, a
+/// version number or a new script, and such a change is taken for a change
+/// of dependencies all the same. The mesh is wide on purpose: a false
+/// alarm costs a look by a person, and a miss costs code nobody chose.
+pub const DEFAULT_DEPENDENCY_PATHS: &[&str] = &[
+    // Rust
+    "Cargo.toml",
+    "Cargo.lock",
+    "**/.cargo/**",
+    // JavaScript and TypeScript
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "deno.json",
+    "deno.jsonc",
+    "deno.lock",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    // Python
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements*.txt",
+    "**/requirements/*.txt",
+    "constraints*.txt",
+    "Pipfile",
+    "Pipfile.lock",
+    "poetry.lock",
+    "uv.lock",
+    "pdm.lock",
+    "environment.yml",
+    "environment.yaml",
+    "pip.conf",
+    // Go
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
+    // Java, Kotlin, Scala
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "gradle.lockfile",
+    "libs.versions.toml",
+    "gradle-wrapper.properties",
+    "build.sbt",
+    // Ruby
+    "Gemfile",
+    "Gemfile.lock",
+    "*.gemspec",
+    // PHP
+    "composer.json",
+    "composer.lock",
+    // .NET
+    "*.csproj",
+    "*.fsproj",
+    "*.vbproj",
+    "packages.config",
+    "packages.lock.json",
+    "Directory.Packages.props",
+    "nuget.config",
+    "paket.dependencies",
+    "paket.lock",
+    // Elixir and Erlang
+    "mix.exs",
+    "mix.lock",
+    "rebar.config",
+    "rebar.lock",
+    // Swift and Objective-C
+    "Package.swift",
+    "Package.resolved",
+    "Podfile",
+    "Podfile.lock",
+    // Dart
+    "pubspec.yaml",
+    "pubspec.lock",
+    // C and C++
+    "conanfile.txt",
+    "conanfile.py",
+    "vcpkg.json",
+    // Haskell
+    "*.cabal",
+    "cabal.project",
+    "cabal.project.freeze",
+    "stack.yaml",
+    "stack.yaml.lock",
+    // Nix
+    "flake.nix",
+    "flake.lock",
+    // Copies of other people's code.
+    "**/vendor/**",
+    "**/node_modules/**",
+    "**/third_party/**",
+];
+
 /// Longest accepted pattern, in bytes.
 pub const MAX_PATTERN_LEN: usize = 255;
 
@@ -119,6 +232,31 @@ impl MergeMode {
     }
 }
 
+/// What becomes of a change that touches the files that say what the
+/// project depends on ([`DEFAULT_DEPENDENCY_PATHS`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DependencyPolicy {
+    /// It is judged like any other change.
+    Allow,
+    /// It is left for a person.
+    #[default]
+    Review,
+    /// It is closed.
+    Deny,
+}
+
+impl DependencyPolicy {
+    /// `allow`, `review` or `deny`, as the configuration file spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Review => "review",
+            Self::Deny => "deny",
+        }
+    }
+}
+
 /// The `[merge]` table, checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeConfig {
@@ -143,13 +281,17 @@ pub struct MergeConfig {
     /// of its own, when that merge left the base branch failing the gates.
     /// When this is off the undoing is proposed and left to a person.
     pub auto_revert: bool,
+    /// What becomes of a change that touches dependency files.
+    pub dependencies: DependencyPolicy,
+    /// Dependency patterns in addition to [`DEFAULT_DEPENDENCY_PATHS`].
+    pub dependency_paths: Vec<String>,
 }
 
 impl Default for MergeConfig {
     /// Review mode, 800 lines, 40 files, no extra patterns, no test file
     /// may go, no checks of the forge to wait for, an hour of patience
-    /// where there are, and a merge that broke the base branch is undone
-    /// without asking.
+    /// where there are, a merge that broke the base branch is undone
+    /// without asking, and a change of dependencies waits for a person.
     fn default() -> Self {
         Self {
             mode: MergeMode::Review,
@@ -160,11 +302,28 @@ impl Default for MergeConfig {
             require_ci: false,
             ci_timeout: Duration::from_secs(60 * 60),
             auto_revert: true,
+            dependencies: DependencyPolicy::Review,
+            dependency_paths: Vec::new(),
         }
     }
 }
 
 impl MergeConfig {
+    /// Every dependency pattern: the defaults, then the campaign's own.
+    pub fn dependency_patterns(&self) -> impl Iterator<Item = &str> {
+        DEFAULT_DEPENDENCY_PATHS
+            .iter()
+            .copied()
+            .chain(self.dependency_paths.iter().map(String::as_str))
+    }
+
+    /// The first dependency pattern that covers `path`, if one does.
+    #[must_use]
+    pub fn depending(&self, path: &str) -> Option<&str> {
+        self.dependency_patterns()
+            .find(|pattern| pattern_matches(pattern, path))
+    }
+
     /// Every protected pattern: the defaults, then the campaign's own.
     pub fn protected_patterns(&self) -> impl Iterator<Item = &str> {
         DEFAULT_PROTECTED_PATHS
@@ -369,6 +528,13 @@ pub enum Concern {
         /// How many more there are.
         more: u64,
     },
+    /// The change touches the files that say what the project depends on.
+    Dependencies {
+        /// The files, at most [`MAX_LISTED_PATHS`].
+        paths: Vec<String>,
+        /// How many more there are.
+        more: u64,
+    },
     /// The change deletes more test files than the campaign allows.
     TestsRemoved {
         /// The deleted files, at most [`MAX_LISTED_PATHS`].
@@ -430,6 +596,10 @@ impl fmt::Display for Concern {
                 f.write_str("it contains other repositories, whose files were not looked at: ")?;
                 listed(paths, *more, f)
             }
+            Self::Dependencies { paths, more } => {
+                f.write_str("it changes what the project depends on: ")?;
+                listed(paths, *more, f)
+            }
             Self::TestsRemoved {
                 paths,
                 count,
@@ -470,8 +640,13 @@ pub enum MergeDecision {
         /// Every reason, most serious first.
         concerns: Vec<Concern>,
     },
-    /// Close it: the gates did not pass on the commit that would be merged.
-    Reject,
+    /// Close it. With no concern the gates did not pass on the commit that
+    /// would be merged. With concerns the campaign does not take a change
+    /// of this kind, whoever looks at it.
+    Reject {
+        /// Why, when it is not the gates.
+        concerns: Vec<Concern>,
+    },
 }
 
 impl MergeDecision {
@@ -481,7 +656,7 @@ impl MergeDecision {
         match self {
             Self::Merge => "merge",
             Self::Escalate { .. } => "escalate",
-            Self::Reject => "reject",
+            Self::Reject { .. } => "reject",
         }
     }
 }
@@ -502,12 +677,35 @@ fn first_paths<'a>(paths: impl Iterator<Item = &'a str>) -> (Vec<String>, u64) {
 /// Decides what becomes of a change.
 ///
 /// A change whose gates did not pass is closed, whatever else is true of
-/// it. Otherwise every reason to involve a person is collected; with none,
-/// and in [`MergeMode::Auto`], the change is merged.
+/// it, and so is a change of dependencies in a campaign that denies them.
+/// Otherwise every reason to involve a person is collected; with none, and
+/// in [`MergeMode::Auto`], the change is merged.
 #[must_use]
 pub fn evaluate(config: &MergeConfig, input: &MergeInput<'_>) -> MergeDecision {
     if !input.gates_passed {
-        return MergeDecision::Reject;
+        return MergeDecision::Reject {
+            concerns: Vec::new(),
+        };
+    }
+    let dependencies = match config.dependencies {
+        DependencyPolicy::Allow => None,
+        DependencyPolicy::Review | DependencyPolicy::Deny => {
+            let (paths, more) = first_paths(
+                input
+                    .paths
+                    .iter()
+                    .filter(|changed| config.depending(changed.path).is_some())
+                    .map(|changed| changed.path),
+            );
+            (!paths.is_empty()).then_some(Concern::Dependencies { paths, more })
+        }
+    };
+    if config.dependencies == DependencyPolicy::Deny
+        && let Some(concern) = dependencies
+    {
+        return MergeDecision::Reject {
+            concerns: vec![concern],
+        };
     }
     let mut concerns = Vec::new();
 
@@ -545,6 +743,8 @@ pub fn evaluate(config: &MergeConfig, input: &MergeInput<'_>) -> MergeDecision {
             more: more_nested,
         });
     }
+
+    concerns.extend(dependencies);
 
     let removed_tests = || {
         input
@@ -749,9 +949,122 @@ mod tests {
                         held: true
                     }
                 ),
-                MergeDecision::Reject
+                MergeDecision::Reject {
+                    concerns: Vec::new()
+                }
             );
         }
+    }
+
+    #[test]
+    fn a_change_of_dependencies_follows_the_campaigns_choice() {
+        let paths = [
+            modified("src/dice.rs", 30, 2),
+            modified("Cargo.toml", 1, 0),
+            modified("crates/dice/Cargo.lock", 12, 3),
+        ];
+        let concern = Concern::Dependencies {
+            paths: vec!["Cargo.toml".into(), "crates/dice/Cargo.lock".into()],
+            more: 0,
+        };
+        assert_eq!(
+            concern.to_string(),
+            "it changes what the project depends on: Cargo.toml, crates/dice/Cargo.lock"
+        );
+
+        // By default a person looks.
+        assert_eq!(
+            concerns(decide(&auto(), &paths)),
+            std::slice::from_ref(&concern)
+        );
+        // A campaign can take such changes like any other, or not at all.
+        let with = |dependencies| MergeConfig {
+            dependencies,
+            ..auto()
+        };
+        assert_eq!(
+            decide(&with(DependencyPolicy::Allow), &paths),
+            MergeDecision::Merge
+        );
+        assert_eq!(
+            decide(&with(DependencyPolicy::Deny), &paths),
+            MergeDecision::Reject {
+                concerns: vec![concern.clone()]
+            }
+        );
+        // Denied is denied in review mode too: no person is asked.
+        assert_eq!(
+            decide(
+                &MergeConfig {
+                    dependencies: DependencyPolicy::Deny,
+                    ..MergeConfig::default()
+                },
+                &paths
+            ),
+            MergeDecision::Reject {
+                concerns: vec![concern]
+            }
+        );
+        // A change that touches none of those files is not held up.
+        let plain = [modified("src/dice.rs", 30, 2)];
+        for policy in [
+            DependencyPolicy::Allow,
+            DependencyPolicy::Review,
+            DependencyPolicy::Deny,
+        ] {
+            assert_eq!(decide(&with(policy), &plain), MergeDecision::Merge);
+        }
+    }
+
+    #[test]
+    fn dependency_files_are_known_by_name_at_any_depth() {
+        let config = MergeConfig {
+            dependency_paths: vec!["deps/**".into(), "*.lockfile".into()],
+            ..MergeConfig::default()
+        };
+        for path in [
+            "Cargo.toml",
+            "crates/core/Cargo.toml",
+            "cargo.lock",
+            ".cargo/config.toml",
+            "web/package.json",
+            "web/pnpm-lock.yaml",
+            "requirements.txt",
+            "requirements-dev.txt",
+            "services/api/requirements/prod.txt",
+            "go.sum",
+            "app/build.gradle.kts",
+            "gradle/wrapper/gradle-wrapper.properties",
+            "gradle/libs.versions.toml",
+            "tool.gemspec",
+            "src/App/App.csproj",
+            "flake.lock",
+            "vendor/github.com/x/y/z.go",
+            "web/node_modules/left-pad/index.js",
+            "third_party/zlib/zlib.h",
+            // The campaign's own.
+            "deps/list.txt",
+            "tools/x.lockfile",
+        ] {
+            assert!(config.depending(path).is_some(), "{path}");
+        }
+        for path in [
+            "src/cargo.rs",
+            "docs/Cargo.toml.md",
+            "src/package.json.ts",
+            "src/requirements.rs",
+            "vendor.txt",
+            "src/vendored.rs",
+            "README.md",
+        ] {
+            assert_eq!(config.depending(path), None, "{path}");
+        }
+        // Every pattern of the list is one the matcher takes.
+        for pattern in DEFAULT_DEPENDENCY_PATHS {
+            assert_eq!(pattern_problem(pattern), None, "{pattern}");
+        }
+        assert_eq!(DependencyPolicy::default(), DependencyPolicy::Review);
+        assert_eq!(DependencyPolicy::Deny.as_str(), "deny");
     }
 
     #[test]
@@ -873,7 +1186,7 @@ mod tests {
     #[test]
     fn nested_repositories_and_holds_go_to_a_person() {
         let paths = [ChangedPath {
-            path: "vendor/tool",
+            path: "tools/kit",
             change: PathChange::Added,
             lines: None,
             nested_repository: true,
@@ -881,7 +1194,7 @@ mod tests {
         assert_eq!(
             concerns(decide(&auto(), &paths)),
             [Concern::NestedRepositories {
-                paths: vec!["vendor/tool".into()],
+                paths: vec!["tools/kit".into()],
                 more: 0
             }]
         );
@@ -965,7 +1278,11 @@ mod tests {
             max_changed_lines: 1,
             ..MergeConfig::default()
         };
-        let paths = [modified(".mcp.json", 5, 0), deleted("tests/a.rs")];
+        let paths = [
+            modified(".mcp.json", 5, 0),
+            modified("Cargo.lock", 1, 1),
+            deleted("tests/a.rs"),
+        ];
         let found = concerns(evaluate(
             &config,
             &MergeInput {
@@ -979,6 +1296,7 @@ mod tests {
             .map(|concern| match concern {
                 Concern::ProtectedPaths { .. } => "protected",
                 Concern::NestedRepositories { .. } => "nested",
+                Concern::Dependencies { .. } => "dependencies",
                 Concern::TestsRemoved { .. } => "tests",
                 Concern::TooManyLines { .. } => "lines",
                 Concern::TooManyFiles { .. } => "files",
@@ -986,7 +1304,17 @@ mod tests {
                 Concern::ReviewMode => "review",
             })
             .collect();
-        assert_eq!(names, ["protected", "tests", "lines", "held", "review"]);
+        assert_eq!(
+            names,
+            [
+                "protected",
+                "dependencies",
+                "tests",
+                "lines",
+                "held",
+                "review"
+            ]
+        );
     }
 
     #[test]
@@ -1011,7 +1339,20 @@ mod tests {
             })
         );
         assert_eq!(MergeDecision::Merge.name(), "merge");
-        assert_eq!(MergeDecision::Reject.name(), "reject");
+        let rejected = MergeDecision::Reject {
+            concerns: vec![Concern::Dependencies {
+                paths: vec!["go.mod".into()],
+                more: 0,
+            }],
+        };
+        assert_eq!(rejected.name(), "reject");
+        assert_eq!(
+            serde_json::to_value(&rejected).unwrap(),
+            serde_json::json!({
+                "decision": "reject",
+                "concerns": [{"concern": "dependencies", "paths": ["go.mod"], "more": 0}]
+            })
+        );
         assert_eq!(MergeMode::Auto.as_str(), "auto");
         assert_eq!(MergeMode::Review.as_str(), "review");
     }

@@ -33,7 +33,7 @@ use serde::Deserialize;
 use crate::backoff::Backoff;
 use crate::budget::{BudgetPolicy, Limits};
 use crate::decide::Policy;
-use crate::merge::{MergeConfig, MergeMode, pattern_problem};
+use crate::merge::{DependencyPolicy, MergeConfig, MergeMode, pattern_problem};
 use crate::phase::Phase;
 use crate::progress::NoProgressPolicy;
 
@@ -544,6 +544,8 @@ struct RawMerge {
     require_ci: Option<bool>,
     ci_timeout: Option<String>,
     auto_revert: Option<bool>,
+    dependencies: Option<String>,
+    dependency_paths: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1293,6 +1295,41 @@ impl RawMerge {
             }
         }
 
+        let dependencies = match self.dependencies.as_deref() {
+            None => defaults.dependencies,
+            Some("allow") => DependencyPolicy::Allow,
+            Some("review") => DependencyPolicy::Review,
+            Some("deny") => DependencyPolicy::Deny,
+            Some(other) => {
+                problems.add(
+                    "merge.dependencies",
+                    format!("{other:?} is not a choice; use \"allow\", \"review\" or \"deny\""),
+                );
+                defaults.dependencies
+            }
+        };
+        let listed = self.dependency_paths.unwrap_or_default();
+        if listed.len() > MAX_PROTECTED_PATTERNS {
+            problems.add(
+                "merge.dependency_paths",
+                format!(
+                    "lists {} patterns; the limit is {MAX_PROTECTED_PATTERNS}",
+                    listed.len()
+                ),
+            );
+        }
+        let mut dependency_paths = Vec::new();
+        for (index, pattern) in listed.into_iter().enumerate() {
+            match pattern_problem(&pattern) {
+                Some(problem) => problems.add(
+                    format!("merge.dependency_paths[{index}]"),
+                    format!("{pattern:?} {problem}"),
+                ),
+                None if dependency_paths.contains(&pattern) => {}
+                None => dependency_paths.push(pattern),
+            }
+        }
+
         MergeConfig {
             mode,
             max_changed_lines,
@@ -1302,6 +1339,8 @@ impl RawMerge {
             require_ci,
             ci_timeout,
             auto_revert: self.auto_revert.unwrap_or(defaults.auto_revert),
+            dependencies,
+            dependency_paths,
         }
     }
 }
@@ -2258,6 +2297,7 @@ mod tests {
              [[gate]]\nname = \"test\"\nrun = \"true\"\n\
              [merge]\nmode = \"auto\"\nmax_changed_lines = 0\nmax_changed_files = 7\n\
              test_removal_limit = 2\nauto_revert = false\n\
+             dependencies = \"deny\"\ndependency_paths = [\"deps/**\", \"deps/**\"]\n\
              protected_paths = [\"db/migrations/**\", \"*.lock\", \"*.lock\"]\n"
         ));
         assert_eq!(config.max_agent_attempts, 2);
@@ -2272,6 +2312,8 @@ mod tests {
                 require_ci: false,
                 ci_timeout: Duration::from_secs(3600),
                 auto_revert: false,
+                dependencies: DependencyPolicy::Deny,
+                dependency_paths: vec!["deps/**".into()],
             }
         );
         // A merge that broke the base branch is undone unless the file
@@ -2326,6 +2368,16 @@ mod tests {
             "[merge]\nprotected_paths = [\"a/**b\"]\n",
             "merge.protected_paths[0]",
             "whole path segment",
+        );
+        assert_problem(
+            "[merge]\ndependencies = \"maybe\"\n",
+            "merge.dependencies",
+            "not a choice",
+        );
+        assert_problem(
+            "[merge]\ndependency_paths = [\"../up\"]\n",
+            "merge.dependency_paths[0]",
+            "path segment",
         );
         let many: Vec<String> = (0..=MAX_PROTECTED_PATTERNS)
             .map(|n| format!("\"p{n}\""))
