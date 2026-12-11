@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
-use treadmill_proc::{Cancel, Capture, End, Env, Error, Limits, Outcome, Spec, run};
+use treadmill_proc::{
+    Cancel, Capture, End, Env, Error, Input, Limits, MAX_INPUT_BYTES, Outcome, Spec, Stdin, run,
+};
 
 /// Generous enough that a loaded test machine cannot trip it by accident.
 const LONG: Duration = Duration::from_secs(60);
@@ -26,7 +28,7 @@ fn sh(dir: &Path, script: &str) -> Spec {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), script.into()],
         cwd: None,
-        stdin: None,
+        stdin: Stdin::Empty,
         env: Env {
             inherit: vec!["PATH".into()],
             set: Vec::new(),
@@ -495,7 +497,7 @@ fn standard_input_can_come_from_a_file() {
     fs::write(&input, "first line\nsecond line\n").unwrap();
 
     let mut spec = sh(dir.path(), "cat; echo after-cat");
-    spec.stdin = Some(input);
+    spec.stdin = Stdin::File(input);
     let outcome = run(&spec, &Cancel::new()).unwrap();
     assert_eq!(outcome.end, End::Exited { code: 0 });
     assert_eq!(
@@ -505,15 +507,60 @@ fn standard_input_can_come_from_a_file() {
 
     // A child that never reads it is not held up by it.
     let mut spec = sh(dir.path(), "echo did-not-read");
-    spec.stdin = Some(dir.path().join("input"));
+    spec.stdin = Stdin::File(dir.path().join("input"));
     let outcome = run(&spec, &Cancel::new()).unwrap();
     assert_eq!(text(&outcome.stdout.path), "did-not-read\n");
 
     // A file that is not there is an error before anything is started.
     let mut spec = sh(dir.path(), "echo never-runs");
-    spec.stdin = Some(dir.path().join("missing"));
+    spec.stdin = Stdin::File(dir.path().join("missing"));
     let error = run(&spec, &Cancel::new()).unwrap_err();
     assert!(matches!(error, Error::Stdin { .. }), "{error}");
+}
+
+#[test]
+fn standard_input_can_be_a_short_text_that_never_touches_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut spec = sh(dir.path(), "cat; echo after-cat");
+    spec.stdin = Stdin::Text(Input::new("header = \"X: 1\"\n"));
+    let outcome = run(&spec, &Cancel::new()).unwrap();
+    assert_eq!(outcome.end, End::Exited { code: 0 });
+    assert_eq!(text(&outcome.stdout.path), "header = \"X: 1\"\nafter-cat\n");
+
+    // The longest text there may be arrives whole.
+    let longest = "x".repeat(MAX_INPUT_BYTES);
+    let mut spec = sh(dir.path(), "wc -c");
+    spec.stdin = Stdin::Text(Input::new(longest));
+    let outcome = run(&spec, &Cancel::new()).unwrap();
+    assert_eq!(
+        text(&outcome.stdout.path).trim(),
+        MAX_INPUT_BYTES.to_string()
+    );
+
+    // A child that never reads it is not held up by it, and neither is the
+    // supervisor.
+    let mut spec = sh(dir.path(), "echo did-not-read");
+    spec.stdin = Stdin::Text(Input::new("x".repeat(MAX_INPUT_BYTES)));
+    let outcome = run(&spec, &Cancel::new()).unwrap();
+    assert_eq!(text(&outcome.stdout.path), "did-not-read\n");
+
+    // One byte more is refused before anything is started.
+    let mut spec = sh(dir.path(), "echo never-runs");
+    spec.stdin = Stdin::Text(Input::new("x".repeat(MAX_INPUT_BYTES + 1)));
+    let error = run(&spec, &Cancel::new()).unwrap_err();
+    assert!(matches!(error, Error::InputTooLong { len } if len == MAX_INPUT_BYTES + 1));
+}
+
+#[test]
+fn a_text_for_standard_input_does_not_show_when_it_is_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = sh(dir.path(), "true");
+    let word = ["not", "to", "be", "seen"].join("-");
+    spec.stdin = Stdin::Text(Input::new(word.clone()));
+    let printed = format!("{spec:?}");
+    assert!(!printed.contains(&word), "{printed}");
+    assert!(printed.contains("<14 bytes>"), "{printed}");
 }
 
 #[test]

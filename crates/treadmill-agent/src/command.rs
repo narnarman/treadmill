@@ -11,7 +11,7 @@ use treadmill_core::{
     ExecutorConfig, LAST_MESSAGE_FILE_PLACEHOLDER, PROMPT_FILE_PLACEHOLDER, PromptVia,
     strip_control_sequences,
 };
-use treadmill_proc::{BASE_ENVIRONMENT, Cancel, Capture, End, Env, Limits, Spec};
+use treadmill_proc::{BASE_ENVIRONMENT, Cancel, Capture, End, Env, Limits, Spec, Stdin};
 
 use crate::usage::{self, Report};
 use crate::{AgentError, AgentFiles, AgentOutcome, AgentRequest, AgentStatus, Executor, limit};
@@ -353,9 +353,9 @@ impl Executor for CommandExecutor {
             .iter()
             .map(|argument| fill(argument, &paths))
             .collect();
-        let mut stdin = None;
+        let mut stdin = Stdin::Empty;
         match config.prompt_via {
-            PromptVia::Stdin => stdin = Some(files.prompt.clone()),
+            PromptVia::Stdin => stdin = Stdin::File(files.prompt.clone()),
             PromptVia::File => {
                 let named = arguments
                     .iter()

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec};
+use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, Stdin};
 
 use crate::error::Error;
 
@@ -336,7 +336,7 @@ impl Git {
             program: options.program.clone(),
             args: full,
             cwd: Some(dir.to_owned()),
-            stdin: None,
+            stdin: Stdin::Empty,
             env: Env { inherit, set },
             limits: Limits {
                 timeout: match reach {

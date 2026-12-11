@@ -1,8 +1,9 @@
 //! Running one child process to a definite end.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::os::fd::AsFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -115,6 +116,60 @@ pub struct Capture {
     pub max_bytes: u64,
 }
 
+/// Most bytes an [`Input`] holds. This much goes into a pipe in one piece on
+/// every Linux, however small the pipe was made.
+pub const MAX_INPUT_BYTES: usize = 4096;
+
+/// A short text for a child's standard input that is not to be seen
+/// anywhere else: not in a file, not in an argument list, not in a log.
+/// Printing one with `{:?}` shows its length and nothing more.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Input(Vec<u8>);
+
+impl Input {
+    /// Wraps the text. Its length is checked when a child is started with
+    /// it: see [`MAX_INPUT_BYTES`].
+    #[must_use]
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(bytes.into())
+    }
+
+    /// The length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether there is nothing in it.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Input(<{} bytes>)", self.0.len())
+    }
+}
+
+/// What the child reads as its standard input.
+///
+/// Never a pipe that somebody has to feed while the child runs: a child
+/// that does not read its input cannot hold anybody up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Stdin {
+    /// Nothing: the child finds the end of its input at once.
+    #[default]
+    Empty,
+    /// A file.
+    File(PathBuf),
+    /// A short text that is handed over in memory. It is written into a
+    /// pipe in full before the child starts, which is why it has to be
+    /// short.
+    Text(Input),
+}
+
 /// Everything needed to run one child.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -124,10 +179,8 @@ pub struct Spec {
     pub args: Vec<OsString>,
     /// Working directory; `None` keeps the supervisor's.
     pub cwd: Option<PathBuf>,
-    /// A file the child reads as its standard input; `None` gives it an
-    /// empty one. A file, not a pipe: nothing has to feed it while the child
-    /// runs, so a child that never reads cannot block anybody.
-    pub stdin: Option<PathBuf>,
+    /// See [`Stdin`].
+    pub stdin: Stdin,
     /// See [`Env`].
     pub env: Env,
     /// See [`Limits`].
@@ -221,6 +274,19 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    /// The text for the child's standard input is longer than
+    /// [`MAX_INPUT_BYTES`].
+    #[error(
+        "the text for standard input has {len} bytes, and at most {MAX_INPUT_BYTES} can be \
+         handed over"
+    )]
+    InputTooLong {
+        /// Its length in bytes.
+        len: usize,
+    },
+    /// The pipe for the child's standard input could not be made or filled.
+    #[error("cannot prepare a pipe for standard input: {0}")]
+    InputPipe(#[source] io::Error),
     /// The program could not be started.
     #[error("cannot start {program:?}: {source}")]
     Spawn {
@@ -256,7 +322,8 @@ enum Message {
 /// Runs `spec` until the child has ended and its process group is empty.
 ///
 /// The child is started as the leader of a new process group with an empty
-/// environment (plus what [`Env`] names) and no standard input. While it
+/// environment (plus what [`Env`] names) and the standard input that
+/// [`Stdin`] describes, by default an empty one. While it
 /// runs, four things are watched at once: the wall clock, the time since its
 /// last output, the amount of output, and `cancel`. When one of them trips,
 /// the whole group gets `SIGTERM`, and `SIGKILL` after
@@ -284,11 +351,24 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Result<Outcome, Error> {
         .map_err(capture_error(&spec.capture.stderr))?;
 
     let stdin = match &spec.stdin {
-        None => Stdio::null(),
-        Some(path) => Stdio::from(File::open(path).map_err(|source| Error::Stdin {
+        Stdin::Empty => Stdio::null(),
+        Stdin::File(path) => Stdio::from(File::open(path).map_err(|source| Error::Stdin {
             path: path.clone(),
             source,
         })?),
+        Stdin::Text(input) => {
+            if input.len() > MAX_INPUT_BYTES {
+                return Err(Error::InputTooLong { len: input.len() });
+            }
+            // The pipe is empty and takes this much without anybody
+            // reading, so the write cannot block. The writing end is closed
+            // before the child exists: the child sees the text and then the
+            // end of its input.
+            let (reader, mut writer) = io::pipe().map_err(Error::InputPipe)?;
+            writer.write_all(&input.0).map_err(Error::InputPipe)?;
+            drop(writer);
+            Stdio::from(reader)
+        }
     };
 
     let mut command = Command::new(&spec.program);
