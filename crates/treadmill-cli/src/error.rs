@@ -17,7 +17,9 @@ pub(crate) mod exit {
     pub(crate) const USAGE: u8 = 2;
     /// The ledger is damaged, lost records, or cannot be read by this version.
     pub(crate) const LEDGER: u8 = 3;
-    // 4 is reserved: a tick that finds the campaign halted.
+    /// A tick found the campaign halted: it will do nothing until somebody
+    /// resumes it.
+    pub(crate) const HALTED: u8 = 4;
     /// Another process holds the campaign's run lock.
     pub(crate) const BUSY: u8 = 5;
     /// The campaign is not in a state that allows the command.
@@ -28,9 +30,12 @@ pub(crate) mod exit {
 pub(crate) const EXIT_CODE_HELP: &str = "\
 Exit codes:
   0  success
-  1  failure, such as an I/O error; for `gate run`, the gates did not pass
+  1  failure, such as an I/O error; for `gate run`, the gates did not pass;
+     for `tick`, a step failed and will be tried again; for `doctor`, a
+     check failed
   2  wrong usage, environment or configuration
   3  the ledger is damaged, lost records, or needs a newer version
+  4  for `tick`: the campaign is halted and waits for `resume`
   5  another treadmill process is using the campaign
   6  the campaign's state does not allow the command";
 
@@ -70,6 +75,23 @@ pub(crate) enum CliError {
     /// The run was interrupted by a signal.
     #[error("interrupted before the gates finished")]
     Interrupted,
+    /// The configuration on the base branch of the campaign's repository
+    /// cannot be used.
+    #[error("{0}")]
+    CampaignConfig(String),
+    /// Something outside the engine did not work: the repository, the
+    /// remote, the forge.
+    #[error("{0}")]
+    World(String),
+    /// A tick found the campaign halted.
+    #[error("the campaign is halted ({0}); `treadmill resume` restarts it")]
+    Halted(String),
+    /// A tick ended with a step that failed for a reason outside the work.
+    #[error("a step failed and will be tried again by a later tick: {0}")]
+    Trouble(String),
+    /// `doctor` found something that keeps the campaign from running.
+    #[error("{0}")]
+    ChecksFailed(String),
     /// A file system operation outside the ledger failed.
     #[error("{context}: {source}")]
     Io {
@@ -107,10 +129,15 @@ impl CliError {
             Self::Usage(_)
             | Self::ConfigFile { .. }
             | Self::Config { .. }
+            | Self::CampaignConfig(_)
             | Self::Gate(GateError::OutDir { .. } | GateError::Workdir { .. }) => exit::USAGE,
-            Self::Gate(GateError::Supervisor { .. }) | Self::GatesFailed(_) | Self::Interrupted => {
-                exit::FAILURE
-            }
+            Self::Gate(GateError::Supervisor { .. })
+            | Self::GatesFailed(_)
+            | Self::Interrupted
+            | Self::World(_)
+            | Self::Trouble(_)
+            | Self::ChecksFailed(_) => exit::FAILURE,
+            Self::Halted(_) => exit::HALTED,
             Self::Ledger(error) => match error {
                 LedgerError::Corrupt { .. }
                 | LedgerError::UnsupportedVersion { .. }

@@ -588,8 +588,9 @@ fn a_running_engine_blocks_writers_but_not_status() {
     );
 
     for args in [
-        &["pause"][..],
-        &["resume"],
+        &["resume"][..],
+        &["attach", "--repo", "."],
+        &["doctor"],
         &["ledger", "accept-loss", "--confirm"],
     ] {
         let run = sandbox.run(args);
@@ -605,12 +606,62 @@ fn a_running_engine_blocks_writers_but_not_status() {
         status.contains(&format!("engine      running (process {engine_pid})\n")),
         "{status}"
     );
+    assert!(!status.contains("request"), "{status}");
     sandbox.ok(&["ledger", "verify"]);
 
-    // The engine ends, and with it the lock.
+    // `pause` and `stop` cannot write to the ledger either. They leave
+    // word for the engine instead, and the later word replaces the earlier.
+    let records = sandbox.status_json()["ledger"]["records"].clone();
+    let pause = sandbox.ok(&["pause", "--reason", "have a look"]).stdout;
+    assert!(pause.contains("It was asked to pause"), "{pause}");
+    let status = sandbox.ok(&["status"]).stdout;
+    assert!(
+        status.contains("request     to pause, not yet read by an engine: have a look\n"),
+        "{status}"
+    );
+    let stop = sandbox.ok(&["stop"]).stdout;
+    assert!(stop.contains("It was asked to stop"), "{stop}");
+    let status = sandbox.status_json();
+    assert_eq!(
+        status["request"],
+        json!({"action": "stop", "reason": "operator request"})
+    );
+    assert_eq!(status["ledger"]["records"], records);
+    assert_eq!(status["state"]["status"]["state"], "active");
+
+    // `resume` takes the word back, and has nothing else it may do.
+    let resume = sandbox.ok(&["resume"]).stdout;
+    assert!(resume.contains("is withdrawn"), "{resume}");
+    assert_eq!(sandbox.status_json()["request"], Value::Null);
+    assert_eq!(sandbox.run(&["resume"]).code, BUSY);
+
+    // The engine ends, and with it the lock. Word that was left for it and
+    // never read is taken for what it says by whoever comes next: here the
+    // operator, who pauses the campaign directly.
+    sandbox.ok(&["stop", "--reason", "too late"]);
     drop(engine.stdin.take());
     assert!(engine.wait().unwrap().success());
-    sandbox.ok(&["pause"]);
+    let pause = sandbox.ok(&["pause", "--reason", "by hand"]).stdout;
+    assert_eq!(pause, "paused: by hand\n");
+    let status = sandbox.status_json();
+    assert_eq!(status["request"], Value::Null);
+    assert_eq!(status["state"]["status"]["reason"], "by hand");
+
+    // A resume withdraws a request nobody read, also when the campaign is
+    // not paused at all.
+    sandbox.ok(&["resume"]);
+    fs::create_dir_all(sandbox.state().join("control")).unwrap();
+    fs::write(
+        sandbox.state().join("control/request.json"),
+        r#"{"action": "pause", "reason": "stale", "at": "2026-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let resume = sandbox.ok(&["resume"]).stdout;
+    assert_eq!(
+        resume,
+        "already active; the request to pause that was waiting is withdrawn\n"
+    );
+    assert_eq!(sandbox.status_json()["request"], Value::Null);
 }
 
 /// `status` answers the question the whole design turns on: after whatever

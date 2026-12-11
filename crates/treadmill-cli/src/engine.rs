@@ -1,0 +1,800 @@
+//! The commands that set the engine to work: `attach`, `tick`, `doctor`.
+
+use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::json;
+use treadmill_core::{
+    CampaignState, CampaignStatus, Config, Event, IdleReason, MergeMode, Source, Timestamp,
+    WAIT_REVIEW, parse_duration,
+};
+use treadmill_engine::ports::{PortError, RecordError, StopAction, StopRequest, Workspace as _};
+use treadmill_engine::world::{FORGE_DIR, GitWorkspace, ProcessRunner, SCRATCH_DIR, SystemHost};
+use treadmill_engine::{
+    EngineError, TickEnd, TickOptions, TickReport, World, control, names, read_configuration,
+};
+use treadmill_forge::LocalForge;
+use treadmill_git::{Git, Options as GitOptions, is_valid_branch_name};
+use treadmill_proc::Cancel;
+
+use crate::campaign::{AnchorPolicy, Campaign, Layout};
+use crate::cli::TickArgs;
+use crate::commands::{Io, check_name, describe_halt, plural, report_open_notes};
+use crate::error::CliError;
+use crate::signals::cancel_on_termination;
+
+/// How often a running tick looks for a request to stop.
+const WATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+const NOT_ATTACHED: &str = "the campaign is not attached to a repository; attach one with \
+                            `treadmill attach --repo <URL|DIR>`";
+
+/// Turns what the user typed for `--repo` into what is recorded: a URL as
+/// it is, a directory as its absolute path.
+///
+/// The engine runs from timers and services with working directories of
+/// their own, so a relative path would mean something else every time.
+pub(crate) fn repository(text: &str) -> Result<String, CliError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(CliError::Usage("--repo must not be empty".to_owned()));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(CliError::Usage(
+            "--repo must not contain control characters".to_owned(),
+        ));
+    }
+    // `https://host/x`, `ssh://host/x`, and the short form `user@host:x`.
+    let before_slash = text.split('/').next().unwrap_or(text);
+    if text.contains("://") || before_slash.contains(':') {
+        return Ok(text.to_owned());
+    }
+    let path = Path::new(text);
+    let absolute = path.canonicalize().map_err(|error| {
+        CliError::Usage(format!(
+            "--repo: {text:?} is neither a URL nor a directory that can be read: {error}"
+        ))
+    })?;
+    if !absolute.is_dir() {
+        return Err(CliError::Usage(format!(
+            "--repo: {} is not a directory",
+            absolute.display()
+        )));
+    }
+    absolute.into_os_string().into_string().map_err(|_| {
+        CliError::Usage("--repo: the path of the repository is not valid UTF-8".to_owned())
+    })
+}
+
+/// Checks a base branch name and returns the event that attaches the
+/// campaign.
+pub(crate) fn attachment(repo: &str, base: &str) -> Result<Event, CliError> {
+    let repo = repository(repo)?;
+    let base = base.trim();
+    if !is_valid_branch_name(base) {
+        return Err(CliError::Usage(format!(
+            "--base: {base:?} is not a usable branch name"
+        )));
+    }
+    Ok(Event::CampaignAttached {
+        repo,
+        base: base.to_owned(),
+    })
+}
+
+pub(crate) fn attach(
+    layout: &Layout,
+    expected: Option<&str>,
+    repo: &str,
+    base: &str,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let event = attachment(repo, base)?;
+    let Event::CampaignAttached { repo, base } = &event else {
+        return Err(CliError::Internal("not an attachment".to_owned()));
+    };
+    let mut campaign = open(layout, expected, now, io)?;
+    let before = campaign
+        .state()
+        .campaign
+        .as_ref()
+        .and_then(|info| info.source.clone());
+    if let Some(old) = &before
+        && old.repo == *repo
+        && old.base == *base
+    {
+        return io.say(format_args!("already attached to {repo}, branch {base}"));
+    }
+    campaign.record(now, &event)?;
+    match before {
+        Some(old) => io.say(format_args!(
+            "attached to {repo}, branch {base} (was {}, branch {})",
+            old.repo, old.base
+        )),
+        None => io.say(format_args!("attached to {repo}, branch {base}")),
+    }
+}
+
+/// Opens the campaign for writing. The caller decides what a busy lock
+/// means.
+fn open(
+    layout: &Layout,
+    expected: Option<&str>,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<Campaign, CliError> {
+    let (campaign, notes) = Campaign::open(layout, now, false, AnchorPolicy::Enforce)?;
+    report_open_notes(&notes, io);
+    if campaign.state().campaign.is_none() {
+        return Err(CliError::NotAllowed(format!(
+            "no campaign has been created in {}; create one with `treadmill init`",
+            layout.root().display()
+        )));
+    }
+    check_name(campaign.state(), expected)?;
+    Ok(campaign)
+}
+
+/// The real world of one campaign: its repository, its forge, its machine.
+struct Parts {
+    source: Source,
+    git: Arc<Git>,
+    workspace: GitWorkspace,
+    forge: LocalForge,
+    host: SystemHost,
+}
+
+impl Parts {
+    fn new(layout: &Layout, state: &CampaignState, cancel: Cancel) -> Result<Self, CliError> {
+        let source = state
+            .campaign
+            .as_ref()
+            .and_then(|info| info.source.clone())
+            .ok_or_else(|| CliError::NotAllowed(NOT_ATTACHED.to_owned()))?;
+        let root = layout.root();
+        let git = Arc::new(Git::new(GitOptions::new(root.join(SCRATCH_DIR)), cancel));
+        let workspace = GitWorkspace::in_state_dir(Arc::clone(&git), root, source.base.clone());
+        let forge = LocalForge::new(
+            Arc::clone(&git),
+            workspace.repo(),
+            names::REMOTE,
+            root.join(FORGE_DIR),
+        );
+        Ok(Self {
+            source,
+            git,
+            workspace,
+            forge,
+            host: SystemHost::new(root),
+        })
+    }
+}
+
+fn world_error(error: &(dyn std::error::Error + 'static)) -> CliError {
+    CliError::World(PortError::from_error(error).message)
+}
+
+/// What an error of the engine means on the command line.
+fn from_engine(error: EngineError) -> CliError {
+    match error {
+        EngineError::NotAttached => CliError::NotAllowed(NOT_ATTACHED.to_owned()),
+        EngineError::Config(text) => CliError::CampaignConfig(format!(
+            "the configuration of the campaign cannot be used: {text}"
+        )),
+        // The ledger's own error comes back as it was, with its exit code.
+        EngineError::Ledger(RecordError::Storage(inner)) => match inner.downcast::<CliError>() {
+            Ok(error) => *error,
+            Err(other) => CliError::Internal(other.to_string()),
+        },
+        EngineError::Ledger(refused @ RecordError::Refused { .. }) => {
+            CliError::Internal(refused.to_string())
+        }
+        EngineError::Port(error) => CliError::World(error.message),
+        EngineError::Forge(error) => world_error(&error),
+    }
+}
+
+/// Watches for a request to stop while a tick runs, and passes it on to
+/// whatever the tick is running.
+///
+/// A request to pause needs no watcher: the engine sees it before its next
+/// step. A request to stop is for the step that is running now, which may
+/// be an agent an hour into its work, and only the cancel flag reaches
+/// that.
+struct Watcher {
+    /// Dropping this end wakes the thread and ends it.
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Watcher {
+    fn start(state_dir: &Path, cancel: Cancel) -> Self {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let dir = state_dir.to_owned();
+        let thread = thread::spawn(move || {
+            loop {
+                if control::read_request(&dir)
+                    .is_some_and(|request| request.action == StopAction::Stop)
+                {
+                    cancel.cancel();
+                    return;
+                }
+                match stopped.recv_timeout(WATCH_INTERVAL) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    // The tick is over.
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Where the campaign stands after a tick, in a sentence.
+fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
+    match end {
+        TickEnd::Idle {
+            reason: IdleReason::Halted,
+        } => match &state.status {
+            CampaignStatus::Halted { reason, .. } => {
+                format!("the campaign is halted ({})", describe_halt(reason))
+            }
+            _ => "the campaign is halted".to_owned(),
+        },
+        TickEnd::Idle {
+            reason: IdleReason::Paused,
+        } => match &state.status {
+            CampaignStatus::Paused { reason, .. } => {
+                format!("the campaign is paused ({reason})")
+            }
+            _ => "the campaign is paused".to_owned(),
+        },
+        TickEnd::Idle {
+            reason: IdleReason::NotCreated,
+        } => "there is no campaign".to_owned(),
+        TickEnd::Waiting {
+            until: Some(until),
+            reason,
+        } => format!("waiting until {until} ({reason})"),
+        TickEnd::Waiting {
+            until: None,
+            reason,
+        } if reason == WAIT_REVIEW => {
+            let iter = state.next_iter.saturating_sub(1);
+            format!(
+                "waiting for a person to decide the change of iteration {iter} (branch {}): \
+                 merge it into the base branch, or delete the branch to turn it down",
+                names::branch(iter)
+            )
+        }
+        TickEnd::Waiting {
+            until: None,
+            reason,
+        } => format!("waiting for {reason}"),
+        TickEnd::Paused { reason } => {
+            format!("paused at an operator's request ({reason})")
+        }
+        TickEnd::Interrupted => "stopped before the campaign came to rest".to_owned(),
+        TickEnd::TimeLimit => "the time limit of the tick was reached".to_owned(),
+        TickEnd::IterationLimit => "the iteration limit of the tick was reached".to_owned(),
+    }
+}
+
+pub(crate) fn tick(
+    layout: &Layout,
+    expected: Option<&str>,
+    args: &TickArgs,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let time_limit = args
+        .time_limit
+        .as_deref()
+        .map(|text| match parse_duration(text) {
+            Ok(limit) if limit.is_zero() => Err("must be longer than zero".to_owned()),
+            other => other,
+        })
+        .transpose()
+        .map_err(|message| CliError::Usage(format!("--time-limit: {message}")))?;
+    if args.max_iterations == Some(0) {
+        return Err(CliError::Usage(
+            "--max-iterations: must be at least 1".to_owned(),
+        ));
+    }
+
+    let mut campaign = match open(layout, expected, now, io) {
+        // Ticks come from a timer, and the one before this may still be at
+        // work. That is the normal case, not a failure.
+        Err(CliError::Busy { holder, .. }) => {
+            if args.json {
+                io.json(&json!({"end": {"end": "busy"}, "engine_pid": holder}))?;
+            }
+            io.note(format_args!(
+                "another treadmill process{} is at work on the campaign; this tick leaves it to \
+                 that one",
+                holder.map_or_else(String::new, |pid| format!(" ({pid})"))
+            ));
+            return Ok(());
+        }
+        other => other?,
+    };
+
+    let cancel = cancel_on_termination()?;
+    let parts = Parts::new(layout, campaign.state(), cancel.clone())?;
+    parts
+        .git
+        .check_version()
+        .map_err(|error| CliError::Usage(PortError::from_error(&error).message))?;
+    parts
+        .workspace
+        .prepare(&parts.source.repo)
+        .map_err(|error| CliError::World(error.message))?;
+
+    let result = {
+        let _watcher = Watcher::start(layout.root(), cancel.clone());
+        treadmill_engine::tick(
+            World {
+                host: &parts.host,
+                ledger: &mut campaign,
+                workspace: &parts.workspace,
+                runner: &ProcessRunner,
+                forge: &parts.forge,
+                cancel: &cancel,
+            },
+            &TickOptions {
+                time_limit,
+                max_iterations: args.max_iterations,
+            },
+        )
+    };
+    let report = result.map_err(from_engine)?;
+    show_tick(&report, campaign.state(), args.json, io)?;
+
+    if let Some(trouble) = report.trouble {
+        return Err(CliError::Trouble(trouble));
+    }
+    if let (
+        TickEnd::Idle {
+            reason: IdleReason::Halted,
+        },
+        CampaignStatus::Halted { reason, .. },
+    ) = (&report.end, &campaign.state().status)
+    {
+        return Err(CliError::Halted(describe_halt(reason)));
+    }
+    Ok(())
+}
+
+fn show_tick(
+    report: &TickReport,
+    state: &CampaignState,
+    as_json: bool,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    if as_json {
+        return io.json(&json!({
+            "end": report.end,
+            "iterations": report.iterations,
+            "records": report.records,
+            "trouble": report.trouble,
+            "status": state.status,
+            "totals": state.totals,
+            "next_iteration": state.next_iter,
+        }));
+    }
+    io.say(format_args!(
+        "tick: {} finished, {} written",
+        plural(report.iterations, "iteration", "iterations"),
+        plural(report.records, "record", "records"),
+    ))?;
+    io.say(format_args!("now:  {}", describe_end(&report.end, state)))
+}
+
+// ---------------------------------------------------------------------------
+// doctor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Level {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Serialize)]
+struct Finding {
+    check: &'static str,
+    level: Level,
+    detail: String,
+}
+
+#[derive(Default)]
+struct Findings(Vec<Finding>);
+
+impl Findings {
+    fn add(&mut self, check: &'static str, level: Level, detail: impl Into<String>) {
+        self.0.push(Finding {
+            check,
+            level,
+            detail: detail.into(),
+        });
+    }
+
+    fn count(&self, level: Level) -> u64 {
+        self.0
+            .iter()
+            .filter(|finding| finding.level == level)
+            .count() as u64
+    }
+}
+
+/// Where a program would be found: as given when it names a path, else in
+/// the directories of `PATH`.
+fn find_program(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let runnable = |file: &Path| {
+        file.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if program.contains('/') {
+        let file = PathBuf::from(program);
+        return runnable(&file).then_some(file);
+    }
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(program))
+        .find(|file| runnable(file))
+}
+
+fn check_configuration(config: &Config, findings: &mut Findings) {
+    let path = std::env::var_os("PATH");
+    for executor in &config.executors {
+        let Some(program) = executor.argv.first() else {
+            continue;
+        };
+        match find_program(program, path.as_deref()) {
+            Some(file) => findings.add(
+                "executor",
+                Level::Ok,
+                format!("{}: {}", executor.name, file.display()),
+            ),
+            None => findings.add(
+                "executor",
+                Level::Fail,
+                format!(
+                    "{}: the program {program:?} is not on the PATH of this process, or is not \
+                     executable",
+                    executor.name
+                ),
+            ),
+        }
+    }
+
+    let required = config.gates.iter().filter(|gate| gate.required).count();
+    if required == 0 {
+        findings.add(
+            "gates",
+            Level::Warn,
+            "no required gate is defined: nothing decides whether a change is good, and \
+             nothing is merged without a person",
+        );
+    } else {
+        findings.add(
+            "gates",
+            Level::Ok,
+            format!(
+                "{}, {} required",
+                plural(config.gates.len() as u64, "gate", "gates"),
+                required
+            ),
+        );
+    }
+
+    match config.merge.mode {
+        MergeMode::Auto => findings.add(
+            "merge",
+            Level::Ok,
+            "mode auto: changes that pass the gates and the policy are merged",
+        ),
+        MergeMode::Review => findings.add(
+            "merge",
+            Level::Warn,
+            "mode review: every change waits for a person, and the next iteration waits with \
+             it. Set [merge] mode = \"auto\" to let the engine merge",
+        ),
+    }
+}
+
+pub(crate) fn doctor(
+    layout: &Layout,
+    expected: Option<&str>,
+    as_json: bool,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    // The checks fetch into the engine's repository, so the campaign has to
+    // be ours for the moment: a busy lock is reported as for any command.
+    let campaign = open(layout, expected, now, io)?;
+    let state = campaign.state();
+    let mut findings = Findings::default();
+
+    if let Some(info) = &state.campaign {
+        findings.add(
+            "campaign",
+            Level::Ok,
+            format!(
+                "{}, {}, {} finished",
+                info.name,
+                state.status.name(),
+                plural(state.totals.iterations, "iteration", "iterations")
+            ),
+        );
+    }
+    if let Some(request) = control::read_request(layout.root()) {
+        findings.add(
+            "request",
+            Level::Warn,
+            format!(
+                "a request to {} is waiting ({}); the next tick pauses the campaign. \
+                 `treadmill resume` withdraws it",
+                match request.action {
+                    StopAction::Pause => "pause",
+                    StopAction::Stop => "stop",
+                },
+                request.reason
+            ),
+        );
+    }
+
+    match Parts::new(layout, state, Cancel::new()) {
+        Err(error) => findings.add("repository", Level::Fail, error.to_string()),
+        Ok(parts) => check_world(&parts, state, &mut findings),
+    }
+
+    let (failed, warned) = (findings.count(Level::Fail), findings.count(Level::Warn));
+    if as_json {
+        io.json(&json!({
+            "state_dir": layout.root(),
+            "checks": findings.0,
+            "failed": failed,
+            "warnings": warned,
+        }))?;
+    } else {
+        for finding in &findings.0 {
+            let mark = match finding.level {
+                Level::Ok => "ok  ",
+                Level::Warn => "warn",
+                Level::Fail => "FAIL",
+            };
+            let mut lines = finding.detail.lines();
+            let mut text = format!(
+                "{mark}  {:<11} {}",
+                finding.check,
+                lines.next().unwrap_or("")
+            );
+            for line in lines {
+                let _ = write!(text, "\n{:18}{line}", "");
+            }
+            io.say(format_args!("{text}"))?;
+        }
+    }
+    if failed > 0 {
+        return Err(CliError::ChecksFailed(format!(
+            "{} failed; a tick would not get far",
+            plural(failed, "check", "checks")
+        )));
+    }
+    if !as_json {
+        io.say(format_args!(
+            "{}",
+            if warned == 0 {
+                "everything a tick needs is in place".to_owned()
+            } else {
+                format!(
+                    "a tick can run; look at the {}",
+                    plural(warned, "warning", "warnings")
+                )
+            }
+        ))?;
+    }
+    Ok(())
+}
+
+fn check_world(parts: &Parts, state: &CampaignState, findings: &mut Findings) {
+    match parts.git.check_version() {
+        Ok(version) => findings.add("git", Level::Ok, format!("version {version}")),
+        Err(error) => {
+            findings.add("git", Level::Fail, PortError::from_error(&error).message);
+            return;
+        }
+    }
+
+    let source = &parts.source;
+    // A directory that is a checkout refuses a push to the branch it has
+    // checked out, and the merge of a change is such a push.
+    if !source.repo.contains("://")
+        && let Ok(Some(layout)) = parts.git.inspect_remote_directory(Path::new(&source.repo))
+        && layout.refuses_push_to(&source.base)
+    {
+        findings.add(
+            "repository",
+            Level::Fail,
+            format!(
+                "{} has the branch {} checked out, and git refuses a push to a branch that is \
+                 checked out, so no change could be merged.\nAttach a bare copy instead (git \
+                 clone --bare {} <DIR>), or check out another branch there",
+                source.repo, source.base, source.repo
+            ),
+        );
+        return;
+    }
+    if let Err(error) = parts.workspace.prepare(&source.repo) {
+        findings.add("repository", Level::Fail, error.message);
+        return;
+    }
+    match parts.workspace.fetch_base() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            findings.add(
+                "repository",
+                Level::Fail,
+                format!("{} has no branch {}", source.repo, source.base),
+            );
+            return;
+        }
+        Err(error) => {
+            findings.add(
+                "repository",
+                Level::Fail,
+                format!("{} cannot be fetched from: {}", source.repo, error.message),
+            );
+            return;
+        }
+    }
+
+    match read_configuration(state, &parts.host, &parts.workspace) {
+        Ok((base, config)) => {
+            findings.add(
+                "repository",
+                Level::Ok,
+                format!(
+                    "{}, branch {} at {}",
+                    source.repo,
+                    source.base,
+                    base.short(12)
+                ),
+            );
+            findings.add(
+                "config",
+                Level::Ok,
+                format!("{} on that commit", names::CONFIG_FILE),
+            );
+            check_configuration(&config, findings);
+        }
+        Err(EngineError::Config(text)) => findings.add("config", Level::Fail, text),
+        Err(error) => findings.add("repository", Level::Fail, from_engine(error).to_string()),
+    }
+}
+
+/// Leaves a request for the engine that holds the lock, and says so.
+pub(crate) fn ask_running_engine(
+    layout: &Layout,
+    action: StopAction,
+    reason: &str,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let request = StopRequest {
+        action,
+        reason: reason.to_owned(),
+    };
+    control::write_request(layout.root(), &request, now).map_err(CliError::io(format!(
+        "cannot leave a request in {}",
+        control::request_path(layout.root()).display()
+    )))?;
+    io.say(format_args!(
+        "{}",
+        match action {
+            StopAction::Pause => {
+                "an engine is at work on the campaign. It was asked to pause: it finishes the \
+                 step it is at and then starts nothing new"
+            }
+            StopAction::Stop => {
+                "an engine is at work on the campaign. It was asked to stop: it ends what it is \
+                 running and pauses the campaign"
+            }
+        }
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn a_url_is_kept_and_a_directory_becomes_absolute() {
+        for url in [
+            "https://example.org/team/project.git",
+            "ssh://git@example.org/project.git",
+            "git@example.org:team/project.git",
+            "file:///srv/git/project.git",
+        ] {
+            assert_eq!(repository(url).unwrap(), url);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            repository(dir.path().to_str().unwrap()).unwrap(),
+            absolute.to_str().unwrap()
+        );
+
+        for bad in ["", "  ", "/no/such/directory/anywhere", "a\nb"] {
+            assert!(
+                matches!(repository(bad), Err(CliError::Usage(_))),
+                "{bad:?}"
+            );
+        }
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(matches!(
+            repository(file.to_str().unwrap()),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn a_base_branch_has_to_be_a_branch_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        assert!(attachment(repo, "main").is_ok());
+        assert!(attachment(repo, "release/1.x").is_ok());
+        for bad in ["", "-x", "a..b", "with space", "HEAD"] {
+            assert!(
+                matches!(attachment(repo, bad), Err(CliError::Usage(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_is_looked_up_like_a_shell_would() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        fs::write(&tool, "#!/bin/sh\n").unwrap();
+        let path = std::env::join_paths([Path::new("/nonexistent"), dir.path()]).unwrap();
+
+        // Not executable yet.
+        assert_eq!(find_program("tool", Some(&path)), None);
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_program("tool", Some(&path)), Some(tool.clone()));
+        assert_eq!(find_program("other", Some(&path)), None);
+        assert_eq!(find_program("tool", None), None);
+        // A name with a slash is a path, and PATH does not matter.
+        assert_eq!(
+            find_program(tool.to_str().unwrap(), None),
+            Some(tool.clone())
+        );
+        assert_eq!(find_program("/nonexistent/tool", Some(&path)), None);
+    }
+}

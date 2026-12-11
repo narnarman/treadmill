@@ -8,11 +8,16 @@ use treadmill_core::{
     Action, CampaignState, CampaignStatus, Event, HaltReason, IdleReason, Phase, PhaseOutcome,
     PhaseState, Policy, StepState, Timestamp, decide,
 };
+use treadmill_core::{Source, WAIT_REVIEW};
+use treadmill_engine::control;
+use treadmill_engine::names;
+use treadmill_engine::ports::{StopAction, StopRequest};
 use treadmill_ledger::{Error as LedgerError, Head, RunLock, ScanReport, scan_anchored};
 
 use crate::campaign::{AnchorPolicy, Campaign, Layout, OpenNotes, read_anchor, replay_read_only};
 use crate::checks;
 use crate::cli::{Cli, Command, ConfigCommand, GateCommand, LedgerCommand};
+use crate::engine;
 use crate::error::CliError;
 use crate::paths::{Env, resolve_state_dir, validate_campaign_name};
 
@@ -56,9 +61,24 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         || resolve_state_dir(cli.location.state_dir.as_deref(), campaign, env).map(Layout::new);
 
     match &cli.command {
-        Command::Init { mission } => init(&layout()?, campaign, mission, now, io),
+        Command::Init {
+            mission,
+            repo,
+            base,
+        } => init(
+            &layout()?,
+            campaign,
+            mission,
+            repo.as_deref().map(|repo| (repo, base.as_str())),
+            now,
+            io,
+        ),
+        Command::Attach { repo, base } => engine::attach(&layout()?, campaign, repo, base, now, io),
+        Command::Tick(args) => engine::tick(&layout()?, campaign, args, now, io),
+        Command::Doctor { json } => engine::doctor(&layout()?, campaign, *json, now, io),
         Command::Status { json } => status(&layout()?, campaign, *json, now, io),
-        Command::Pause { reason } => pause(&layout()?, campaign, reason, now, io),
+        Command::Pause { reason } => hold(&layout()?, campaign, StopAction::Pause, reason, now, io),
+        Command::Stop { reason } => hold(&layout()?, campaign, StopAction::Stop, reason, now, io),
         Command::Resume => resume(&layout()?, campaign, now, io),
         Command::Ledger { command } => match command {
             LedgerCommand::Verify { json } => verify(&layout()?, *json, io),
@@ -74,7 +94,7 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
     }
 }
 
-fn report_open_notes(notes: &OpenNotes, io: &mut Io<'_>) {
+pub(crate) fn report_open_notes(notes: &OpenNotes, io: &mut Io<'_>) {
     if let Some(repair) = &notes.repaired {
         io.note(format_args!(
             "cut {} bytes of an unfinished record off the journal; they are kept in {}",
@@ -85,7 +105,7 @@ fn report_open_notes(notes: &OpenNotes, io: &mut Io<'_>) {
 }
 
 /// Fails when `--campaign` names another campaign than the one on disk.
-fn check_name(state: &CampaignState, expected: Option<&str>) -> Result<(), CliError> {
+pub(crate) fn check_name(state: &CampaignState, expected: Option<&str>) -> Result<(), CliError> {
     match (&state.campaign, expected) {
         (Some(info), Some(expected)) if info.name != expected => Err(CliError::Usage(format!(
             "the state directory belongs to campaign {:?}, not {expected:?}",
@@ -117,6 +137,7 @@ fn init(
     layout: &Layout,
     name: Option<&str>,
     mission: &str,
+    source: Option<(&str, &str)>,
     now: Timestamp,
     io: &mut Io<'_>,
 ) -> Result<(), CliError> {
@@ -136,6 +157,11 @@ fn init(
             mission.len()
         )));
     }
+    // Checked before anything is written: a campaign must not be left
+    // half made by a mistyped path.
+    let attached = source
+        .map(|(repo, base)| engine::attachment(repo, base))
+        .transpose()?;
 
     let (mut campaign, notes) = Campaign::open(layout, now, true, AnchorPolicy::Enforce)?;
     report_open_notes(&notes, io);
@@ -156,12 +182,31 @@ fn init(
     io.say(format_args!(
         "created campaign {name} in {}",
         layout.root().display()
-    ))
+    ))?;
+    match attached {
+        Some(event) => {
+            campaign.record(now, &event)?;
+            if let Event::CampaignAttached { repo, base } = &event {
+                io.say(format_args!("attached to {repo}, branch {base}"))?;
+            }
+            Ok(())
+        }
+        None => io.say(format_args!(
+            "it has no repository yet: `treadmill attach --repo <URL|DIR>` gives it one"
+        )),
+    }
 }
 
-fn pause(
+/// `pause` and `stop`.
+///
+/// With no engine at work the two are the same thing, a record in the
+/// ledger. With an engine at work the ledger is not ours to write, so the
+/// engine is asked, and the two differ in what it does with the step it is
+/// running.
+fn hold(
     layout: &Layout,
     expected: Option<&str>,
+    action: StopAction,
     reason: &str,
     now: Timestamp,
     io: &mut Io<'_>,
@@ -170,7 +215,12 @@ fn pause(
     if reason.is_empty() {
         return Err(CliError::Usage("the reason must not be empty".to_owned()));
     }
-    let mut campaign = open_existing(layout, expected, now, io)?;
+    let mut campaign = match open_existing(layout, expected, now, io) {
+        Err(CliError::Busy { .. }) => {
+            return engine::ask_running_engine(layout, action, reason, now, io);
+        }
+        other => other?,
+    };
     match &campaign.state().status {
         CampaignStatus::Paused { reason, since } => {
             io.say(format_args!("already paused since {since}: {reason}"))
@@ -186,9 +236,22 @@ fn pause(
                     reason: reason.to_owned(),
                 },
             )?;
+            // The record says it now; a request left for an engine that is
+            // gone would only pause the campaign a second time.
+            withdraw_request(layout)?;
             io.say(format_args!("paused: {reason}"))
         }
     }
+}
+
+/// Removes a request that was left for a running engine.
+fn withdraw_request(layout: &Layout) -> Result<bool, CliError> {
+    let waiting = control::read_request(layout.root()).is_some();
+    control::clear_request(layout.root()).map_err(CliError::io(format!(
+        "cannot remove {}",
+        control::request_path(layout.root()).display()
+    )))?;
+    Ok(waiting)
 }
 
 fn resume(
@@ -197,8 +260,27 @@ fn resume(
     now: Timestamp,
     io: &mut Io<'_>,
 ) -> Result<(), CliError> {
-    let mut campaign = open_existing(layout, expected, now, io)?;
+    let mut campaign = match open_existing(layout, expected, now, io) {
+        // The ledger is the running engine's, but a request it has not
+        // read yet can still be taken back.
+        Err(CliError::Busy { .. }) if withdraw_request(layout)? => {
+            return io.say(format_args!(
+                "an engine is at work on the campaign. The request that was waiting for it is \
+                 withdrawn; if the engine had read it already, the campaign is paused, and \
+                 `treadmill status` says so"
+            ));
+        }
+        other => other?,
+    };
+    // Resuming is the operator's last word: a request to pause that no
+    // engine has read yet is withdrawn with it.
+    let withdrawn = withdraw_request(layout)?;
     let was = match &campaign.state().status {
+        CampaignStatus::Active if withdrawn => {
+            return io.say(format_args!(
+                "already active; the request to pause that was waiting is withdrawn"
+            ));
+        }
         CampaignStatus::Active => return io.say(format_args!("already active")),
         CampaignStatus::Paused { reason, .. } => format!("was paused: {reason}"),
         CampaignStatus::Halted { reason, .. } => format!("was halted: {}", describe_halt(reason)),
@@ -317,12 +399,17 @@ fn status(
         });
     }
     let next = decide(&state, now, &Policy::default());
+    let request = control::read_request(layout.root());
 
     if as_json {
         return io.json(&json!({
             "state_dir": layout.root(),
             "engine": engine,
             "engine_pid": engine_pid,
+            "request": request.as_ref().map(|request| json!({
+                "action": request_name(request.action),
+                "reason": request.reason,
+            })),
             "ledger": {
                 "records": report.records,
                 "segments": report.segments,
@@ -335,7 +422,12 @@ fn status(
         }));
     }
 
-    for line in render_status(&state, &report, engine, engine_pid, &next) {
+    let seen = Seen {
+        engine,
+        engine_pid,
+        request: request.as_ref(),
+    };
+    for line in render_status(&state, &report, &seen, &next) {
         io.say(format_args!("{line}"))?;
     }
     for warning in &warnings {
@@ -344,7 +436,21 @@ fn status(
     Ok(())
 }
 
-fn plural(count: u64, one: &str, many: &str) -> String {
+fn request_name(action: StopAction) -> &'static str {
+    match action {
+        StopAction::Pause => "pause",
+        StopAction::Stop => "stop",
+    }
+}
+
+/// What `status` saw outside the ledger.
+struct Seen<'a> {
+    engine: Engine,
+    engine_pid: Option<u32>,
+    request: Option<&'a StopRequest>,
+}
+
+pub(crate) fn plural(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
@@ -363,7 +469,7 @@ fn snake(value: &impl Serialize) -> String {
     }
 }
 
-fn describe_halt(reason: &HaltReason) -> String {
+pub(crate) fn describe_halt(reason: &HaltReason) -> String {
     match reason {
         HaltReason::Breaker {
             consecutive_failures,
@@ -431,6 +537,12 @@ fn describe_next(action: &Action) -> String {
         Action::Wait {
             until: None,
             reason,
+        } if reason == WAIT_REVIEW => {
+            "look whether a person has decided the change that is waiting".to_owned()
+        }
+        Action::Wait {
+            until: None,
+            reason,
         } => format!("wait for {reason}"),
         Action::ClearWait => "end the wait: its deadline has passed".to_owned(),
         Action::StartWait { until, reason } => format!("wait until {until} ({reason})"),
@@ -472,8 +584,7 @@ fn describe_next(action: &Action) -> String {
 fn render_status(
     state: &CampaignState,
     report: &ScanReport,
-    engine: Engine,
-    engine_pid: Option<u32>,
+    seen: &Seen<'_>,
     next: &Action,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -482,6 +593,13 @@ fn render_status(
     if let Some(info) = &state.campaign {
         row("campaign", info.name.clone());
         row("mission", info.mission.clone());
+        row(
+            "repository",
+            match &info.source {
+                Some(Source { repo, base }) => format!("{repo}, branch {base}"),
+                None => "none yet; `treadmill attach` gives the campaign one".to_owned(),
+            },
+        );
     }
     row(
         "status",
@@ -495,13 +613,23 @@ fn render_status(
     );
     row(
         "engine",
-        match (engine, engine_pid) {
+        match (seen.engine, seen.engine_pid) {
             (Engine::Running, Some(pid)) => format!("running (process {pid})"),
             (Engine::Running, None) => "running".to_owned(),
             (Engine::NotRunning, _) => "not running".to_owned(),
             (Engine::Unknown, _) => "unknown (the lock cannot be probed)".to_owned(),
         },
     );
+    if let Some(request) = seen.request {
+        row(
+            "request",
+            format!(
+                "to {}, not yet read by an engine: {}",
+                request_name(request.action),
+                request.reason
+            ),
+        );
+    }
     if let Some(info) = &state.campaign {
         row("created", info.created_at.to_string());
     }
@@ -522,6 +650,13 @@ fn render_status(
             "waiting",
             match wait.until {
                 Some(until) => format!("until {until}: {}", wait.reason),
+                None if wait.reason == WAIT_REVIEW => {
+                    let iter = state.next_iter.saturating_sub(1);
+                    format!(
+                        "for a person to decide the change of iteration {iter} (branch {})",
+                        names::branch(iter)
+                    )
+                }
                 None => format!("for {}", wait.reason),
             },
         );

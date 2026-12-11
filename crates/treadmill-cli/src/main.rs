@@ -1,14 +1,15 @@
 //! The `treadmill` command.
 //!
-//! So far the command covers the ground the engine stands on: creating a
-//! campaign, reading where it stands, pausing and resuming it, checking its
-//! ledger, checking its configuration, and running its gates. The loop
-//! itself arrives with the next milestones.
+//! The command creates a campaign and attaches it to a repository, wakes
+//! the engine (`tick`), checks that a tick can run (`doctor`), shows where
+//! the campaign stands, pauses, stops and resumes it, checks its ledger and
+//! its configuration, and runs its gates by hand.
 
 mod campaign;
 mod checks;
 mod cli;
 mod commands;
+mod engine;
 mod error;
 mod paths;
 mod signals;

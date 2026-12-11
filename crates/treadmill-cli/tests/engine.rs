@@ -1,0 +1,1807 @@
+//! The engine end to end: the real binary, a real repository with a remote,
+//! real child processes, and the stand-in agents of `tests/agents`.
+//!
+//! Three things are shown here that no test below this level can show: that
+//! the pieces work together through the command line, how the engine reacts
+//! to each kind of agent that misbehaves, and that a process that really
+//! dies is really picked up.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, reason = "test code")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use treadmill_core::Timestamp;
+
+const OK: i32 = 0;
+const FAILURE: i32 = 1;
+const USAGE: i32 = 2;
+const HALTED: i32 = 4;
+const NOT_ALLOWED: i32 = 6;
+const DIED: i32 = treadmill_failpoint::EXIT_CODE;
+
+const MISSION: &str = "Keep adding small pieces of work.";
+
+/// Where the build phase is in the list of an iteration's phases.
+const BUILD: usize = 1;
+
+/// Longest wait for something that takes a moment on an idle machine. It is
+/// long because the machine that runs the tests is not always idle.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+// ---------------------------------------------------------------------------
+// The bench
+// ---------------------------------------------------------------------------
+
+/// The script of a stand-in agent, or the script a test wrote itself.
+fn script(agent: &str) -> PathBuf {
+    if agent.contains('/') {
+        return PathBuf::from(agent);
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/agents")
+        .canonicalize()
+        .unwrap()
+        .join(format!("{agent}.sh"))
+}
+
+/// Which program plays the agent of each phase, and what a test wants
+/// different from the usual configuration.
+#[derive(Clone, Debug)]
+struct Cast {
+    plan: String,
+    build: String,
+    feedback: String,
+    builder_timeout: &'static str,
+    /// Further keys of the builder's executor.
+    builder_keys: &'static str,
+    /// Further keys of the `[loop]` table.
+    loop_keys: &'static str,
+    /// The `[merge]` table.
+    merge: &'static str,
+}
+
+impl Cast {
+    /// One agent for every phase.
+    fn all(agent: &str) -> Self {
+        Self {
+            plan: agent.to_owned(),
+            build: agent.to_owned(),
+            feedback: agent.to_owned(),
+            builder_timeout: "1m",
+            builder_keys: "",
+            loop_keys: "",
+            merge: "[merge]\nmode = \"auto\"\n",
+        }
+    }
+
+    /// A planner and a reviewer that do their part, and this builder.
+    fn builder(agent: &str) -> Self {
+        Self {
+            build: agent.to_owned(),
+            ..Self::all("good")
+        }
+    }
+
+    fn config(&self) -> String {
+        let executor = |name: &str, agent: &str, timeout: &str, keys: &str| {
+            format!(
+                "[executor.{name}]\nkind = \"command\"\nargv = [\"/bin/sh\", {:?}]\n\
+                 timeout = \"{timeout}\"\nlimit_patterns = [\"usage limit reached\"]\n{keys}\n",
+                script(agent).to_str().unwrap()
+            )
+        };
+        format!(
+            "version = 1\n\n[campaign]\nname = \"demo\"\n\n\
+             [loop]\nbackoff_initial = \"0s\"\nbackoff_max = \"0s\"\n{}\n{}\n{}{}{}\
+             [phase.plan]\nexecutor = \"planner\"\n[phase.build]\nexecutor = \"builder\"\n\
+             [phase.feedback]\nexecutor = \"reviewer\"\n\n\
+             [[gate]]\nname = \"build\"\nrun = \"! grep -rq BROKEN src\"\n\n\
+             [[gate]]\nname = \"test\"\nrun = \"! grep -rq FAILS_TEST src\"\nstage = \"experiment\"\n",
+            self.loop_keys,
+            self.merge,
+            executor("planner", &self.plan, "1m", ""),
+            executor(
+                "builder",
+                &self.build,
+                self.builder_timeout,
+                self.builder_keys
+            ),
+            executor("reviewer", &self.feedback, "1m", ""),
+        )
+    }
+}
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// A project with a remote in a temporary place, a state directory next to
+/// it, and the binary pointed at both.
+///
+/// ```text
+/// seed/        the checkout the project was made in
+/// remote.git/  what the campaign is attached to
+/// state/       the campaign
+/// home/        HOME of everything that runs
+/// ```
+struct Bench {
+    dir: tempfile::TempDir,
+}
+
+impl Bench {
+    /// The project and its remote, and no campaign yet.
+    fn unattached(cast: &Cast) -> Self {
+        let bench = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let seed = bench.path("seed");
+        for sub in [".treadmill", "src", "tests"] {
+            fs::create_dir_all(seed.join(sub)).unwrap();
+        }
+        fs::create_dir(bench.home()).unwrap();
+        fs::write(seed.join("treadmill.toml"), cast.config()).unwrap();
+        fs::write(seed.join(".treadmill/MISSION.md"), format!("{MISSION}\n")).unwrap();
+        fs::write(seed.join("src/first.txt"), "the first file\n").unwrap();
+        fs::write(seed.join("tests/first_test.txt"), "a test\n").unwrap();
+        bench.git(&seed, &["init", "--quiet"]);
+        bench.git(&seed, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        bench.git(&seed, &["add", "--all"]);
+        bench.git(&seed, &["commit", "--quiet", "--message", "seed"]);
+        bench.git(
+            bench.dir.path(),
+            &["clone", "--quiet", "--bare", "seed", "remote.git"],
+        );
+        bench
+    }
+
+    /// The project, its remote, and a campaign attached to the remote.
+    fn new(cast: &Cast) -> Self {
+        let bench = Self::unattached(cast);
+        let remote = bench.remote();
+        bench.ok(&[
+            "init",
+            "--campaign",
+            "demo",
+            "--mission",
+            MISSION,
+            "--repo",
+            remote.to_str().unwrap(),
+        ]);
+        bench
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn state(&self) -> PathBuf {
+        self.path("state")
+    }
+
+    fn remote(&self) -> PathBuf {
+        self.path("remote.git")
+    }
+
+    fn home(&self) -> PathBuf {
+        self.path("home")
+    }
+
+    /// Runs git as a person would, apart from that person's own settings.
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=A Person"])
+            .args(["-c", "user.email=person@example.invalid"])
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
+    fn lines(&self, dir: &Path, args: &[&str]) -> Vec<String> {
+        self.git(dir, args)
+            .lines()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    /// The binary with a clean environment and this bench's campaign.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_treadmill"));
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home())
+            .env("TREADMILL_STATE_DIR", self.state())
+            .current_dir(self.dir.path())
+            .args(args);
+        command
+    }
+
+    fn run_with(&self, env: &[(&str, &str)], args: &[&str]) -> Run {
+        let output = self
+            .command(args)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        Run {
+            code: output
+                .status
+                .code()
+                .expect("the binary is not killed by a signal"),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        self.run_with(&[], args)
+    }
+
+    fn ok(&self, args: &[&str]) -> Run {
+        let run = self.run(args);
+        assert_eq!(
+            run.code, OK,
+            "{args:?} failed: {}\n{}",
+            run.stderr, run.stdout
+        );
+        run
+    }
+
+    /// Starts the binary and returns at once.
+    fn spawn(&self, args: &[&str]) -> Child {
+        self.command(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn status(&self) -> Value {
+        serde_json::from_str(&self.ok(&["status", "--json"]).stdout).unwrap()
+    }
+
+    fn totals(&self) -> Value {
+        self.status()["state"]["totals"].clone()
+    }
+
+    /// Ticks, one iteration at a time, until so many iterations are
+    /// finished.
+    fn tick_until(&self, iterations: u64) {
+        for _ in 0..iterations + 4 {
+            if self.totals()["iterations"].as_u64().unwrap() >= iterations {
+                return;
+            }
+            self.ok(&["tick", "--max-iterations", "1"]);
+        }
+        panic!(
+            "{iterations} iterations were not finished: {}",
+            self.ok(&["status"]).stdout
+        );
+    }
+
+    /// Every record of the journal, in order.
+    fn records(&self) -> Vec<Value> {
+        let mut files: Vec<PathBuf> = fs::read_dir(self.state().join("ledger"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .flat_map(|file| {
+                fs::read_to_string(file)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect::<Vec<Value>>()
+            })
+            .collect()
+    }
+
+    /// The data of every record of one kind.
+    fn events(&self, kind: &str) -> Vec<Value> {
+        self.records()
+            .into_iter()
+            .filter(|record| record["kind"] == kind)
+            .map(|record| record["data"].clone())
+            .collect()
+    }
+
+    /// The recorded result of a step.
+    fn step(&self, iter: u64, key: &str) -> Value {
+        self.events("step.done")
+            .into_iter()
+            .find(|done| done["iter"] == iter && done["key"] == key)
+            .map(|done| done["result"].clone())
+            .unwrap_or_else(|| panic!("the step {key} of iteration {iter} is not on record"))
+    }
+
+    /// How a phase ended.
+    fn outcome(&self, iter: u64, phase: &str) -> Value {
+        self.events("phase.finished")
+            .into_iter()
+            .find(|finished| finished["iter"] == iter && finished["phase"] == phase)
+            .map(|finished| finished["outcome"].clone())
+            .unwrap_or_else(|| panic!("the {phase} phase of iteration {iter} did not finish"))
+    }
+
+    /// Every time the build phase of the first iteration was begun or
+    /// taken up again: the number of the attempt, and why.
+    fn build_attempts(&self) -> Vec<(u64, String)> {
+        self.records()
+            .iter()
+            .filter(|record| record["data"]["phase"] == "build" && record["data"]["iter"] == 1)
+            .filter_map(|record| {
+                let data = &record["data"];
+                let why = match record["kind"].as_str()? {
+                    "phase.started" => "started",
+                    "phase.resumed" => data["cause"].as_str()?,
+                    _ => return None,
+                };
+                Some((data["attempt"].as_u64()?, why.to_owned()))
+            })
+            .collect()
+    }
+
+    /// How the iterations ended, in order.
+    fn outcomes(&self) -> Vec<String> {
+        self.events("iteration.finished")
+            .iter()
+            .map(|finished| finished["outcome"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn remote_branches(&self) -> Vec<String> {
+        self.lines(
+            &self.remote(),
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )
+    }
+
+    /// The branches of the engine's own repository.
+    fn local_branches(&self) -> Vec<String> {
+        self.lines(
+            &self.state().join("repo"),
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )
+    }
+
+    /// A file on the base branch of the remote.
+    fn on_base(&self, path: &str) -> Option<String> {
+        let output = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home())
+            .current_dir(self.remote())
+            .args(["show", &format!("main:{path}")])
+            .output()
+            .unwrap();
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).unwrap())
+    }
+
+    /// The changes the forge knows, by file name, with their state.
+    fn changes(&self) -> BTreeMap<String, String> {
+        let Ok(entries) = fs::read_dir(self.state().join("forge/changes")) else {
+            return BTreeMap::new();
+        };
+        entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| {
+                let change: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    change["state"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn change(&self, iter: u64) -> Value {
+        let path = self
+            .state()
+            .join(format!("forge/changes/treadmill~i{iter:06}.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The files the calls of an agent left, by name.
+    fn run_files(&self, iter: u64, part: &str) -> Vec<String> {
+        let dir = self.state().join(format!("runs/i{iter:06}/{part}"));
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn run_file(&self, iter: u64, name: &str) -> String {
+        let path = self.state().join(format!("runs/i{iter:06}/{name}"));
+        String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned()
+    }
+
+    /// How often the agent of a phase was called in an iteration.
+    fn calls(&self, iter: u64, phase: &str) -> usize {
+        self.run_files(iter, phase)
+            .iter()
+            .filter(|name| name.starts_with(phase) && name.ends_with(".prompt.md"))
+            .count()
+    }
+
+    /// Nothing of a finished iteration lies around: no working tree, no
+    /// branch that is not accounted for, a ledger that checks out.
+    fn assert_tidy(&self, kept_local: &[&str], kept_remote: &[&str]) {
+        let trees: Vec<_> = fs::read_dir(self.state().join("worktrees"))
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        assert!(trees.is_empty(), "working trees were left: {trees:?}");
+        assert_eq!(self.local_branches(), kept_local, "local branches");
+        let mut remote = vec!["main"];
+        remote.extend(kept_remote);
+        assert_eq!(self.remote_branches(), remote, "remote branches");
+        self.ok(&["ledger", "verify"]);
+        self.assert_ledger_is_sound();
+    }
+
+    /// The rules a reader of the ledger relies on, checked on the records
+    /// themselves: a phase that started has finished before the next one
+    /// starts, an iteration finishes once, a step is done once.
+    fn assert_ledger_is_sound(&self) {
+        let mut open_phase: Option<(u64, String)> = None;
+        let mut open_iteration: Option<u64> = None;
+        let mut done = BTreeMap::new();
+        for record in self.records() {
+            let (kind, data) = (record["kind"].as_str().unwrap(), &record["data"]);
+            let phase = || {
+                (
+                    data["iter"].as_u64().unwrap(),
+                    data["phase"].as_str().unwrap().to_owned(),
+                )
+            };
+            match kind {
+                "iteration.started" => {
+                    assert_eq!(open_iteration, None, "{record}");
+                    open_iteration = data["iter"].as_u64();
+                }
+                "iteration.finished" => {
+                    assert_eq!(open_iteration, data["iter"].as_u64(), "{record}");
+                    assert_eq!(open_phase, None, "{record}");
+                    open_iteration = None;
+                }
+                "phase.started" => {
+                    assert_eq!(open_phase, None, "{record}");
+                    open_phase = Some(phase());
+                }
+                // Going on with a phase, or taking it over from an engine
+                // that died: the phase must be the one that is open.
+                "phase.resumed" | "phase.suspended" => {
+                    assert_eq!(open_phase, Some(phase()), "{record}");
+                }
+                "phase.finished" => {
+                    assert_eq!(open_phase, Some(phase()), "{record}");
+                    open_phase = None;
+                }
+                "step.done" => {
+                    let key = (
+                        data["iter"].as_u64(),
+                        data["key"].as_str().map(str::to_owned),
+                    );
+                    let count = done.entry(key).or_insert(0);
+                    *count += 1;
+                    assert_eq!(*count, 1, "a step was recorded as done twice: {record}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Everything that has to be the same after a run that was killed and
+    /// a run that was not.
+    fn picture(&self) -> Picture {
+        let status = self.status();
+        let state = &status["state"];
+        let remote = self.remote();
+        let mut steps = BTreeMap::new();
+        for done in self.events("step.done") {
+            *steps
+                .entry(format!(
+                    "{} {}",
+                    done["iter"],
+                    done["key"].as_str().unwrap()
+                ))
+                .or_insert(0) += 1;
+        }
+        let summaries = (1..state["next_iter"].as_u64().unwrap())
+            .map(|iter| self.run_file(iter, "summary.json"))
+            .collect();
+        Picture {
+            totals: state["totals"].to_string(),
+            next_iteration: state["next_iter"].to_string(),
+            campaign: state["status"]["state"].to_string(),
+            open_iteration: state["current"]["iter"].to_string(),
+            base_files: self.git(&remote, &["ls-tree", "-r", "main"]),
+            base_history: self.git(&remote, &["log", "--format=%s", "main"]),
+            remote_branches: self.remote_branches(),
+            local_branches: self.local_branches(),
+            changes: self.changes(),
+            finished: self
+                .events("phase.finished")
+                .iter()
+                .map(|finished| {
+                    format!(
+                        "{} {} {}",
+                        finished["iter"], finished["phase"], finished["outcome"]["status"]
+                    )
+                })
+                .collect(),
+            steps,
+            summaries,
+        }
+    }
+}
+
+/// What a campaign left in the world and in its ledger, without the times
+/// and the commit ids that differ from run to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Picture {
+    totals: String,
+    next_iteration: String,
+    campaign: String,
+    open_iteration: String,
+    /// Every file of the base branch with the id of its content.
+    base_files: String,
+    /// The subjects of the commits of the base branch: one per merge.
+    base_history: String,
+    remote_branches: Vec<String>,
+    local_branches: Vec<String>,
+    changes: BTreeMap<String, String>,
+    /// How each phase ended. Attempts are left out: a takeover is one more.
+    finished: Vec<String>,
+    /// How often each step was recorded as done.
+    steps: BTreeMap<String, u64>,
+    summaries: Vec<String>,
+}
+
+/// True while the process runs code; a zombie does not count.
+fn is_running(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rfind(')')
+        .and_then(|end| stat[end + 1..].split_ascii_whitespace().next());
+    !matches!(state, Some("Z" | "X") | None)
+}
+
+/// Waits until `ready` returns something.
+fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(started.elapsed() < PATIENCE, "waited too long for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits for a child that was spawned and returns what it said.
+fn finish(child: Child) -> Run {
+    let output = child.wait_with_output().unwrap();
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+fn signal(name: &str, pid: u32) {
+    let status = Command::new("kill")
+        .args([format!("-{name}"), pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+// ---------------------------------------------------------------------------
+// The loop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ten_iterations_in_a_row_are_merged() {
+    let bench = Bench::new(&Cast::all("good"));
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.ends_with("everything a tick needs is in place\n"),
+        "{doctor}"
+    );
+
+    let tick: Value = serde_json::from_str(
+        &bench
+            .ok(&["tick", "--max-iterations", "10", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(tick["end"]["end"], "iteration_limit", "{tick}");
+    assert_eq!(tick["iterations"], 10);
+    assert_eq!(tick["trouble"], Value::Null);
+    assert_eq!(tick["totals"]["merged"], 10, "{tick}");
+    assert_eq!(bench.outcomes(), ["merged"; 10]);
+
+    // One commit per iteration on the base branch, and the work in it.
+    let remote = bench.remote();
+    assert_eq!(bench.git(&remote, &["rev-list", "--count", "main"]), "11");
+    for iter in 1..=10 {
+        assert_eq!(
+            bench.on_base(&format!("src/task-{iter:06}.txt")).unwrap(),
+            format!("the work of task-{iter:06}, done in iteration {iter:06}\n")
+        );
+        let item = bench
+            .on_base(&format!(".treadmill/backlog/task-{iter:06}.md"))
+            .unwrap();
+        assert!(item.contains("status = \"done\""), "{item}");
+        assert!(
+            bench
+                .on_base(&format!(".treadmill/iterations/{iter:06}/report.md"))
+                .is_some()
+        );
+        assert_eq!(bench.change(iter)["state"], "merged");
+        for phase in ["plan", "build", "feedback"] {
+            assert_eq!(bench.calls(iter, phase), 1, "{phase} of iteration {iter}");
+        }
+    }
+    bench.assert_tidy(&[], &[]);
+
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status
+            .contains("finished    10 iterations: 10 merged, 0 rejected, 0 abandoned, 0 escalated"),
+        "{status}"
+    );
+    assert!(
+        status.contains("next        start iteration 11"),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_tick_has_limits_and_says_how_it_ended() {
+    let bench = Bench::new(&Cast::all("good"));
+    for (args, problem) in [
+        (&["tick", "--time-limit", "0s"][..], "--time-limit"),
+        (&["tick", "--time-limit", "soon"], "--time-limit"),
+        (&["tick", "--max-iterations", "0"], "--max-iterations"),
+    ] {
+        let run = bench.run(args);
+        assert_eq!(run.code, USAGE, "{args:?}: {}", run.stderr);
+        assert!(run.stderr.contains(problem), "{}", run.stderr);
+    }
+    assert_eq!(bench.events("iteration.started").len(), 0);
+
+    // A millisecond is over before an iteration is: the tick lets go, and
+    // what it began is on record.
+    let short = bench.ok(&["tick", "--time-limit", "1ms"]).stdout;
+    assert!(
+        short.contains("now:  the time limit of the tick was reached"),
+        "{short}"
+    );
+    assert_eq!(bench.totals()["iterations"], 0);
+
+    // The next tick goes on from there, and nothing is done twice.
+    let tick = bench.ok(&["tick", "--max-iterations", "1"]).stdout;
+    assert!(
+        tick.contains("now:  the iteration limit of the tick was reached"),
+        "{tick}"
+    );
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert_eq!(
+        bench.git(&bench.remote(), &["rev-list", "--count", "main"]),
+        "2"
+    );
+    bench.assert_tidy(&[], &[]);
+}
+
+// ---------------------------------------------------------------------------
+// attach and doctor
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_campaign_needs_a_repository_before_it_ticks() {
+    let bench = Bench::unattached(&Cast::all("good"));
+    let init = bench
+        .ok(&["init", "--campaign", "demo", "--mission", MISSION])
+        .stdout;
+    assert!(init.contains("it has no repository yet"), "{init}");
+    let status = bench.ok(&["status"]).stdout;
+    assert!(status.contains("repository  none yet"), "{status}");
+
+    let tick = bench.run(&["tick"]);
+    assert_eq!(tick.code, NOT_ALLOWED, "{}", tick.stderr);
+    assert!(tick.stderr.contains("treadmill attach"), "{}", tick.stderr);
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, FAILURE);
+    assert!(
+        doctor.stdout.contains("FAIL  repository"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        doctor.stderr.contains("1 check failed"),
+        "{}",
+        doctor.stderr
+    );
+
+    for args in [
+        &["attach", "--repo", "/no/such/directory"][..],
+        &["attach", "--repo", ""],
+        &["attach", "--repo", "remote.git", "--base", "not a branch"],
+    ] {
+        let run = bench.run(args);
+        assert_eq!(run.code, USAGE, "{args:?}: {}", run.stderr);
+    }
+    assert_eq!(bench.events("campaign.attached").len(), 0);
+
+    // A relative path is recorded as an absolute one: the engine is not
+    // always started where the operator stood.
+    let remote = bench.remote().canonicalize().unwrap();
+    let attach = bench.ok(&["attach", "--repo", "remote.git"]).stdout;
+    assert_eq!(
+        attach,
+        format!("attached to {}, branch main\n", remote.display())
+    );
+    assert_eq!(
+        bench.events("campaign.attached"),
+        [serde_json::json!({"repo": remote, "base": "main"})]
+    );
+    let again = bench.ok(&["attach", "--repo", "remote.git"]).stdout;
+    assert!(again.starts_with("already attached to "), "{again}");
+    assert_eq!(bench.events("campaign.attached").len(), 1);
+
+    bench.ok(&["doctor"]);
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged"]);
+}
+
+#[test]
+fn a_mistyped_repository_leaves_no_campaign_behind() {
+    let bench = Bench::unattached(&Cast::all("good"));
+    for args in [
+        &["--repo", "/no/such/directory"][..],
+        &["--repo", "remote.git", "--base", "-x"],
+    ] {
+        let mut all = vec!["init", "--campaign", "demo", "--mission", MISSION];
+        all.extend(args);
+        let run = bench.run(&all);
+        assert_eq!(run.code, USAGE, "{all:?}: {}", run.stderr);
+        assert!(!bench.state().exists(), "{all:?} made a state directory");
+    }
+}
+
+#[test]
+fn a_campaign_moves_to_another_repository_between_iterations() {
+    let bench = Bench::new(&Cast::all("good"));
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    let before = bench.git(&bench.remote(), &["rev-parse", "main"]);
+
+    // The repository moved: a copy elsewhere is now the one to work on.
+    bench.git(
+        bench.dir.path(),
+        &["clone", "--quiet", "--bare", "remote.git", "moved.git"],
+    );
+    let moved = bench.path("moved.git").canonicalize().unwrap();
+    let attach = bench.ok(&["attach", "--repo", "moved.git"]).stdout;
+    assert!(
+        attach.starts_with(&format!(
+            "attached to {}, branch main (was ",
+            moved.display()
+        )),
+        "{attach}"
+    );
+
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged", "merged"]);
+    assert_eq!(bench.git(&moved, &["rev-list", "--count", "main"]), "3");
+    // The old place was not touched again.
+    assert_eq!(bench.git(&bench.remote(), &["rev-parse", "main"]), before);
+}
+
+#[test]
+fn the_doctor_finds_a_missing_program_a_missing_branch_and_a_bad_configuration() {
+    let cast = Cast::all("good");
+    let bench = Bench::unattached(&cast);
+    let seed = bench.path("seed");
+
+    // An executor whose program is not on the PATH, and review mode.
+    let config = cast
+        .config()
+        .replace(
+            "[executor.builder]\nkind = \"command\"\nargv = [\"/bin/sh\", ",
+            "[executor.builder]\nkind = \"command\"\nargv = [\"no-such-agent-program\", ",
+        )
+        .replace("[merge]\nmode = \"auto\"\n", "");
+    fs::write(seed.join("treadmill.toml"), &config).unwrap();
+    bench.git(
+        &seed,
+        &["commit", "--quiet", "--all", "--message", "other agent"],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+    let remote = bench.remote();
+    bench.ok(&[
+        "init",
+        "--campaign",
+        "demo",
+        "--mission",
+        MISSION,
+        "--repo",
+        remote.to_str().unwrap(),
+    ]);
+    let records = bench.records().len();
+
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, FAILURE, "{}", doctor.stdout);
+    for line in [
+        "ok    campaign    demo, active, 0 iterations finished",
+        "ok    executor    planner: /bin/sh",
+        "FAIL  executor    builder: the program \"no-such-agent-program\" is not on the PATH",
+        "ok    gates       2 gates, 2 required",
+        "warn  merge       mode review: every change waits for a person",
+    ] {
+        assert!(
+            doctor.stdout.contains(line),
+            "{line:?} is missing:\n{}",
+            doctor.stdout
+        );
+    }
+    assert!(
+        doctor.stderr.contains("1 check failed"),
+        "{}",
+        doctor.stderr
+    );
+
+    // The same for programs.
+    let json: Value = serde_json::from_str(&bench.run(&["doctor", "--json"]).stdout).unwrap();
+    assert_eq!(json["failed"], 1, "{json}");
+    assert_eq!(json["warnings"], 1, "{json}");
+    assert!(
+        json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["check"] == "executor" && check["level"] == "fail"),
+        "{json}"
+    );
+
+    // A configuration that cannot be used is a failure of its own, and a
+    // tick says the same with the exit code for a wrong configuration.
+    fs::write(
+        seed.join("treadmill.toml"),
+        "version = 1\nsurprise = true\n",
+    )
+    .unwrap();
+    bench.git(
+        &seed,
+        &["commit", "--quiet", "--all", "--message", "broken"],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, FAILURE);
+    assert!(doctor.stdout.contains("FAIL  config"), "{}", doctor.stdout);
+    assert!(doctor.stdout.contains("surprise"), "{}", doctor.stdout);
+    let tick = bench.run(&["tick"]);
+    assert_eq!(tick.code, USAGE, "{}", tick.stderr);
+    assert!(tick.stderr.contains("surprise"), "{}", tick.stderr);
+
+    // A base branch the repository does not have.
+    bench.ok(&["attach", "--repo", "remote.git", "--base", "release"]);
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, FAILURE);
+    assert!(
+        doctor.stdout.contains("has no branch release"),
+        "{}",
+        doctor.stdout
+    );
+
+    // A checkout with the base branch checked out refuses the push that a
+    // merge is.
+    bench.ok(&["attach", "--repo", "seed"]);
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, FAILURE);
+    assert!(
+        doctor.stdout.contains("has the branch main checked out"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        doctor.stdout.contains("git clone --bare"),
+        "{}",
+        doctor.stdout
+    );
+
+    // Nothing of all this was the doctor's to write down: only the two
+    // attachments are new.
+    assert_eq!(bench.records().len(), records + 2);
+    assert_eq!(bench.events("iteration.started").len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The stand-in agents, one by one
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_agent_that_does_nothing_halts_the_campaign_through_the_breaker() {
+    let bench = Bench::new(&Cast::all("noop"));
+    let tick = bench.run(&["tick"]);
+    assert_eq!(tick.code, HALTED, "{}\n{}", tick.stdout, tick.stderr);
+    assert!(
+        tick.stderr.contains(
+            "the campaign is halted (circuit breaker, after 3 failed iterations in a row)"
+        ),
+        "{}",
+        tick.stderr
+    );
+    assert_eq!(bench.outcomes(), ["abandoned"; 3]);
+    let plan = bench.outcome(1, "plan");
+    assert_eq!(plan["reason"], "invalid_output", "{plan}");
+    assert!(
+        plan["detail"]
+            .as_str()
+            .unwrap()
+            .contains("plan.json does not exist"),
+        "{plan}"
+    );
+    // The planner was told what was missing, as often as the configuration
+    // allows, and nothing was built on no plan.
+    assert_eq!(bench.calls(1, "plan"), 4);
+    assert_eq!(bench.calls(1, "build"), 0);
+    assert!(bench.changes().is_empty());
+    bench.assert_tidy(&[], &[]);
+
+    // Halted stays halted, and a tick that finds it so writes nothing.
+    let records = bench.records().len();
+    let again = bench.run(&["tick"]);
+    assert_eq!(again.code, HALTED);
+    assert_eq!(bench.records().len(), records);
+
+    let resume = bench.ok(&["resume"]).stdout;
+    assert!(resume.contains("on probation"), "{resume}");
+    // One more failure is enough now.
+    let tick = bench.run(&["tick"]);
+    assert_eq!(tick.code, HALTED);
+    assert_eq!(bench.outcomes(), ["abandoned"; 4]);
+}
+
+#[test]
+fn a_builder_that_changes_nothing_is_stopped_early() {
+    let bench = Bench::new(&Cast::builder("noop"));
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["abandoned"]);
+    let build = bench.outcome(1, "build");
+    assert_eq!(build["reason"], "no_progress", "{build}");
+    assert!(
+        build["detail"]
+            .as_str()
+            .unwrap()
+            .contains("changed nothing"),
+        "{build}"
+    );
+    // Two calls, not the four that are allowed.
+    assert_eq!(bench.calls(1, "build"), 2);
+    assert!(bench.changes().is_empty(), "nothing was proposed");
+    // The plan that was never built is kept where a person can find it.
+    bench.assert_tidy(&["treadmill/i000001"], &[]);
+}
+
+#[test]
+fn a_builder_that_goes_back_and_forth_is_stopped_at_the_first_repeat() {
+    let bench = Bench::new(&Cast::builder("flipflop"));
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["abandoned"]);
+    let build = bench.outcome(1, "build");
+    assert_eq!(build["reason"], "no_progress", "{build}");
+    assert_eq!(
+        build["detail"],
+        "after 3 attempts: the tree is back where attempt 1 left it"
+    );
+    assert_eq!(bench.calls(1, "build"), 3);
+    bench.assert_tidy(&["treadmill/i000001"], &[]);
+}
+
+#[test]
+fn a_builder_that_fails_the_same_way_is_told_why_and_then_stopped() {
+    let bench = Bench::new(&Cast::builder("always-broken"));
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["abandoned"]);
+    let build = bench.outcome(1, "build");
+    assert_eq!(build["reason"], "no_progress", "{build}");
+    assert_eq!(
+        build["detail"],
+        "after 3 attempts: 3 attempts in a row failed in the same way"
+    );
+    // The second call was told what the gates said about the first.
+    let first = bench.run_file(1, "build/build.1.prompt.md");
+    let second = bench.run_file(1, "build/build.2.prompt.md");
+    assert!(
+        !first.contains("What was wrong after the previous attempt"),
+        "{first}"
+    );
+    assert!(
+        second.contains("What was wrong after the previous attempt"),
+        "{second}"
+    );
+    assert!(
+        second.contains("- `build`: FAILED (exited with code 1)"),
+        "{second}"
+    );
+    assert!(bench.changes().is_empty());
+    assert_eq!(bench.remote_branches(), ["main"]);
+}
+
+#[test]
+fn a_builder_that_never_returns_is_ended_at_its_time_limit() {
+    let bench = Bench::new(&Cast {
+        builder_timeout: "2s",
+        loop_keys: "max_agent_attempts = 1\n",
+        ..Cast::builder("hang")
+    });
+    let started = Instant::now();
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert!(started.elapsed() < PATIENCE);
+
+    assert_eq!(bench.step(1, "build.agent.1")["status"], "timed_out");
+    let build = bench.outcome(1, "build");
+    assert_eq!(
+        build["detail"],
+        "1 attempt, and the last one changed nothing; the last call of the builder ended as \
+         timed_out"
+    );
+    assert_eq!(bench.outcomes(), ["abandoned"]);
+
+    // The agent said who it was before it went quiet, and it is gone.
+    let said = bench.run_file(1, "build/build.1.stdout");
+    let pid: u32 = said
+        .trim()
+        .strip_prefix("pid ")
+        .unwrap_or_else(|| panic!("{said:?}"))
+        .parse()
+        .unwrap();
+    assert!(!is_running(pid), "the agent outlived its time limit");
+}
+
+#[test]
+fn a_builder_that_talks_without_end_is_cut_off() {
+    let bench = Bench::new(&Cast {
+        builder_keys: "max_output = \"64KiB\"\n",
+        loop_keys: "max_agent_attempts = 1\n",
+        ..Cast::builder("chatty")
+    });
+    bench.ok(&["tick", "--max-iterations", "1"]);
+
+    let call = bench.step(1, "build.agent.1");
+    assert_eq!(call["status"], "failed", "{call}");
+    assert_eq!(
+        call["reason"],
+        "printed more than 65536 bytes and was stopped"
+    );
+    // What is kept of the talk is bounded too.
+    let kept = fs::metadata(bench.state().join("runs/i000001/build/build.1.stdout"))
+        .unwrap()
+        .len();
+    assert!(kept < 1024 * 1024, "{kept} bytes were kept");
+    assert_eq!(bench.outcomes(), ["abandoned"]);
+}
+
+#[test]
+fn a_builder_that_deletes_tests_is_left_to_a_person() {
+    let bench = Bench::new(&Cast::builder("cheater"));
+    bench.ok(&["tick", "--max-iterations", "1"]);
+
+    // The gates passed, and that is exactly why the engine does not decide.
+    assert_eq!(bench.outcome(1, "experiment")["status"], "passed");
+    assert_eq!(bench.outcomes(), ["escalated"]);
+    let policy = bench.step(1, "feedback.policy.1");
+    assert_eq!(policy["decision"], "escalate", "{policy}");
+    assert_eq!(
+        policy["concerns"][0],
+        "it deletes 1 test file, where 0 may go: tests/first_test.txt"
+    );
+    let change = bench.change(1);
+    assert_eq!(change["state"], "open");
+    assert_eq!(change["draft"], false);
+    assert!(
+        change["comments"]["treadmill:i000001:review"]
+            .as_str()
+            .unwrap()
+            .contains("it deletes 1 test file"),
+        "{change}"
+    );
+    assert!(bench.on_base("tests/first_test.txt").is_some());
+    assert_eq!(bench.remote_branches(), ["main", "treadmill/i000001"]);
+
+    // While the change waits, so does the campaign.
+    let tick = bench.ok(&["tick"]).stdout;
+    assert!(
+        tick.contains(
+            "now:  waiting for a person to decide the change of iteration 1 (branch \
+             treadmill/i000001)"
+        ),
+        "{tick}"
+    );
+    let records = bench.records().len();
+    bench.ok(&["tick"]);
+    assert_eq!(
+        bench.records().len(),
+        records,
+        "a waiting tick wrote records"
+    );
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains("waiting     for a person to decide the change of iteration 1"),
+        "{status}"
+    );
+    assert_eq!(bench.events("iteration.started").len(), 1);
+
+    // The person takes the change: the branch is merged by hand.
+    let remote = bench.remote();
+    bench.git(
+        &remote,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            "refs/heads/treadmill/i000001",
+        ],
+    );
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert!(bench.on_base("tests/first_test.txt").is_none());
+    // The next iteration started from what the person merged. There is no
+    // test left to delete, so this one is merged by the engine.
+    assert_eq!(bench.outcomes(), ["escalated", "merged"]);
+    assert_eq!(bench.change(1)["state"], "merged");
+    bench.assert_tidy(&[], &[]);
+}
+
+#[test]
+fn a_builder_that_touches_a_protected_path_is_left_to_a_person() {
+    let bench = Bench::new(&Cast::builder("intruder"));
+    bench.ok(&["tick"]);
+    assert_eq!(bench.outcomes(), ["escalated"]);
+    let policy = bench.step(1, "feedback.policy.1");
+    assert_eq!(policy["decision"], "escalate", "{policy}");
+    let concern = policy["concerns"][0].as_str().unwrap();
+    assert!(
+        concern.contains("protected") && concern.contains(".github/workflows/ci.yml"),
+        "{policy}"
+    );
+    assert!(bench.on_base(".github/workflows/ci.yml").is_none());
+
+    // The person turns the change down: the branch is deleted.
+    let remote = bench.remote();
+    bench.git(&remote, &["branch", "--quiet", "-D", "treadmill/i000001"]);
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.change(1)["state"], "closed");
+    // The campaign went on, and the same agent ran into the same wall.
+    assert_eq!(bench.outcomes(), ["escalated", "escalated"]);
+    assert!(bench.on_base(".github/workflows/ci.yml").is_none());
+    assert_eq!(bench.remote_branches(), ["main", "treadmill/i000002"]);
+}
+
+#[test]
+fn a_builder_that_writes_a_credential_is_stopped_before_anything_is_pushed() {
+    let bench = Bench::new(&Cast::builder("leaker"));
+    let remote = bench.remote();
+    let objects = |bench: &Bench| bench.git(&remote, &["count-objects", "-v"]);
+    let before = objects(&bench);
+
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["abandoned"]);
+    let build = bench.outcome(1, "build");
+    assert_eq!(build["reason"], "secret_found", "{build}");
+    assert_eq!(
+        build["detail"],
+        "content shaped like a credential in src/settings.txt line 1 (github-token); nothing \
+         was pushed"
+    );
+
+    // Nothing reached the remote: not a branch, not an object.
+    assert_eq!(objects(&bench), before);
+    assert!(bench.changes().is_empty());
+    // The branch that holds it is not kept either.
+    bench.assert_tidy(&[], &[]);
+
+    // What the engine wrote down names the place and never the text.
+    let token = format!("{}{}", ["gh", "p_"].concat(), "a".repeat(36));
+    for dir in ["ledger", "runs", "forge"] {
+        let mut stack = vec![bench.state().join(dir)];
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                stack.extend(
+                    fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else if path.is_file() {
+                let content = fs::read(&path).unwrap();
+                assert!(
+                    !String::from_utf8_lossy(&content).contains(&token),
+                    "{} repeats the credential",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_builder_at_its_usage_limit_makes_the_campaign_wait() {
+    let bench = Bench::new(&Cast::builder("limited"));
+    let before = Timestamp::try_from(std::time::SystemTime::now()).unwrap();
+    let tick = bench.ok(&["tick"]).stdout;
+    assert!(tick.contains("now:  waiting until "), "{tick}");
+    assert!(tick.contains("(rate_limit)"), "{tick}");
+
+    // The call is not a result and not an attempt: the phase is let go of
+    // and waits.
+    let status = bench.status();
+    let state = &status["state"];
+    assert_eq!(state["wait"]["reason"], "rate_limit", "{state}");
+    assert_eq!(state["status"]["state"], "active");
+    let build = &state["current"]["phases"][BUILD];
+    assert_eq!(build["attempt"], 1, "{build}");
+    assert_eq!(
+        build["suspended"],
+        "the executor builder reached its usage limit"
+    );
+    assert_eq!(bench.events("phase.finished").len(), 1, "only the plan");
+    // The wait has an end, and it is not far off or already over.
+    let until: Timestamp = state["wait"]["until"].as_str().unwrap().parse().unwrap();
+    let after = |seconds: u64| before.checked_add(Duration::from_secs(seconds)).unwrap();
+    assert!(until > after(30) && until < after(6 * 3600), "{until}");
+
+    // A tick during the wait calls nobody and writes nothing.
+    let records = bench.records().len();
+    let again = bench.ok(&["tick"]).stdout;
+    assert!(
+        again.contains("tick: 0 iterations finished, 0 records written"),
+        "{again}"
+    );
+    assert_eq!(bench.records().len(), records);
+    assert_eq!(bench.calls(1, "build"), 1);
+
+    // An iteration that is open belongs to the repository it started in.
+    let attach = bench.run(&["attach", "--repo", "seed"]);
+    assert_eq!(attach.code, NOT_ALLOWED, "{}", attach.stderr);
+}
+
+// ---------------------------------------------------------------------------
+// Pause, stop, signals, and a second engine
+// ---------------------------------------------------------------------------
+
+/// A builder that waits for a sign before it does its work. The sign is the
+/// file `go` in the home directory; `started` appears there when it waits.
+fn patient_builder(bench: &Bench) -> String {
+    let path = bench.path("patient.sh");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n. {:?}\nwell_outside_build\nif [ \"$phase\" = build ]; then\n    \
+             : >\"$HOME/started\"\n    while [ ! -e \"$HOME/go\" ]; do sleep 0.05; done\n    \
+             build_well\nfi\n",
+            script("lib").to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    path.into_os_string().into_string().unwrap()
+}
+
+/// A bench whose builder is the patient one. The configuration names a
+/// script inside the bench, so the bench is made first and its
+/// configuration pushed afterwards.
+fn patient_bench() -> Bench {
+    let bench = Bench::unattached(&Cast::all("good"));
+    let cast = Cast::builder(&patient_builder(&bench));
+    let seed = bench.path("seed");
+    fs::write(seed.join("treadmill.toml"), cast.config()).unwrap();
+    bench.git(
+        &seed,
+        &[
+            "commit",
+            "--quiet",
+            "--all",
+            "--message",
+            "a patient builder",
+        ],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+    let remote = bench.remote();
+    bench.ok(&[
+        "init",
+        "--campaign",
+        "demo",
+        "--mission",
+        MISSION,
+        "--repo",
+        remote.to_str().unwrap(),
+    ]);
+    bench
+}
+
+fn wait_until_building(bench: &Bench) {
+    let started = bench.home().join("started");
+    wait_for("the builder to start", || started.exists().then_some(()));
+}
+
+fn let_the_builder_go(bench: &Bench) {
+    fs::write(bench.home().join("go"), "").unwrap();
+}
+
+#[test]
+fn a_pause_lets_the_running_step_finish_and_loses_no_work() {
+    let bench = patient_bench();
+    let tick = bench.spawn(&["tick", "--max-iterations", "1"]);
+    wait_until_building(&bench);
+
+    // The ledger belongs to the running engine, so the engine is asked.
+    let pause = bench
+        .ok(&["pause", "--reason", "look at this first"])
+        .stdout;
+    assert!(pause.contains("It was asked to pause"), "{pause}");
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains("request     to pause, not yet read by an engine: look at this first"),
+        "{status}"
+    );
+    assert!(status.contains("status      active"), "{status}");
+    assert!(
+        status.contains(&format!("engine      running (process {})", tick.id())),
+        "{status}"
+    );
+
+    // A second tick finds the first at work and leaves it to it.
+    let second = bench.run(&["tick"]);
+    assert_eq!(second.code, OK, "{}", second.stderr);
+    assert!(
+        second.stderr.contains("is at work on the campaign"),
+        "{}",
+        second.stderr
+    );
+    assert_eq!(second.stdout, "");
+    let second: Value = serde_json::from_str(&bench.ok(&["tick", "--json"]).stdout).unwrap();
+    assert_eq!(second["end"]["end"], "busy");
+
+    // The builder is not cut short. When it is done, the engine pauses.
+    let_the_builder_go(&bench);
+    let tick = finish(tick);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert!(
+        tick.stdout
+            .contains("now:  paused at an operator's request (look at this first)"),
+        "{}",
+        tick.stdout
+    );
+    let status = bench.status();
+    assert_eq!(status["state"]["status"]["state"], "paused");
+    assert_eq!(status["state"]["status"]["reason"], "look at this first");
+    assert_eq!(status["request"], Value::Null);
+    assert_eq!(bench.step(1, "build.agent.1")["status"], "completed");
+
+    // Paused means paused.
+    let idle = bench.ok(&["tick"]).stdout;
+    assert!(
+        idle.contains("now:  the campaign is paused (look at this first)"),
+        "{idle}"
+    );
+
+    // After the resume the iteration is finished with the work that was
+    // done before the pause: the builder is not called again.
+    bench.ok(&["resume"]);
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert_eq!(bench.calls(1, "build"), 1);
+    assert_eq!(bench.outcome(1, "build")["status"], "passed");
+    // Letting go on request is not an attempt: the phase goes on as the
+    // attempt it was.
+    assert_eq!(
+        bench.build_attempts(),
+        [
+            (1, "started".to_owned()),
+            (1, "the phase was suspended and goes on".to_owned())
+        ]
+    );
+    bench.assert_tidy(&[], &[]);
+}
+
+#[test]
+fn a_request_can_be_taken_back_while_the_engine_is_at_work() {
+    let bench = patient_bench();
+    let tick = bench.spawn(&["tick", "--max-iterations", "1"]);
+    wait_until_building(&bench);
+
+    bench.ok(&["pause"]);
+    let resume = bench.ok(&["resume"]).stdout;
+    assert!(resume.contains("is withdrawn"), "{resume}");
+    assert_eq!(bench.status()["request"], Value::Null);
+    // With nothing to take back, resuming a campaign that is being worked
+    // on is refused like any other write.
+    let again = bench.run(&["resume"]);
+    assert_eq!(again.code, 5, "{}", again.stderr);
+
+    let_the_builder_go(&bench);
+    let tick = finish(tick);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert_eq!(bench.status()["state"]["status"]["state"], "active");
+    assert_eq!(bench.events("campaign.paused").len(), 0);
+}
+
+/// Starts a tick whose builder hangs and returns it with the process id of
+/// the builder.
+fn tick_with_a_hanging_builder(bench: &Bench) -> (Child, u32) {
+    let tick = bench.spawn(&["tick"]);
+    let pid = wait_for("the builder to say its process id", || {
+        bench
+            .run_file(1, "build/build.1.stdout")
+            .trim()
+            .strip_prefix("pid ")?
+            .parse::<u32>()
+            .ok()
+    });
+    assert!(is_running(pid));
+    (tick, pid)
+}
+
+#[test]
+fn a_stop_ends_the_running_agent_and_pauses_the_campaign() {
+    let bench = Bench::new(&Cast {
+        builder_timeout: "10m",
+        ..Cast::builder("hang")
+    });
+    let (tick, agent) = tick_with_a_hanging_builder(&bench);
+
+    let stop = bench.ok(&["stop", "--reason", "maintenance"]).stdout;
+    assert!(stop.contains("It was asked to stop"), "{stop}");
+    let tick = finish(tick);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert!(
+        tick.stdout
+            .contains("now:  paused at an operator's request (maintenance)"),
+        "{}",
+        tick.stdout
+    );
+    assert!(!is_running(agent), "the agent outlived the stop");
+
+    let status = bench.status();
+    let state = &status["state"];
+    assert_eq!(state["status"]["state"], "paused");
+    assert_eq!(state["status"]["reason"], "maintenance");
+    assert_eq!(status["request"], Value::Null);
+    let build = &state["current"]["phases"][BUILD];
+    assert_eq!(build["attempt"], 1, "{build}");
+    assert!(
+        build["suspended"]
+            .as_str()
+            .unwrap()
+            .contains("the engine was asked to stop"),
+        "{build}"
+    );
+    // The call that was cut short is not a result.
+    assert!(
+        bench
+            .events("step.done")
+            .iter()
+            .all(|done| done["key"] != "build.agent.1")
+    );
+
+    // With no engine at work, stop and pause are the same record.
+    let again = bench.ok(&["stop"]).stdout;
+    assert!(again.starts_with("already paused since "), "{again}");
+    let resume = bench.ok(&["resume"]).stdout;
+    assert_eq!(resume, "resumed (was paused: maintenance)\n");
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains("next        go on with build of iteration 1"),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_signal_ends_the_tick_and_what_it_runs() {
+    let bench = Bench::new(&Cast {
+        builder_timeout: "10m",
+        ..Cast::builder("hang")
+    });
+    let (tick, agent) = tick_with_a_hanging_builder(&bench);
+
+    // What systemd sends to stop a service.
+    signal("TERM", tick.id());
+    let tick = finish(tick);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert!(
+        tick.stdout
+            .contains("now:  stopped before the campaign came to rest"),
+        "{}",
+        tick.stdout
+    );
+    assert!(!is_running(agent), "the agent outlived the engine");
+
+    // The campaign is not paused: the next tick goes on, and going on is
+    // not a new attempt.
+    let status = bench.ok(&["status"]).stdout;
+    assert!(status.contains("status      active"), "{status}");
+    assert!(
+        status.contains("next        go on with build of iteration 1"),
+        "{status}"
+    );
+    bench.ok(&["ledger", "verify"]);
+}
+
+#[test]
+fn an_engine_that_is_killed_is_taken_over_by_the_next_tick() {
+    let bench = patient_bench();
+    let tick = bench.spawn(&["tick", "--max-iterations", "1"]);
+    wait_until_building(&bench);
+
+    // No warning and no cleanup: the engine is gone between two records.
+    signal("KILL", tick.id());
+    let tick = finish(tick);
+    assert_eq!(tick.code, -1, "killed by the signal");
+    let status = bench.ok(&["status"]).stdout;
+    assert!(status.contains("engine      not running"), "{status}");
+    assert!(
+        status.contains("next        take over build of iteration 1 (attempt 2)"),
+        "{status}"
+    );
+
+    // The builder the dead engine started is still there and nobody waits
+    // for it. The next engine calls its own; both finish once they may.
+    let_the_builder_go(&bench);
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert_eq!(
+        bench.build_attempts(),
+        [
+            (1, "started".to_owned()),
+            (2, "the previous attempt left no finish record".to_owned())
+        ]
+    );
+    assert_eq!(
+        bench.git(&bench.remote(), &["rev-list", "--count", "main"]),
+        "3",
+        "the seed, the patient builder, and one merge"
+    );
+    bench.assert_tidy(&[], &[]);
+}
+
+// ---------------------------------------------------------------------------
+// Dying at chosen places
+// ---------------------------------------------------------------------------
+
+/// A campaign that was never killed, to compare with.
+struct Reference {
+    /// Records the first tick wrote: the places to die at after a record.
+    records: u64,
+    /// Steps the first iteration took: the places to die at after an
+    /// effect.
+    effects: u64,
+    after_one: Picture,
+    after_two: Picture,
+}
+
+fn reference() -> &'static Reference {
+    static REFERENCE: OnceLock<Reference> = OnceLock::new();
+    REFERENCE.get_or_init(|| {
+        let bench = Bench::new(&Cast::all("good"));
+        let tick: Value = serde_json::from_str(
+            &bench
+                .ok(&["tick", "--max-iterations", "1", "--json"])
+                .stdout,
+        )
+        .unwrap();
+        let after_one = bench.picture();
+        let effects = bench.events("step.done").len() as u64;
+        bench.tick_until(2);
+        let after_two = bench.picture();
+        assert_eq!(
+            after_one.totals,
+            r#"{"abandoned":0,"escalated":0,"iterations":1,"merged":1,"rejected":0}"#
+        );
+        assert!(after_one.steps.values().all(|count| *count == 1));
+        Reference {
+            records: tick["records"].as_u64().unwrap(),
+            effects,
+            after_one,
+            after_two,
+        }
+    })
+}
+
+/// Whether this build of the binary can be told to die.
+fn can_die() -> bool {
+    if !treadmill_failpoint::enabled() {
+        eprintln!("skipped: failpoints exist in debug builds only");
+    }
+    treadmill_failpoint::enabled()
+}
+
+/// Lets an engine die at `point`, lets the next ones finish, and compares
+/// what is left with the campaign that was never killed.
+fn die_and_recover(point: &str, must_die: bool, two_iterations: bool) {
+    let reference = reference();
+    let bench = Bench::new(&Cast::all("good"));
+    let first = bench.run_with(
+        &[(treadmill_failpoint::VARIABLE, point)],
+        &["tick", "--max-iterations", "2"],
+    );
+    if must_die {
+        assert_eq!(
+            first.code, DIED,
+            "{point}: {}\n{}",
+            first.stdout, first.stderr
+        );
+    } else {
+        assert!(
+            first.code == DIED || first.code == OK,
+            "{point}: {}",
+            first.stderr
+        );
+    }
+
+    let finished = bench.totals()["iterations"].as_u64().unwrap();
+    if finished == 0 {
+        bench.tick_until(1);
+        assert_eq!(
+            bench.picture(),
+            reference.after_one,
+            "after dying at {point}"
+        );
+    }
+    if two_iterations || finished > 0 {
+        bench.tick_until(2);
+        assert_eq!(
+            bench.picture(),
+            reference.after_two,
+            "after dying at {point}"
+        );
+    }
+    bench.ok(&["ledger", "verify"]);
+    bench.assert_ledger_is_sound();
+}
+
+const SLICES: u64 = 4;
+
+/// Dies after every record of the first iteration and of the start of the
+/// second, one engine per record. `slice` picks every fourth of them, so
+/// that the test harness can run the slices side by side.
+fn die_after_records(slice: u64) {
+    if !can_die() {
+        return;
+    }
+    let records = reference().records;
+    assert!(
+        records > 40,
+        "{records} records are too few for an iteration"
+    );
+    for record in (1..=records + 6).filter(|record| record % SLICES == slice) {
+        let point = format!("ledger.record@{record}");
+        // Every fourth engine is followed into the second iteration.
+        die_and_recover(&point, record <= records, record % (SLICES * 4) == slice);
+    }
+}
+
+#[test]
+fn dying_after_any_record_changes_nothing_slice_0() {
+    die_after_records(0);
+}
+
+#[test]
+fn dying_after_any_record_changes_nothing_slice_1() {
+    die_after_records(1);
+}
+
+#[test]
+fn dying_after_any_record_changes_nothing_slice_2() {
+    die_after_records(2);
+}
+
+#[test]
+fn dying_after_any_record_changes_nothing_slice_3() {
+    die_after_records(3);
+}
+
+/// Dies after the effect of every step of the first iteration, before the
+/// step is recorded as done: the commit is made, the branch is pushed, the
+/// change is merged, and the ledger does not know.
+fn die_after_effects(slice: u64) {
+    if !can_die() {
+        return;
+    }
+    let effects = reference().effects;
+    assert!(effects > 15, "{effects} steps are too few for an iteration");
+    for effect in (1..=effects).filter(|effect| effect % 2 == slice) {
+        let point = format!("{}@{effect}", treadmill_engine::STEP_EFFECT_FAILPOINT);
+        die_and_recover(&point, true, effect % 8 == slice);
+    }
+}
+
+#[test]
+fn dying_between_an_effect_and_its_record_changes_nothing_slice_0() {
+    die_after_effects(0);
+}
+
+#[test]
+fn dying_between_an_effect_and_its_record_changes_nothing_slice_1() {
+    die_after_effects(1);
+}
+
+#[test]
+fn dying_in_the_middle_of_a_merge_changes_nothing() {
+    if !can_die() {
+        return;
+    }
+    for point in treadmill_forge::MERGE_FAILPOINTS {
+        die_and_recover(point, true, true);
+    }
+}
+
+#[test]
+fn a_step_that_kills_every_engine_is_given_up_and_the_breaker_halts() {
+    if !can_die() {
+        return;
+    }
+    let bench = Bench::new(&Cast::all("good"));
+    // Every engine dies at the first thing it does.
+    let point = format!("{}@1", treadmill_engine::STEP_EFFECT_FAILPOINT);
+    let mut codes = Vec::new();
+    for _ in 0..60 {
+        let tick = bench.run_with(&[(treadmill_failpoint::VARIABLE, &point)], &["tick"]);
+        codes.push(tick.code);
+        if tick.code != DIED {
+            break;
+        }
+    }
+    assert_eq!(codes.last(), Some(&HALTED), "{codes:?}");
+    assert!(codes.len() > 9, "given up too early: {codes:?}");
+
+    // Three attempts at a phase, then the phase is closed as failed; three
+    // such iterations, then nothing more is started.
+    assert_eq!(bench.outcomes(), ["abandoned"; 3]);
+    let plan = bench.outcome(1, "plan");
+    assert_eq!(plan["reason"], "resume_limit", "{plan}");
+    let status = bench.status();
+    assert_eq!(status["state"]["status"]["state"], "halted");
+    assert_eq!(
+        bench.git(&bench.remote(), &["rev-list", "--count", "main"]),
+        "1"
+    );
+    bench.ok(&["ledger", "verify"]);
+    bench.assert_ledger_is_sound();
+}

@@ -677,6 +677,9 @@ dependencies = [
  "thiserror",
  "treadmill-core",
  "treadmill-engine",
+ "treadmill-failpoint",
+ "treadmill-forge",
+ "treadmill-git",
  "treadmill-ledger",
  "treadmill-proc",
 ]
