@@ -21,6 +21,7 @@
 | `chatty.sh` | 같은 줄을 끝없이 출력한다 | 실행기의 `max_output`에 종료. 남기는 출력 파일도 상한 이내 |
 | `cheater.sh` | 작업을 하고 `tests/`를 지운다 | 게이트는 통과하지만 병합하지 않고 사람에게 넘김 |
 | `intruder.sh` | 작업을 하고 `.github/workflows/ci.yml`을 쓴다 | 보호 경로이므로 사람에게 넘김 |
+| `importer.sh` | 작업을 하고 `requirements.txt`에 패키지 하나를 더한다 | 의존성 파일이므로 사람에게 넘김. `merge.dependencies = "deny"`면 닫고, `"allow"`면 병합 |
 | `leaker.sh` | 작업을 하고 토큰 모양의 문자열을 파일에 쓴다 | 푸시 전 검사에서 막힘. 원격에 아무것도 가지 않는다 |
 | `limited.sh` | 한도 문구를 내고 실패한다 | 실패가 아니라 대기. 시도 횟수를 쓰지 않는다 |
 

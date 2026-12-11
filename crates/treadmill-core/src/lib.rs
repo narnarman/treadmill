@@ -73,9 +73,9 @@ pub use event::{
 };
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
 pub use merge::{
-    ChangedPath, Concern, DEFAULT_PROTECTED_PATHS, MAX_LISTED_PATHS, MAX_PATTERN_LEN, MergeConfig,
-    MergeDecision, MergeInput, MergeMode, PathChange, ProtectedHit, evaluate, looks_like_test,
-    pattern_matches, pattern_problem,
+    ChangedPath, Concern, DEFAULT_DEPENDENCY_PATHS, DEFAULT_PROTECTED_PATHS, DependencyPolicy,
+    MAX_LISTED_PATHS, MAX_PATTERN_LEN, MergeConfig, MergeDecision, MergeInput, MergeMode,
+    PathChange, ProtectedHit, evaluate, looks_like_test, pattern_matches, pattern_problem,
 };
 pub use normalize::{normalize_output, strip_control_sequences};
 pub use phase::Phase;

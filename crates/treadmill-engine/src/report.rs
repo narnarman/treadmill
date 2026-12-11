@@ -7,7 +7,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use treadmill_core::{Config, GateStatus, IterationOutcome, strip_control_sequences};
+use treadmill_core::{
+    Config, DependencyPolicy, GateStatus, IterationOutcome, MergeMode, strip_control_sequences,
+};
 
 use crate::gates::GateReport;
 use crate::run::clip;
@@ -35,6 +37,91 @@ pub(crate) fn gate_list(config: &Config) -> String {
             gate.run
         );
     }
+    text.trim_end().to_owned()
+}
+
+/// The campaign's own patterns that fit in a line of a prompt.
+const LISTED_PATTERNS: usize = 8;
+
+fn own_patterns(patterns: &[String]) -> String {
+    if patterns.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = patterns
+        .iter()
+        .take(LISTED_PATTERNS)
+        .map(|pattern| format!("`{pattern}`"))
+        .collect();
+    let more = patterns.len().saturating_sub(shown.len());
+    format!(
+        "; in this campaign also {}{}",
+        shown.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    )
+}
+
+/// What becomes of a change whose gates pass, for a prompt: what the engine
+/// merges, what it leaves for a person and what it closes.
+///
+/// The agent that plans and the agent that builds are told this before they
+/// work, so that a campaign which takes no new dependency is not handed one
+/// every iteration.
+pub(crate) fn merge_rules(config: &Config) -> String {
+    let merge = &config.merge;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "{}",
+        match merge.mode {
+            MergeMode::Auto =>
+                "The engine merges a change by itself once its gates pass, except as follows. A \
+                 change left for a person holds the next iteration back until that person has \
+                 merged or closed it.",
+            MergeMode::Review =>
+                "A person decides about every change: the engine merges nothing by itself, and \
+                 the next iteration waits for that person. What follows is what they are told \
+                 to look at.",
+        }
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "- More than {} changed lines, or more than {} changed files: left for a person.",
+        merge.max_changed_lines, merge.max_changed_files
+    );
+    let _ = writeln!(
+        text,
+        "- {}: left for a person.",
+        match merge.test_removal_limit {
+            0 => "Deleting a test file".to_owned(),
+            limit => format!("Deleting more than {limit} test files"),
+        }
+    );
+    let _ = writeln!(
+        text,
+        "- Touching the engine's own files, CI configuration, settings of agents and editors, \
+         git's own files or licence texts{}: left for a person.",
+        own_patterns(&merge.protected_paths)
+    );
+    let _ = writeln!(
+        text,
+        "- Touching dependency files (package manifests, lock files, registry settings, vendored \
+         code{}): {}",
+        own_patterns(&merge.dependency_paths),
+        match merge.dependencies {
+            DependencyPolicy::Allow => "judged like any other change.",
+            DependencyPolicy::Review =>
+                "left for a person. Add, remove or update a dependency only when the work cannot \
+                 be done without it.",
+            DependencyPolicy::Deny =>
+                "the change is closed unmerged, whoever looks at it. Work with what the project \
+                 already depends on.",
+        }
+    );
     text.trim_end().to_owned()
 }
 
@@ -347,5 +434,56 @@ mod tests {
         assert_eq!(list.lines().count(), 6);
         assert!(list.ends_with("- and 2 more"));
         assert_eq!(indent("a\n\nb"), "    a\n\n    b");
+    }
+
+    #[test]
+    fn the_merge_rules_say_what_the_campaign_does_with_a_change() {
+        let parsed = |merge: &str| {
+            Config::from_toml_str(&format!(
+                "version = 1\n\n[campaign]\nname = \"demo\"\n\n[[gate]]\nname = \"test\"\nrun = \
+                 \"true\"\n\n[merge]\n{merge}\n"
+            ))
+            .unwrap()
+        };
+        let by_default = merge_rules(&parsed(""));
+        assert_eq!(
+            by_default,
+            "A person decides about every change: the engine merges nothing by itself, and \
+             the next iteration waits for that person. What follows is what they are told to \
+             look at.\n\n- More than 800 changed lines, \
+             or more than 40 changed files: left for a person.\n- Deleting a test file: left \
+             for a person.\n- Touching the engine's own files, CI configuration, settings of \
+             agents and editors, git's own files or licence texts: left for a person.\n- \
+             Touching dependency files (package manifests, lock files, registry settings, \
+             vendored code): left for a person. Add, remove or update a dependency only when \
+             the work cannot be done without it."
+        );
+
+        let strict = merge_rules(&parsed(
+            "mode = \"auto\"\nmax_changed_lines = 120\nmax_changed_files = 6\n\
+             test_removal_limit = 2\ndependencies = \"deny\"\n\
+             protected_paths = [\"db/schema.sql\"]\n\
+             dependency_paths = [\"third/**\", \"deps.txt\"]",
+        ));
+        assert!(strict.starts_with("The engine merges a change by itself once its gates pass"));
+        assert!(strict.contains("- More than 120 changed lines, or more than 6 changed files:"));
+        assert!(strict.contains("- Deleting more than 2 test files: left for a person."));
+        assert!(strict.contains("licence texts; in this campaign also `db/schema.sql`: left"));
+        assert!(strict.contains(
+            "vendored code; in this campaign also `third/**`, `deps.txt`): the change is closed \
+             unmerged, whoever looks at it. Work with what the project already depends on."
+        ));
+
+        let open = merge_rules(&parsed("dependencies = \"allow\""));
+        assert!(open.ends_with("vendored code): judged like any other change."));
+
+        // A long list of the campaign's own patterns is cut.
+        let many: Vec<String> = (0..11).map(|n| format!("\"own-{n}/**\"")).collect();
+        let long = merge_rules(&parsed(&format!("protected_paths = [{}]", many.join(", "))));
+        assert!(
+            long.contains("`own-7/**` and 3 more: left for a person."),
+            "{long}"
+        );
+        assert!(!long.contains("own-8"));
     }
 }

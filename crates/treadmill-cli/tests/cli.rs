@@ -984,7 +984,42 @@ fn a_good_configuration_is_summarized() {
         "{}",
         run.stdout
     );
+    assert!(
+        run.stdout.contains(
+            "merge       mode review; left to a person above 800 lines or 40 files; dependency \
+             files: review\n"
+        ),
+        "{}",
+        run.stdout
+    );
     assert_eq!(run.stderr, "");
+
+    // What the campaign chose about merging shows up the way it was read.
+    let project = Project::new(&format!(
+        "{GATES}\n[merge]\nmode = \"auto\"\nmax_changed_lines = 120\nmax_changed_files = 6\n\
+         dependencies = \"deny\"\n"
+    ));
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    assert!(
+        run.stdout.contains(
+            "merge       mode auto; left to a person above 120 lines or 6 files; dependency \
+             files: deny\n"
+        ),
+        "{}",
+        run.stdout
+    );
+
+    // A choice that is none is refused with the three there are.
+    let project = Project::new(&format!("{GATES}\n[merge]\ndependencies = \"maybe\"\n"));
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, USAGE, "{}", run.stdout);
+    assert!(
+        run.stderr.contains("merge.dependencies")
+            && run.stderr.contains("use \"allow\", \"review\" or \"deny\""),
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]

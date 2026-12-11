@@ -43,6 +43,8 @@ pub(crate) enum Act {
     BuildTouchesProtected,
     /// The builder deletes a test.
     BuildDeletesTest,
+    /// The builder adds a dependency to the project's manifest.
+    BuildAddsDependency,
     /// The builder writes something shaped like a credential.
     BuildLeaksSecret,
     /// The builder's first call runs into a usage limit.
@@ -126,7 +128,7 @@ impl Act {
 
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 30] = [
+    pub(crate) const ORDINARY: [Self; 31] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -139,6 +141,7 @@ impl Act {
         Self::BuildFailsExperiment,
         Self::BuildTouchesProtected,
         Self::BuildDeletesTest,
+        Self::BuildAddsDependency,
         Self::BuildLeaksSecret,
         Self::BuildLimitedOnce,
         Self::BuildCannotStartOnce,
@@ -159,6 +162,9 @@ impl Act {
         Self::LandsBroken,
     ];
 }
+
+/// The manifest the builder of [`Act::BuildAddsDependency`] writes.
+pub(crate) const DEPENDENCY_FILE: &str = "tools/Cargo.toml";
 
 /// Text with the shape of an access token. It is put together here, so that
 /// no file of this repository contains one.
@@ -315,6 +321,10 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
         Act::BuildDeletesTest => {
             write(&path, &good)?;
             sim.remove_in_tree(iter, "tests/base_test.txt")?;
+        }
+        Act::BuildAddsDependency => {
+            write(&path, &good)?;
+            write(DEPENDENCY_FILE, "[dependencies]\nleft-pad = \"1\"\n")?;
         }
         Act::BuildLeaksSecret => {
             write(&path, &good)?;

@@ -1224,6 +1224,138 @@ fn a_builder_that_touches_a_protected_path_is_left_to_a_person() {
 }
 
 #[test]
+fn a_builder_that_adds_a_dependency_is_left_to_a_person() {
+    let bench = Bench::new(&Cast::builder("importer"));
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.contains(
+            "ok    merge       a change that touches dependency files waits for a person \
+             (merge.dependencies)"
+        ),
+        "{doctor}"
+    );
+
+    // One iteration and no more: were the change merged after all, a tick
+    // without a limit would go on merging for ever instead of failing here.
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcome(1, "experiment")["status"], "passed");
+    assert_eq!(bench.outcomes(), ["escalated"]);
+    let policy = bench.step(1, "feedback.policy.1");
+    assert_eq!(policy["decision"], "escalate", "{policy}");
+    assert_eq!(
+        policy["concerns"],
+        serde_json::json!(["it changes what the project depends on: requirements.txt"])
+    );
+    let change = bench.change(1);
+    assert_eq!(change["state"], "open");
+    assert!(
+        change["comments"]["treadmill:i000001:review"]
+            .as_str()
+            .unwrap()
+            .contains("it changes what the project depends on: requirements.txt"),
+        "{change}"
+    );
+    assert!(bench.on_base("requirements.txt").is_none());
+
+    // The builder had been told what would become of such a change.
+    let prompt = bench.run_file(1, "build/build.1.prompt.md");
+    assert!(
+        prompt.contains(
+            "vendored code): left for a person. Add, remove or update a dependency only when"
+        ),
+        "{prompt}"
+    );
+
+    // The person takes it, and the campaign goes on with the dependency.
+    let remote = bench.remote();
+    bench.git(
+        &remote,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            "refs/heads/treadmill/i000001",
+        ],
+    );
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.change(1)["state"], "merged");
+    assert_eq!(
+        bench.on_base("requirements.txt").as_deref(),
+        Some("left-pad==1.3.0\n")
+    );
+}
+
+#[test]
+fn a_campaign_chooses_what_becomes_of_a_change_of_dependencies() {
+    // A campaign that takes none closes the change, and asks nobody.
+    let bench = Bench::new(&Cast {
+        merge: "[merge]\nmode = \"auto\"\ndependencies = \"deny\"\n",
+        ..Cast::builder("importer")
+    });
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.contains(
+            "ok    merge       merge.dependencies is \"deny\": a change that touches dependency \
+             files is closed unmerged"
+        ),
+        "{doctor}"
+    );
+    bench.ok(&["tick", "--max-iterations", "2"]);
+    assert_eq!(bench.outcomes(), ["rejected", "rejected"]);
+    let policy = bench.step(1, "feedback.policy.1");
+    assert_eq!(policy["decision"], "reject", "{policy}");
+    assert_eq!(
+        bench.step(1, "feedback.close")["reason"],
+        "the campaign does not take a change like this: it changes what the project depends on: \
+         requirements.txt"
+    );
+    assert_eq!(bench.change(1)["state"], "closed");
+    assert!(bench.on_base("requirements.txt").is_none());
+    let prompt = bench.run_file(2, "plan/plan.1.prompt.md");
+    assert!(
+        prompt.contains("the change is closed unmerged, whoever looks at it"),
+        "{prompt}"
+    );
+    // The work is kept on this machine for whoever wants to look; nothing of
+    // it is left on the remote.
+    bench.assert_tidy(&["treadmill/i000001", "treadmill/i000002"], &[]);
+
+    // A campaign that allows them merges it, and the doctor says what that
+    // means.
+    let bench = Bench::new(&Cast {
+        merge: "[merge]\nmode = \"auto\"\ndependencies = \"allow\"\n",
+        ..Cast::builder("importer")
+    });
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.contains(
+            "warn  merge       merge.dependencies is \"allow\": a change that adds or updates a \
+             dependency is merged without a person looking at it"
+        ),
+        "{doctor}"
+    );
+    bench.ok(&["tick", "--max-iterations", "2"]);
+    assert_eq!(bench.outcomes(), ["merged", "merged"]);
+    assert_eq!(
+        bench.on_base("requirements.txt").as_deref(),
+        Some("left-pad==1.3.0\nleft-pad==1.3.0\n")
+    );
+
+    // A file of the campaign's own naming counts as well.
+    let bench = Bench::new(&Cast {
+        merge: "[merge]\nmode = \"auto\"\ndependencies = \"deny\"\n\
+                dependency_paths = [\"src/task-*.txt\"]\n",
+        ..Cast::all("good")
+    });
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["rejected"]);
+    assert_eq!(
+        bench.step(1, "feedback.close")["reason"],
+        "the campaign does not take a change like this: it changes what the project depends on: \
+         src/task-000001.txt"
+    );
+}
+
+#[test]
 fn a_builder_that_writes_a_credential_is_stopped_before_anything_is_pushed() {
     let bench = Bench::new(&Cast::builder("leaker"));
     let remote = bench.remote();

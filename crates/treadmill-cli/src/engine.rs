@@ -11,9 +11,9 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::json;
 use treadmill_core::{
-    CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    GithubConfig, IdleReason, MergeMode, Source, Timestamp, WAIT_CHECKS, WAIT_REVERT, WAIT_REVIEW,
-    parse_duration,
+    CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, DependencyPolicy, Event,
+    ForgeConfig, GithubConfig, IdleReason, MergeMode, Source, Timestamp, WAIT_CHECKS, WAIT_REVERT,
+    WAIT_REVIEW, parse_duration,
 };
 use treadmill_engine::ports::{
     Forges, PortError, RecordError, StopAction, StopRequest, Workspace as _,
@@ -686,6 +686,28 @@ fn check_configuration(config: &Config, findings: &mut Findings) {
             "mode review: every change waits for a person, and the next iteration waits with \
              it. Set [merge] mode = \"auto\" to let the engine merge",
         ),
+    }
+    // What a change of dependency files comes to, where that differs from
+    // what the mode says already.
+    match (config.merge.mode, config.merge.dependencies) {
+        (_, DependencyPolicy::Deny) => findings.add(
+            "merge",
+            Level::Ok,
+            "merge.dependencies is \"deny\": a change that touches dependency files is closed \
+             unmerged",
+        ),
+        (MergeMode::Auto, DependencyPolicy::Review) => findings.add(
+            "merge",
+            Level::Ok,
+            "a change that touches dependency files waits for a person (merge.dependencies)",
+        ),
+        (MergeMode::Auto, DependencyPolicy::Allow) => findings.add(
+            "merge",
+            Level::Warn,
+            "merge.dependencies is \"allow\": a change that adds or updates a dependency is \
+             merged without a person looking at it",
+        ),
+        (MergeMode::Review, DependencyPolicy::Review | DependencyPolicy::Allow) => {}
     }
 }
 
