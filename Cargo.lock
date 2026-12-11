@@ -694,6 +694,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "treadmill-git"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "treadmill-proc",
+]
+
+[[package]]
 name = "treadmill-ledger"
 version = "0.0.0"
 dependencies = [
