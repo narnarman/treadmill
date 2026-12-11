@@ -60,11 +60,13 @@ Cargo 워크스페이스로 구성한다. 경계는 입출력의 종류로 나�
 cli → engine → { core, ledger, proc, git, forge, agent }
 git   → proc             git 명령도 감독기를 거쳐 실행한다
 forge → git, ledger      local 포지가 git으로 병합하고, 기록 파일을 원자적으로 쓴다
-agent → proc
+agent → core, proc       설정이 정한 대로(core) 에이전트 프로그램을 감독기로 실행한다(proc)
 core와 ledger는 워크스페이스의 다른 크레이트에 의존하지 않는다.
 ```
 
-초안은 "그 외 크레이트는 서로 의존하지 않는다"였다. M2에서 위 세 줄을 허용했다. git 명령에 타임아웃과 프로세스 그룹 정리가 필요하고(`proc`), 포지 없이 병합하려면 git이 필요하며(`git`), 기록 파일은 원장이 쓰는 것과 같은 방식으로 써야 하기 때문이다(`ledger`의 원자적 파일 쓰기). 방향은 여전히 한쪽이고, 순환은 없다.
+초안은 "그 외 크레이트는 서로 의존하지 않는다"였다. M2에서 위 세 줄을 허용했다. git 명령에 타임아웃과 프로세스 그룹 정리가 필요하고(`proc`), 포지 없이 병합하려면 git이 필요하며(`git`), 기록 파일은 원장이 쓰는 것과 같은 방식으로 써야 하기 때문이다(`ledger`의 원자적 파일 쓰기). `agent`는 실행기 설정(`ExecutorConfig`), 단계, 사용량, 지문 타입을 `core`에서 가져다 쓴다. 방향은 여전히 한쪽이고, 순환은 없다.
+
+모든 명령이 물려받는 기본 환경 변수 목록(`BASE_ENVIRONMENT`)은 `proc`에 둔다. 게이트(`engine`)와 에이전트(`agent`)가 같은 목록을 쓰고, 둘 다 `proc`에 의존하기 때문이다.
 
 `core`는 `std` 외에 직렬화 라이브러리(serde, serde_json, toml)와 해시(sha2)만 쓴다. 둘 다 입력만으로 결과가 정해지는 계산이다. 파일, 프로세스, 네트워크, 시계, 난수는 쓰지 않는다. 시각과 씨앗은 인자로 받는다. 그래야 결정론 시뮬레이션이 가능하다([09 테스트 전략](09-testing.md)).
 
@@ -114,8 +116,9 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action;
 
 ```rust
 // treadmill-agent (M2 2부에서 확정)
-pub trait Executor {
-    fn run(&self, req: AgentRequest) -> Result<AgentOutcome, ExecError>;
+pub trait Executor: Send + Sync {
+    fn name(&self) -> &str;
+    fn run(&self, req: &AgentRequest<'_>, cancel: &Cancel) -> Result<AgentOutcome, AgentError>;
 }
 
 // treadmill-forge (M2 1부에서 확정)
@@ -132,11 +135,12 @@ pub trait Forge {
 }
 ```
 
-초안과 달라진 점은 셋이다.
+초안과 달라진 점은 넷이다.
 
 1. **동기 트레이트다.** 초안은 `async`였다. M2의 구현은 둘 다 자식 프로세스를 감독기로 돌리는 일이고 감독기는 동기다(8절). 지금 비동기로 감싸면 런타임 의존만 생긴다. 네트워크 입출력이 처음 들어오는 M3(`github` 포지)에서 다시 판단한다.
 2. **병합은 기대하는 커밋을 받는다.** `MergeRequest`에 게이트가 통과한 head 커밋(`expected_head`)과 병합 커밋 메시지가 들어간다. 포지는 그 커밋을 병합하거나 아무것도 병합하지 않는다. 병합 방식 인자는 뺐다. 방식은 squash 하나다([05](05-git-forge-merge.md) 5.4절).
 3. **엔진이 대응할 수 있는 거절은 오류가 아니라 값이다.** `MergeResult`는 `Merged`, `HeadMoved`, `Behind`, `NotMergeable` 넷이다. 오류(`ForgeError`)는 포지 자체나 포지까지의 길에 문제가 있을 때만 쓴다. 오류 뒤에는 병합됐는지 알 수 없으므로 탐침(`find_change`)으로 확인한다.
+4. **실행기도 같은 구분을 쓴다.** 프로그램이 시작된 뒤의 일은 전부 값(`AgentOutcome`)이다. 타임아웃, 유휴, 실패, 요금제 한도, 취소가 모두 `status`의 한 값이고 사용량이 함께 온다. 오류(`AgentError`)는 호출을 아예 하지 못했을 때만 쓴다. 요청이 말이 안 되거나, 기록 파일을 쓸 수 없거나, 프로그램을 시작할 수 없을 때다. 이때는 시도를 쓰지 않은 것이고, 무언가를 고치지 않고 다시 불러도 소용이 없다. 계약 전체는 [06](06-executors.md) 1절에 있다.
 
 ## 5. 한 이터레이션의 데이터 흐름
 

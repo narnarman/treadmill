@@ -99,8 +99,11 @@ treadmill.toml
 .treadmill/oracle/**
 .github/**            (워크플로, CODEOWNERS, 액션)
 .gitlab-ci.yml
+.claude/**  .mcp.json (에이전트 CLI가 스스로 실행하는 훅과 서버 설정)
 LICENSE*  COPYING*
 ```
+
+마지막에서 둘째 줄은 M2 2부에서 더했다. `claude -p`는 워크트리의 `.claude/settings.json`에 적힌 훅과 `.mcp.json`의 MCP 서버를 묻지 않고 실행한다([06](06-executors.md) 2.1절). 이 파일이 병합되면 이후의 모든 에이전트 호출에서, 그리고 그 레포를 여는 사람의 기계에서 명령이 실행된다. 같은 종류의 파일(편집기의 자동 실행 작업, 개발 컨테이너 정의, 다른 에이전트 CLI의 프로젝트 설정, `.gitmodules`)을 기본 목록에 더 넣을지는 머지 정책을 구현하는 3부에서 하나씩 확인해 정한다.
 
 보호 경로를 건드린 PR은 자동 병합하지 않는다. `treadmill:needs-human` 라벨과 사유 코멘트를 달고 사람을 기다린다. 이유는 [08 보안](08-security.md)의 판정 기준 변조 항목을 참고.
 

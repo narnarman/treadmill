@@ -111,11 +111,21 @@ budget      iteration: wall clock 2h, 12 agent runs
             daily: cost $30.00, 40 iterations
 loop        3 attempts per phase, halt after 3 failed iterations in a row, pause 1m to 1h after a failure
 no progress unchanged tree: 2 in a row, same failure: 3 in a row, oscillation: on
+executors   cloud: preset claude-code v1, runs `claude -p --output-format stream-json --verbose --permission-mode acceptEdits`, prompt by stdin, usage from claude-json, at most 45m and 15m of silence, also sees ANTHROPIC_API_KEY
+            local: runs `./agent.sh {prompt_file}`, prompt by file, usage from nothing (time only), at most 20m
+phases      plan: cloud, build: local, feedback: cloud
 ```
+
+`executors` 줄은 프리셋과 설정을 합친 **최종 명령줄**이다. 에이전트로 무엇이 실행되는지는 이 줄을 보면 된다. 실행기가 없으면 `executors   none`이고, 그 설정으로는 게이트만 돌릴 수 있다.
 
 문제가 있으면 찾은 것을 전부 키 경로와 함께 표준 오류에 적고 종료 코드 2로 끝난다. 모르는 키(오타 포함)와 TOML 문법 오류는 줄과 칸을 알려 준다. 토큰처럼 보이는 값이 들어 있으면 값을 다시 찍지 않고 키 경로만 알려 준다.
 
-통과했지만 다시 볼 만한 것은 경고로 알린다. 필수 게이트가 하나도 없을 때와 예산이 하나도 없을 때다.
+통과했지만 다시 볼 만한 것은 경고로 알린다.
+
+- 필수 게이트가 하나도 없다.
+- 예산이 하나도 없다.
+- 토큰 한도나 비용 한도가 있는데, 쓰이는 실행기가 그것을 보고하지 않는다. 그 한도는 그 실행기가 쓴 것을 보지 못한다. `usage_parser = "none"`인 실행기는 토큰도 비용도 보고하지 않고, `codex-jsonl`은 비용을 보고하지 않는다. 이런 실행기에는 시간(`wall_clock`)과 실행 횟수(`agent_runs`) 한도를 건다.
+- 어느 단계도 쓰지 않는 실행기가 있다.
 
 ### gate list
 

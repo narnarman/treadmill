@@ -4,7 +4,7 @@
 
 상태 표시: 각 절 제목 옆의 마일스톤에서 그 절이 구현된다. 키 이름과 기본값은 구현하면서 바뀔 수 있고, 바뀌면 이 문서를 먼저 고친다. 기본값 중 "실측 후 결정"은 M2의 시연 결과로 정한다.
 
-## 지금 받는 키 (M1)
+## 지금 받는 키 (M2 2부까지)
 
 모르는 키는 오류이므로, **아직 구현되지 않은 절을 적으면 설정 전체가 거절된다.** 아래 표가 현재 버전이 받는 전부다. 뒤의 전체 초안은 앞으로의 모양이고, 마일스톤이 구현될 때마다 이 표로 옮겨 온다. 설정 파일은 `treadmill config check`로 확인한다.
 
@@ -36,6 +36,19 @@
 | `gate[].max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
 | `sandbox.kind` | 문자열 | `"none"` | 지금은 `"none"`만 받는다(M6에서 `bwrap`, `podman`) |
 | `sandbox.env_allow` | 문자열 목록 | `[]` | 게이트에 추가로 넘길 환경 변수 이름 |
+| `executor.<이름>.kind` | 문자열 | 필수(프리셋이 주면 생략) | 지금은 `"command"`만 받는다(M5에서 `openai-compat`) |
+| `executor.<이름>.preset` | 문자열 | 없음 | `claude-code` 또는 `codex`. 아래 키 중 적지 않은 것을 프리셋이 채운다 |
+| `executor.<이름>.argv` | 문자열 목록 | 필수(프리셋이 주면 생략) | 프로그램과 인자. 셸을 거치지 않는다. `{prompt_file}`, `{last_message_file}` 자리표시자 |
+| `executor.<이름>.prompt_via` | `stdin`, `arg`, `file` | `stdin` | 프롬프트 전달 방식. `{prompt_file}`은 `file`에서만 쓸 수 있다 |
+| `executor.<이름>.usage_parser` | `none`, `claude-json`, `codex-jsonl` | `none` | 출력에서 사용량을 읽는 방식 |
+| `executor.<이름>.env_allow` | 문자열 목록 | `[]` | 에이전트에 추가로 넘길 환경 변수 **이름**. 값을 적으면 오류이고, 오류 문구는 그 값을 다시 찍지 않는다 |
+| `executor.<이름>.timeout` | 시간 | `"45m"` | 호출 하나의 최대 실행 시간. 예산에 남은 시간이 더 짧으면 그쪽이 적용된다 |
+| `executor.<이름>.idle_timeout` | 시간 | 없음 | 출력이 이만큼 없으면 멈춘 것으로 보고 끝낸다. 프리셋은 `"15m"` |
+| `executor.<이름>.max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
+| `executor.<이름>.limit_patterns` | 문자열 목록 | `[]` | 실패한 호출의 끝에 이 문구가 있으면 실패가 아니라 한도로 본다. 20개 이하, 각 200바이트 이하. 빈 문구는 오류 |
+| `phase.<단계>.executor` | 문자열 | 실행기가 하나면 그것 | 단계 이름은 `plan`, `build`, `feedback`. 실행기가 둘 이상이면 세 단계 모두 필수 |
+
+실행기 이름은 게이트 이름과 같은 규칙을 따른다(소문자, 숫자, 하이픈, 밑줄, 63바이트 이하). 실행기가 하나도 없는 설정도 유효하다. 그 설정으로는 게이트만 돌릴 수 있다. `experiment` 단계는 에이전트를 부르지 않으므로 `phase.experiment`는 오류다. 프리셋을 쓰면서 같은 표에 키를 적으면 그 키가 프리셋의 값을 통째로 바꾼다. 목록도 합치지 않고 바꾼다. 최종 결과는 `treadmill config check`가 보여 준다. 실행기의 동작은 [06](06-executors.md) 2.1절에 있다.
 
 예산 표(`budget.*`) 안의 키는 다음과 같다. 적지 않은 키는 한도가 없다.
 
@@ -99,12 +112,10 @@ unchanged_tree = 2                   # 변경 없는 시도 연속 횟수
 same_failure = 3                     # 같은 실패 지문 연속 횟수
 oscillation = true                   # 이미 본 트리로 돌아가면 중단
 
-# ── 실행기 ───────────────────────────────────────────── M2, M5
+# ── 실행기 ───────────────────────────────────────────── M2(command), M5(openai-compat)
 [executor.cloud]
-kind = "command"
-preset = "claude-code"               # 프리셋이 argv, 사용량 추출기, 한도 패턴을 제공
-env_allow = ["ANTHROPIC_API_KEY"]
-timeout = "45m"
+preset = "claude-code"               # 프리셋이 kind, argv, 사용량 추출기, 한도 문구를 제공
+timeout = "45m"                      # 적은 키는 프리셋의 값을 바꾼다
 idle_timeout = "10m"
 
 [executor.local]

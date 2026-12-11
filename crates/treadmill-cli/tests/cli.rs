@@ -947,6 +947,8 @@ fn a_configuration_without_gates_or_budgets_passes_with_warnings() {
         "{}",
         run.stdout
     );
+    assert!(run.stdout.contains("executors   none"), "{}", run.stdout);
+    assert!(!run.stdout.contains("phases"), "{}", run.stdout);
     assert!(
         run.stderr.contains("warning: no required gate is defined"),
         "{}",
@@ -957,6 +959,131 @@ fn a_configuration_without_gates_or_budgets_passes_with_warnings() {
         "{}",
         run.stderr
     );
+}
+
+#[test]
+fn the_summary_says_what_each_executor_runs_and_which_phase_uses_it() {
+    let project = Project::new(
+        r#"
+version = 1
+
+[campaign]
+name = "demo"
+
+[executor.cloud]
+preset = "claude-code"
+
+[executor.local]
+kind = "command"
+argv = ["./agent.sh", "--note", "two words", "{prompt_file}"]
+prompt_via = "file"
+timeout = "20m"
+env_allow = ["AGENT_HOME"]
+
+[phase.plan]
+executor = "cloud"
+[phase.build]
+executor = "local"
+[phase.feedback]
+executor = "cloud"
+"#,
+    );
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    assert!(
+        run.stdout.contains(
+            "executors   cloud: preset claude-code v1, runs `claude -p --output-format \
+             stream-json --verbose --permission-mode acceptEdits`, prompt by stdin, usage \
+             from claude-json, at most 45m and 15m of silence, also sees ANTHROPIC_API_KEY\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains(
+            "            local: runs `./agent.sh --note \"two words\" {prompt_file}`, prompt \
+             by file, usage from nothing (time only), at most 20m, also sees AGENT_HOME\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("phases      plan: cloud, build: local, feedback: cloud\n"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn limits_that_cannot_see_an_executor_are_pointed_out() {
+    let project = Project::new(
+        r#"
+version = 1
+
+[campaign]
+name = "demo"
+
+[budget.daily]
+cost_usd = 20
+
+[budget.phase.build]
+tokens = 2000000
+
+[[gate]]
+name = "test"
+run = "true"
+
+[executor.script]
+kind = "command"
+argv = ["./agent.sh"]
+
+[executor.codex]
+preset = "codex"
+
+[executor.claude]
+preset = "claude-code"
+
+[executor.spare]
+kind = "command"
+argv = ["./other.sh"]
+
+[phase.plan]
+executor = "claude"
+[phase.build]
+executor = "codex"
+[phase.feedback]
+executor = "script"
+"#,
+    );
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    let warnings: Vec<&str> = run.stderr.lines().collect();
+    assert_eq!(
+        warnings,
+        [
+            // In name order. Claude Code reports both and is not mentioned.
+            "treadmill: warning: the cost limits do not see what the executor codex spends: with \
+             usage_parser = \"codex-jsonl\" its calls report no cost",
+            "treadmill: warning: the token limits do not see what the executor script uses: with \
+             usage_parser = \"none\" its calls report no tokens",
+            "treadmill: warning: the cost limits do not see what the executor script spends: with \
+             usage_parser = \"none\" its calls report no cost",
+            "treadmill: warning: no phase uses the executor spare",
+        ],
+        "{}",
+        run.stderr
+    );
+
+    // Without such limits there is nothing to point out.
+    let project = Project::new(
+        "version = 1\n[campaign]\nname = \"demo\"\n[budget.daily]\nwall_clock = \"8h\"\n\
+         [[gate]]\nname = \"test\"\nrun = \"true\"\n\
+         [executor.script]\nkind = \"command\"\nargv = [\"./agent.sh\"]\n",
+    );
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    assert_eq!(run.stderr, "");
 }
 
 #[test]

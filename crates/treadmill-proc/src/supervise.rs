@@ -1,6 +1,7 @@
 //! Running one child process to a definite end.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -63,6 +64,14 @@ impl Cancel {
     }
 }
 
+/// Environment variables that ordinary tools need to work at all: where
+/// programs are, whose files these are, which language and time zone to
+/// speak. None of them is a secret, so the engine lets every command it runs
+/// inherit them. Anything else has to be allowed by name.
+pub const BASE_ENVIRONMENT: [&str; 10] = [
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+];
+
 /// The environment of the child.
 ///
 /// It always starts empty. A child sees a variable only if it is named
@@ -115,6 +124,10 @@ pub struct Spec {
     pub args: Vec<OsString>,
     /// Working directory; `None` keeps the supervisor's.
     pub cwd: Option<PathBuf>,
+    /// A file the child reads as its standard input; `None` gives it an
+    /// empty one. A file, not a pipe: nothing has to feed it while the child
+    /// runs, so a child that never reads cannot block anybody.
+    pub stdin: Option<PathBuf>,
     /// See [`Env`].
     pub env: Env,
     /// See [`Limits`].
@@ -199,6 +212,15 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    /// The file for the child's standard input could not be opened.
+    #[error("cannot open {} as standard input: {source}", path.display())]
+    Stdin {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: io::Error,
+    },
     /// The program could not be started.
     #[error("cannot start {program:?}: {source}")]
     Spawn {
@@ -261,10 +283,18 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Result<Outcome, Error> {
     let stderr_sink = CaptureWriter::create(&spec.capture.stderr, spec.capture.max_bytes)
         .map_err(capture_error(&spec.capture.stderr))?;
 
+    let stdin = match &spec.stdin {
+        None => Stdio::null(),
+        Some(path) => Stdio::from(File::open(path).map_err(|source| Error::Stdin {
+            path: path.clone(),
+            source,
+        })?),
+    };
+
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
