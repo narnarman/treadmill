@@ -96,6 +96,17 @@ fn without_auto_revert() -> String {
     with_key
 }
 
+/// [`plain_config`] with the campaign's choice about dependency files.
+fn with_dependencies(choice: &str) -> String {
+    let config = plain_config();
+    let with_key = config.replace(
+        "mode = \"auto\"\n",
+        &format!("mode = \"auto\"\ndependencies = \"{choice}\"\n"),
+    );
+    assert_ne!(with_key, config);
+    with_key
+}
+
 fn seed(config: &str) -> Files {
     let mut files = Files::new();
     put(&mut files, "treadmill.toml", config);
@@ -612,6 +623,96 @@ fn a_change_to_a_protected_path_is_left_to_a_person() {
     assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
     // The person turned it down, and the next iteration went ahead.
     assert!(!base_has(&run, ".github/workflows/ci.yml"));
+}
+
+#[test]
+fn a_change_of_dependencies_is_left_to_a_person_unless_the_campaign_says_otherwise() {
+    let run = around(Act::BuildAddsDependency);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    assert_eq!(
+        run.step_result(2, "feedback.policy.1").unwrap()["decision"],
+        "escalate"
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.comment").unwrap()["reason"],
+        format!(
+            "it changes what the project depends on: {}",
+            agents::DEPENDENCY_FILE
+        )
+    );
+    // The person turned it down, and the next iteration went ahead.
+    assert!(!base_has(&run, agents::DEPENDENCY_FILE));
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+}
+
+/// Runs three iterations, the second of which adds a dependency, in a
+/// campaign that made `choice` about dependency files.
+fn adding_a_dependency_where_they_are(choice: &str) -> Run {
+    let mut run = Run::new(&with_dependencies(choice), |iter| {
+        if iter == 2 {
+            Act::BuildAddsDependency
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    run.assert_tidy();
+    run
+}
+
+#[test]
+fn a_campaign_that_takes_no_dependencies_closes_a_change_of_them() {
+    let run = adding_a_dependency_where_they_are("deny");
+    assert_eq!(
+        run.outcomes(),
+        [
+            IterationOutcome::Merged,
+            IterationOutcome::Rejected,
+            IterationOutcome::Merged
+        ]
+    );
+    // The policy's answer is on record with its reason, and the change is
+    // closed with it: nobody is asked.
+    let policy = run.step_result(2, "feedback.policy.1").unwrap();
+    assert_eq!(policy["decision"], "reject");
+    assert_eq!(
+        run.step_result(2, "feedback.close").unwrap()["reason"],
+        format!(
+            "the campaign does not take a change like this: it changes what the project depends \
+             on: {}",
+            agents::DEPENDENCY_FILE
+        )
+    );
+    assert!(run.step_result(2, "feedback.comment").is_none());
+    let inner = run.sim.inner.borrow();
+    assert_eq!(
+        inner.audit.changes_closed.get("treadmill/i000002"),
+        Some(&1)
+    );
+    assert_eq!(inner.audit.merges.len(), 2);
+    // The planner and the builder had been told.
+    for phase in ["plan", "build"] {
+        let prompt = &inner.audit.prompts[&(2, phase)];
+        assert!(
+            prompt.contains("the change is closed unmerged, whoever looks at it"),
+            "{phase}: {prompt}"
+        );
+    }
+    drop(inner);
+    assert!(!base_has(&run, agents::DEPENDENCY_FILE));
+    assert!(!base_has(&run, &agents::work_file("task-000002")));
+}
+
+#[test]
+fn a_campaign_that_allows_dependencies_merges_a_change_of_them() {
+    let run = adding_a_dependency_where_they_are("allow");
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    assert_eq!(
+        run.step_result(2, "feedback.policy.1").unwrap()["decision"],
+        "merge"
+    );
+    assert!(base_has(&run, agents::DEPENDENCY_FILE));
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 3);
 }
 
 #[test]
@@ -1397,6 +1498,7 @@ die_everywhere! {
     dying_anywhere_while_the_slow_gate_fails_changes_nothing: BuildFailsExperiment,
     dying_anywhere_while_a_change_is_left_to_a_person_changes_nothing: BuildTouchesProtected,
     dying_anywhere_while_a_person_merges_changes_nothing: BuildDeletesTest,
+    dying_anywhere_while_a_dependency_is_left_to_a_person_changes_nothing: BuildAddsDependency,
     dying_anywhere_while_a_credential_is_found_changes_nothing: BuildLeaksSecret,
     dying_anywhere_while_the_engine_writes_the_report_changes_nothing: FeedbackSilent,
     dying_anywhere_while_code_is_judged_again_changes_nothing: FeedbackTouchesCode,
@@ -1420,6 +1522,15 @@ die_everywhere! {
 #[test]
 fn dying_anywhere_while_an_undoing_is_left_to_a_person_changes_nothing() {
     die_everywhere_in(&without_auto_revert(), Act::LandsBroken, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_dependency_is_turned_down_changes_nothing() {
+    die_everywhere_in(
+        &with_dependencies("deny"),
+        Act::BuildAddsDependency,
+        &End::Finished,
+    );
 }
 
 #[test]

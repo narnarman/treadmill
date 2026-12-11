@@ -717,10 +717,11 @@ impl Run<'_> {
                         },
                     );
                     let concerns: Vec<String> = match &decision {
-                        MergeDecision::Escalate { concerns } => {
+                        MergeDecision::Escalate { concerns }
+                        | MergeDecision::Reject { concerns } => {
                             concerns.iter().map(ToString::to_string).collect()
                         }
-                        _ => Vec::new(),
+                        MergeDecision::Merge => Vec::new(),
                     };
                     Ok(json!({
                         "head": head.as_str(),
@@ -729,18 +730,30 @@ impl Run<'_> {
                     }))
                 },
             )?;
+            let concerns: Vec<String> = policy["concerns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|concern| concern.as_str().map(str::to_owned))
+                .collect();
             match policy["decision"].as_str() {
                 Some("merge") => {}
-                Some("escalate") => {
-                    let concerns: Vec<String> = policy["concerns"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|concern| concern.as_str().map(str::to_owned))
-                        .collect();
-                    return self.escalate(iter, id, &concerns);
+                Some("escalate") => return self.escalate(iter, id, &concerns),
+                // The campaign takes no change of this kind, whoever looks
+                // at it: there is nothing for a person to decide.
+                _ if concerns.is_empty() => {
+                    return self.close(iter, id, "the merge policy rejected the change");
                 }
-                _ => return self.close(iter, id, "the merge policy rejected the change"),
+                _ => {
+                    return self.close(
+                        iter,
+                        id,
+                        &format!(
+                            "the campaign does not take a change like this: {}",
+                            concerns.join("; ")
+                        ),
+                    );
+                }
             }
 
             self.step(iter, "feedback.ready", json!({}), |run| {

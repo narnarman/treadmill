@@ -26,6 +26,12 @@ verified through them:
 
 {{gates}}
 
+## What becomes of the change
+
+{{merge_rules}}
+
+Plan work that can be merged under these rules.
+
 ## Files to write
 
 1. `{{plan_doc}}`: the plan for a person to read. What will be done, why it

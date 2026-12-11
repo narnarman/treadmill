@@ -22,7 +22,7 @@ const BUILD: &str = include_str!("../prompts/build.md");
 const FEEDBACK: &str = include_str!("../prompts/feedback.md");
 
 /// The values a template may use, in the order of [`Values`].
-pub const PLACEHOLDERS: [&str; 14] = [
+pub const PLACEHOLDERS: [&str; 15] = [
     "mission",
     "campaign",
     "iteration",
@@ -33,6 +33,7 @@ pub const PLACEHOLDERS: [&str; 14] = [
     "report_file",
     "backlog_dir",
     "gates",
+    "merge_rules",
     "history",
     "plan",
     "experiment",
@@ -63,6 +64,9 @@ pub struct Values {
     pub backlog_dir: String,
     /// The gates: names, stages and commands.
     pub gates: String,
+    /// What becomes of a change whose gates pass: what is merged, what is
+    /// left for a person and what is closed.
+    pub merge_rules: String,
     /// How recent iterations ended, one line each.
     pub history: String,
     /// The plan, once there is one.
@@ -75,7 +79,7 @@ pub struct Values {
 
 impl Values {
     fn map(&self) -> BTreeMap<&'static str, &str> {
-        let values: [&str; 14] = [
+        let values: [&str; 15] = [
             &self.mission,
             &self.campaign,
             &self.iteration,
@@ -86,6 +90,7 @@ impl Values {
             &self.report_file,
             &self.backlog_dir,
             &self.gates,
+            &self.merge_rules,
             &self.history,
             &self.plan,
             &self.experiment,
@@ -235,6 +240,7 @@ mod tests {
             report_file: ".treadmill/iterations/000007/report.md".to_owned(),
             backlog_dir: ".treadmill/backlog".to_owned(),
             gates: "- test (build stage, required): cargo test".to_owned(),
+            merge_rules: "- Deleting a test file: left for a person.".to_owned(),
             history: "- iteration 6: merged".to_owned(),
             plan: "{\"item\": \"0001\"}".to_owned(),
             experiment: "All gates passed.".to_owned(),
@@ -258,8 +264,11 @@ mod tests {
         // The example of the plan file is JSON a model can copy.
         assert!(plan.contains("\"acceptance\": ["));
 
+        assert!(plan.contains("- Deleting a test file: left for a person."));
+
         let build = prompts.render(Phase::Build, &values()).unwrap().text;
         assert!(build.contains("attempt 2"));
+        assert!(build.contains("- Deleting a test file: left for a person."));
         assert!(build.contains("{\"item\": \"0001\"}"));
 
         assert!(prompts.render(Phase::Experiment, &values()).is_err());

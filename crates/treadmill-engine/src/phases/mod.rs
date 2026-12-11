@@ -18,7 +18,7 @@ use treadmill_git::Oid;
 
 use crate::names::{self, BACKLOG_DIR};
 use crate::prompts::Values;
-use crate::report::{Summary, failure_excerpt, gate_lines, gate_list};
+use crate::report::{Summary, failure_excerpt, gate_lines, gate_list, merge_rules};
 use crate::run::{Flow, Run, clip};
 
 /// Largest document of an iteration the engine reads, in bytes.
@@ -102,6 +102,7 @@ impl Run<'_> {
             report_file: names::report_file(iter),
             backlog_dir: BACKLOG_DIR.to_owned(),
             gates: gate_list(&loaded.config),
+            merge_rules: merge_rules(&loaded.config),
             ..Values::default()
         })
     }

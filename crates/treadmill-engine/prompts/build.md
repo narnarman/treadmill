@@ -30,4 +30,8 @@ required ones must pass:
 
 Run them yourself before you stop if you can.
 
+## What becomes of the change
+
+{{merge_rules}}
+
 {{problems}}

@@ -356,6 +356,8 @@ pub(crate) struct MergeNote {
 #[derive(Default)]
 pub(crate) struct Audit {
     pub(crate) agent_calls: BTreeMap<(u64, &'static str), u32>,
+    /// What the agent was last told in each phase of each iteration.
+    pub(crate) prompts: BTreeMap<(u64, &'static str), String>,
     pub(crate) gate_runs: Vec<GateNote>,
     pub(crate) changes_opened: BTreeMap<String, u32>,
     pub(crate) changes_closed: BTreeMap<String, u32>,
@@ -2147,13 +2149,12 @@ impl Runner for Sim {
                 "the agent could not be started",
             )));
         }
-        *self
-            .inner
-            .borrow_mut()
-            .audit
-            .agent_calls
-            .entry((request.iter, request.phase.as_str()))
-            .or_default() += 1;
+        {
+            let mut inner = self.inner.borrow_mut();
+            let call = (request.iter, request.phase.as_str());
+            *inner.audit.agent_calls.entry(call).or_default() += 1;
+            inner.audit.prompts.insert(call, request.prompt.to_owned());
+        }
 
         let status = agents::work(self, self.act(request.iter), request)?;
         let duration = Duration::from_secs(40);
