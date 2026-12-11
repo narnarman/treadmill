@@ -37,6 +37,12 @@ pub struct CampaignState {
     pub totals: Totals,
     /// What the campaign has spent in total and in the last 24 hours.
     pub budget: BudgetState,
+    /// The iteration whose merge left the base branch failing the gates
+    /// without the engine being able to undo it. While this is set no
+    /// iteration starts: the campaign pauses, and an operator who resumes
+    /// it says by that that the base branch has been looked after.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broken_base: Option<u64>,
     /// Time of the last applied event.
     pub last_event_at: Option<Timestamp>,
 }
@@ -137,6 +143,10 @@ pub struct Totals {
     pub abandoned: u64,
     /// Iterations that ended as [`IterationOutcome::Escalated`].
     pub escalated: u64,
+    /// Iterations that ended as [`IterationOutcome::Reverted`].
+    pub reverted: u64,
+    /// Iterations that ended as [`IterationOutcome::Broken`].
+    pub broken: u64,
 }
 
 /// An iteration that has started and not yet finished.
@@ -212,6 +222,8 @@ impl IterationState {
             Some(Disposition::Merged) => IterationOutcome::Merged,
             Some(Disposition::Escalated) => IterationOutcome::Escalated,
             Some(Disposition::Closed) => IterationOutcome::Rejected,
+            Some(Disposition::Reverted) => IterationOutcome::Reverted,
+            Some(Disposition::Broken) => IterationOutcome::Broken,
             None => match self.phase(Phase::Experiment) {
                 PhaseState::Finished {
                     outcome: PhaseOutcome::Failed { .. },
@@ -511,7 +523,11 @@ impl CampaignState {
                         needed: "paused or halted",
                     });
                 }
-                CampaignStatus::Paused { .. } => self.status = CampaignStatus::Active,
+                CampaignStatus::Paused { .. } => {
+                    // Whoever resumes a campaign has seen why it rested.
+                    self.broken_base = None;
+                    self.status = CampaignStatus::Active;
+                }
                 CampaignStatus::Halted { reason, .. } => {
                     if matches!(reason, HaltReason::Breaker { .. }) {
                         self.breaker = Breaker {
@@ -522,6 +538,7 @@ impl CampaignState {
                     }
                     // A human looked at the campaign; do not make them wait.
                     self.breaker.backoff_due = false;
+                    self.broken_base = None;
                     self.status = CampaignStatus::Active;
                 }
             },
@@ -813,6 +830,15 @@ impl CampaignState {
                         self.count_failure();
                     }
                     IterationOutcome::Escalated => self.totals.escalated += 1,
+                    IterationOutcome::Reverted => {
+                        self.totals.reverted += 1;
+                        self.count_failure();
+                    }
+                    IterationOutcome::Broken => {
+                        self.totals.broken += 1;
+                        self.count_failure();
+                        self.broken_base = Some(*iter);
+                    }
                 }
             }
 
@@ -1097,6 +1123,8 @@ mod tests {
             Disposition::Merged => IterationOutcome::Merged,
             Disposition::Closed => IterationOutcome::Rejected,
             Disposition::Escalated => IterationOutcome::Escalated,
+            Disposition::Reverted => IterationOutcome::Reverted,
+            Disposition::Broken => IterationOutcome::Broken,
         };
         events.push(Event::IterationFinished { iter, outcome });
         events
@@ -1575,6 +1603,8 @@ mod tests {
             (Disposition::Merged, IterationOutcome::Merged),
             (Disposition::Closed, IterationOutcome::Rejected),
             (Disposition::Escalated, IterationOutcome::Escalated),
+            (Disposition::Reverted, IterationOutcome::Reverted),
+            (Disposition::Broken, IterationOutcome::Broken),
         ] {
             let mut state = state.clone();
             apply_all(
@@ -1601,6 +1631,56 @@ mod tests {
         assert_eq!(state.breaker.consecutive_failures, 2);
         apply_all(&mut state, &full_iteration(4, Disposition::Merged));
         assert_eq!(state.breaker, Breaker::default());
+    }
+
+    #[test]
+    fn a_merge_that_was_undone_counts_as_a_failure() {
+        let mut state = created();
+        apply_all(&mut state, &full_iteration(1, Disposition::Reverted));
+        assert_eq!(state.breaker.consecutive_failures, 1);
+        assert!(state.breaker.backoff_due);
+        assert_eq!(state.totals.reverted, 1);
+        assert_eq!(state.totals.merged, 0);
+        // The base branch is as it was before: nothing is left to look after.
+        assert_eq!(state.broken_base, None);
+    }
+
+    #[test]
+    fn a_merge_that_could_not_be_undone_is_remembered_until_an_operator_resumes() {
+        let mut state = created();
+        apply_all(&mut state, &full_iteration(1, Disposition::Broken));
+        assert_eq!(state.totals.broken, 1);
+        assert_eq!(state.breaker.consecutive_failures, 1);
+        assert_eq!(state.broken_base, Some(1));
+
+        // A pause and its end: the operator has looked.
+        apply_all(
+            &mut state,
+            &[
+                Event::CampaignPaused {
+                    reason: "the base branch is broken".into(),
+                },
+                Event::CampaignResumed {},
+            ],
+        );
+        assert_eq!(state.broken_base, None);
+        assert_eq!(state.status, CampaignStatus::Active);
+
+        // The same after a halt, whoever halted.
+        apply_all(&mut state, &full_iteration(2, Disposition::Broken));
+        assert_eq!(state.broken_base, Some(2));
+        apply_all(
+            &mut state,
+            &[
+                Event::CampaignHalted {
+                    reason: HaltReason::Operator {
+                        note: "enough".into(),
+                    },
+                },
+                Event::CampaignResumed {},
+            ],
+        );
+        assert_eq!(state.broken_base, None);
     }
 
     #[test]

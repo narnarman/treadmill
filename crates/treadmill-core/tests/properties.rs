@@ -33,7 +33,12 @@ fn check_invariants(state: &CampaignState) -> Result<(), TestCaseError> {
     let totals = state.totals;
     prop_assert_eq!(
         totals.iterations,
-        totals.merged + totals.rejected + totals.abandoned + totals.escalated
+        totals.merged
+            + totals.rejected
+            + totals.abandoned
+            + totals.escalated
+            + totals.reverted
+            + totals.broken
     );
     if state.campaign.is_none() {
         prop_assert!(state.current.is_none());
@@ -196,9 +201,14 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                 prop_assert!(state.breaker.backoff_due);
             }
             Action::Pause { .. } => {
-                return Err(TestCaseError::fail(
-                    "a campaign without budgets was paused by the engine",
-                ));
+                // Without budgets the engine pauses for one reason only: a
+                // merge it could not undo. That comes between iterations.
+                prop_assert!(
+                    state.broken_base.is_some(),
+                    "a campaign without budgets and with a sound base branch was paused by the \
+                     engine"
+                );
+                prop_assert!(state.current.is_none());
             }
             Action::Halt {
                 reason:
@@ -342,6 +352,8 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                             0 | 1 => Some(Disposition::Merged),
                             2 => Some(Disposition::Closed),
                             _ if choice % 8 == 3 => Some(Disposition::Escalated),
+                            _ if choice % 16 == 7 => Some(Disposition::Reverted),
+                            _ if choice % 32 == 15 => Some(Disposition::Broken),
                             _ => None,
                         };
                         if let Some(disposition) = disposition {
@@ -460,7 +472,9 @@ fn any_event() -> impl Strategy<Value = Event> {
             prop::sample::select(vec![
                 Disposition::Merged,
                 Disposition::Closed,
-                Disposition::Escalated
+                Disposition::Escalated,
+                Disposition::Reverted,
+                Disposition::Broken,
             ])
         )
             .prop_map(|(iter, disposition)| Event::ChangeDisposed { iter, disposition }),
@@ -471,6 +485,8 @@ fn any_event() -> impl Strategy<Value = Event> {
                 IterationOutcome::Rejected,
                 IterationOutcome::Abandoned,
                 IterationOutcome::Escalated,
+                IterationOutcome::Reverted,
+                IterationOutcome::Broken,
             ])
         )
             .prop_map(|(iter, outcome)| Event::IterationFinished { iter, outcome }),

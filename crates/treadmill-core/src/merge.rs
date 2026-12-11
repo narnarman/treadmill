@@ -139,12 +139,17 @@ pub struct MergeConfig {
     /// How long the engine waits for those checks before it leaves the
     /// change to a person.
     pub ci_timeout: Duration,
+    /// Whether the engine merges by itself the change that undoes a merge
+    /// of its own, when that merge left the base branch failing the gates.
+    /// When this is off the undoing is proposed and left to a person.
+    pub auto_revert: bool,
 }
 
 impl Default for MergeConfig {
     /// Review mode, 800 lines, 40 files, no extra patterns, no test file
-    /// may go, no checks of the forge to wait for, and an hour of patience
-    /// where there are.
+    /// may go, no checks of the forge to wait for, an hour of patience
+    /// where there are, and a merge that broke the base branch is undone
+    /// without asking.
     fn default() -> Self {
         Self {
             mode: MergeMode::Review,
@@ -154,6 +159,7 @@ impl Default for MergeConfig {
             test_removal_limit: 0,
             require_ci: false,
             ci_timeout: Duration::from_secs(60 * 60),
+            auto_revert: true,
         }
     }
 }

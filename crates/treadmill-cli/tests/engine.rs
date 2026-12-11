@@ -1640,7 +1640,7 @@ fn reference() -> &'static Reference {
         let after_two = bench.picture();
         assert_eq!(
             after_one.totals,
-            r#"{"abandoned":0,"escalated":0,"iterations":1,"merged":1,"rejected":0}"#
+            r#"{"abandoned":0,"broken":0,"escalated":0,"iterations":1,"merged":1,"rejected":0,"reverted":0}"#
         );
         assert!(after_one.steps.values().all(|count| *count == 1));
         Reference {

@@ -44,6 +44,13 @@ pub fn branch(iter: u64) -> String {
     format!("treadmill/i{iter:06}")
 }
 
+/// The branch that undoes the merge of an iteration: `treadmill/revert-i000007`.
+/// It exists at the remote only, and only while that undoing is proposed.
+#[must_use]
+pub fn revert_branch(iter: u64) -> String {
+    format!("treadmill/revert-i{iter:06}")
+}
+
 /// The directory of an iteration's documents: `.treadmill/iterations/000007`.
 #[must_use]
 pub fn iteration_dir(iter: u64) -> String {

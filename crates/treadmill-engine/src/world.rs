@@ -262,7 +262,7 @@ impl Workspace for GitWorkspace {
         Self::git(self.git.remove_worktree(&self.repo, &self.tree_dir(iter)))?;
         Self::git(self.git.delete_branch(&self.repo, &branch))?;
         Self::git(self.git.delete_remote_branch(&self.repo, REMOTE, &branch))?;
-        Ok(())
+        self.drop_revert_branch(iter)
     }
 
     fn ensure_tree(&self, iter: u64, start: &Oid) -> Result<Oid, PortError> {
@@ -421,6 +421,55 @@ impl Workspace for GitWorkspace {
 
     fn drop_local_branch(&self, iter: u64) -> Result<(), PortError> {
         Self::git(self.git.delete_branch(&self.repo, &names::branch(iter)))?;
+        Ok(())
+    }
+
+    fn push_revert(
+        &self,
+        iter: u64,
+        merged: &Oid,
+        subject: &str,
+        message: &str,
+    ) -> Result<Option<Oid>, PortError> {
+        let branch = names::revert_branch(iter);
+        if !self.git.owns(&branch) {
+            return Err(PortError::new(format!(
+                "the branch {branch} is outside the names the engine may push"
+            )));
+        }
+        // A commit with another first line is not the one commit the engine
+        // asked the forge to make.
+        if Self::git(self.git.subject(&self.repo, merged))? != subject.trim() {
+            return Ok(None);
+        }
+        // An engine that died after its push left the branch behind. Its
+        // commit is used again: a second one would have another name, and
+        // the change that was proposed for the first would not be about it.
+        if let Some(there) = Self::git(self.git.remote_branch(&self.repo, REMOTE, &branch))? {
+            if Self::git(self.git.undoes(&self.repo, &there, merged))? {
+                return Ok(Some(there));
+            }
+            return Err(PortError::new(format!(
+                "the remote has a branch {branch} at {}, which is not the undoing of {}",
+                there.short(12),
+                merged.short(12)
+            )));
+        }
+        let Some(commit) = Self::git(self.git.undo(&self.repo, merged, message))? else {
+            return Ok(None);
+        };
+        Self::git(
+            self.git
+                .advance_remote_branch(&self.repo, REMOTE, &branch, &commit),
+        )?;
+        Ok(Some(commit))
+    }
+
+    fn drop_revert_branch(&self, iter: u64) -> Result<(), PortError> {
+        Self::git(
+            self.git
+                .delete_remote_branch(&self.repo, REMOTE, &names::revert_branch(iter)),
+        )?;
         Ok(())
     }
 }

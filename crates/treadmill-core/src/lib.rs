@@ -68,7 +68,8 @@ pub use config::{
 pub use decide::{Action, IdleReason, Policy, decide, rest};
 pub use event::{
     Disposition, Event, EventCodecError, FailureKind, HaltReason, IterationOutcome, PhaseOutcome,
-    WAIT_BACKOFF, WAIT_CHECKS, WAIT_DAILY_BUDGET, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVIEW,
+    WAIT_BACKOFF, WAIT_CHECKS, WAIT_DAILY_BUDGET, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT,
+    WAIT_REVIEW, waits_for_a_person,
 };
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
 pub use merge::{
