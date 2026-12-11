@@ -35,7 +35,7 @@ use std::time::Duration;
 use serde::Serialize;
 use treadmill_core::{
     Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    IdleReason, Phase, PhaseOutcome, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT,
+    HaltReason, IdleReason, Phase, PhaseOutcome, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT,
     WAIT_REVERT, WAIT_REVIEW, decide, rest, waits_for_a_person,
 };
 use treadmill_forge::{ChangeState, Forge, ForgeError};
@@ -44,9 +44,11 @@ use treadmill_proc::Cancel;
 
 use crate::error::EngineError;
 use crate::names::{self, CONFIG_FILE};
-use crate::ports::{Forges, Host, Ledger, Runner, StopRequest, Workspace};
+use crate::ports::{
+    Forges, Host, JournalMirror, Ledger, MirrorState, Runner, StopRequest, Workspace,
+};
 use crate::prompts::Prompts;
-use crate::run::{Flow, Loaded, Run, clip};
+use crate::run::{Flow, Loaded, MAX_NOTE_BYTES, MirrorProgress, Run, clip};
 
 /// Largest mission text that goes into a prompt, in bytes.
 pub const MAX_MISSION_BYTES: usize = 16 * 1024;
@@ -64,6 +66,9 @@ pub struct World<'a> {
     /// Where changes are proposed and merged, for every kind of forge a
     /// configuration can ask for.
     pub forges: &'a dyn Forges,
+    /// The copy of the journal at the remote. It is asked for only when
+    /// the configuration says the campaign keeps one.
+    pub mirror: &'a dyn JournalMirror,
     /// Set from outside to make the tick end what it is running and stop.
     pub cancel: &'a Cancel,
 }
@@ -121,6 +126,10 @@ pub struct TickReport {
     /// The last thing that went wrong outside the work, when a step failed
     /// and is waiting to be tried again. A scheduler should hear of this.
     pub trouble: Option<String>,
+    /// What did not work and did not hold the campaign up, such as a copy
+    /// of the journal that could not be pushed. A person should hear of
+    /// these; the next tick tries again by itself.
+    pub warnings: Vec<String>,
 }
 
 /// Runs one tick.
@@ -144,14 +153,35 @@ pub fn tick(world: World<'_>, options: &TickOptions) -> Result<TickReport, Engin
         iterations: 0,
         records: 0,
         trouble: None,
+        warnings: Vec::new(),
+        mirror: MirrorProgress::default(),
     };
-    let end = run.work()?;
+    let mut end = run.work()?;
+    // What the tick wrote after its last iteration, such as a wait or a
+    // pause, reaches the copy at the remote before the engine rests.
+    if run.mirror_at_rest()? {
+        end = TickEnd::Idle {
+            reason: IdleReason::Halted,
+        };
+    }
     Ok(TickReport {
         end,
         iterations: run.iterations,
         records: run.records,
         trouble: run.trouble,
+        warnings: run.warnings,
     })
+}
+
+/// What [`Run::ready`] found.
+enum Readied {
+    /// The tick had the configuration already.
+    Already,
+    /// The configuration was read now.
+    Loaded,
+    /// The configuration was read, and the look at the copy of the journal
+    /// that follows the first reading halted the campaign.
+    Halted,
 }
 
 /// Values of the engine's environment that an agent or a gate gets to see
@@ -230,8 +260,8 @@ impl Run<'_> {
                     reason,
                 }) if waits_for_a_person(&reason) => {
                     // Which forge to ask is in the configuration.
-                    if self.loaded.is_none() {
-                        self.loaded = Some(self.load()?);
+                    if matches!(self.ready()?, Readied::Halted) {
+                        continue;
                     }
                     match self.unless_limited(self.review_is_over())? {
                         Asked::Answer(true) => {
@@ -272,11 +302,15 @@ impl Run<'_> {
                 return Ok(TickEnd::IterationLimit);
             }
 
-            if self.loaded.is_none() {
-                self.loaded = Some(self.load()?);
+            match self.ready()? {
+                Readied::Already => {}
                 // A forge that cannot be set up is found out now, and not
                 // after an agent has worked for an hour.
-                self.forge_between()?;
+                Readied::Loaded => {
+                    self.forge_between()?;
+                }
+                // The top of the loop finds the halt and ends the tick.
+                Readied::Halted => continue,
             }
             let policy = match &self.loaded {
                 Some(loaded) => loaded.config.policy,
@@ -318,6 +352,10 @@ impl Run<'_> {
                     self.iterations += 1;
                     // The next iteration reads the configuration afresh.
                     self.loaded = None;
+                    // An iteration is whole: this is where the copy of the
+                    // journal moves on. A copy that turns out to be another
+                    // history halts the campaign before the next one starts.
+                    self.sync_mirror()?;
                 }
                 Action::FailPhase { iter, phase, .. } => {
                     if *phase == Phase::Feedback {
@@ -337,6 +375,110 @@ impl Run<'_> {
                 }
             }
         }
+    }
+
+    /// Reads the configuration when the tick does not have it. The first
+    /// time in a tick, the copy of the journal at the remote is held
+    /// against the journal right after: an engine whose campaign has been
+    /// taken up somewhere else finds that out before it starts anything.
+    fn ready(&mut self) -> Result<Readied, EngineError> {
+        if self.loaded.is_some() {
+            return Ok(Readied::Already);
+        }
+        let loaded = self.load()?;
+        self.mirror.branch = loaded.config.ledger.mirror_branch.clone();
+        self.mirror.secrets.clone_from(&loaded.secrets);
+        self.loaded = Some(loaded);
+        if !self.mirror.seen {
+            self.mirror.seen = true;
+            if self.sync_mirror()? {
+                return Ok(Readied::Halted);
+            }
+        }
+        Ok(Readied::Loaded)
+    }
+
+    /// Brings the copy of the journal at the remote up to the end of the
+    /// journal. While an iteration is open the copy is only looked at: it
+    /// moves from one finished iteration to the next, so that a journal
+    /// that is read back from it never ends in the middle of one.
+    ///
+    /// Returns true when the copy holds another history than the journal
+    /// and the campaign was halted for it. A copy that cannot be reached
+    /// or written is a warning and nothing more: the journal on this disk
+    /// is the truth, and the next tick tries again.
+    fn sync_mirror(&mut self) -> Result<bool, EngineError> {
+        if self.mirror.diverged {
+            return Ok(false);
+        }
+        let Some(branch) = self.mirror.branch.clone() else {
+            return Ok(false);
+        };
+        let found = if self.state().current.is_some() {
+            self.world.mirror.look(&branch)
+        } else {
+            // Whether or not this works, it is not tried again in this
+            // tick before there is more to copy.
+            self.mirror.records = self.records;
+            let known: Vec<&[u8]> = self.mirror.secrets.iter().map(Vec::as_slice).collect();
+            self.world.mirror.publish(&branch, &known)
+        };
+        match found {
+            Ok(MirrorState::Follows { .. }) => Ok(false),
+            Ok(MirrorState::Diverged { detail }) => {
+                self.mirror.diverged = true;
+                if matches!(self.state().status, CampaignStatus::Halted { .. }) {
+                    return Ok(false);
+                }
+                let detail = clip(
+                    &format!(
+                        "{detail}. Nothing was written to that branch. When the campaign runs \
+                         from another state directory now, this one is to be retired. When the \
+                         branch belongs to another campaign, name another one in [ledger] \
+                         mirror_branch"
+                    ),
+                    MAX_NOTE_BYTES,
+                );
+                self.record(&Event::CampaignHalted {
+                    reason: HaltReason::Fatal { detail },
+                })?;
+                Ok(true)
+            }
+            // The engine was asked to stop in the middle of it.
+            Err(error) if error.interrupted => Ok(false),
+            Err(error) => {
+                let warning = clip(
+                    &format!(
+                        "the journal could not be copied to the branch {branch} at the remote: \
+                         {}",
+                        error.message
+                    ),
+                    MAX_NOTE_BYTES,
+                );
+                let said = self.mirror.warned.and_then(|at| self.warnings.get_mut(at));
+                if let Some(said) = said {
+                    *said = warning;
+                } else {
+                    self.mirror.warned = Some(self.warnings.len());
+                    self.warnings.push(warning);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// The last look after the tick has come to rest: when no iteration is
+    /// open and the tick has written records since it last set out to bring
+    /// the copy up to date, it does so once more. Returns true when that
+    /// halted the campaign.
+    pub(crate) fn mirror_at_rest(&mut self) -> Result<bool, EngineError> {
+        if self.world.cancel.is_cancelled()
+            || self.state().current.is_some()
+            || self.records == self.mirror.records
+        {
+            return Ok(false);
+        }
+        self.sync_mirror()
     }
 
     /// Does what an operator asked a busy engine to do: pause the campaign.

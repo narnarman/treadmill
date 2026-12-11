@@ -266,6 +266,23 @@ pub(crate) enum LedgerCommand {
         #[arg(long)]
         confirm: bool,
     },
+    /// Bring a campaign back from the copy of its journal at the remote.
+    ///
+    /// For a campaign with `[ledger] mirror = "branch"` whose state
+    /// directory is lost, or that moves to another machine. The state
+    /// directory named here must not hold a campaign. The journal is read
+    /// from the branch, verified and put in place, and the campaign is
+    /// left paused: stop the engine that wrote the copy for good, then run
+    /// `treadmill resume`. An engine that still works from the old state
+    /// directory halts at its next look at the branch.
+    Restore {
+        /// The repository of the campaign: a URL or a directory.
+        #[arg(long, value_name = "URL|DIR")]
+        repo: String,
+        /// The branch that holds the copy.
+        #[arg(long, value_name = "BRANCH", default_value = treadmill_core::DEFAULT_MIRROR_BRANCH)]
+        branch: String,
+    },
 }
 
 #[cfg(test)]

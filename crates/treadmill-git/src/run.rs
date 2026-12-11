@@ -373,6 +373,17 @@ impl Git {
         args: &[S],
         reach: Reach,
     ) -> Result<Output, Error> {
+        self.run_fed(dir, args, reach, Stdin::Empty)
+    }
+
+    /// [`run`](Self::run) for a command that reads its standard input.
+    pub(crate) fn run_fed<S: AsRef<OsStr>>(
+        &self,
+        dir: &Path,
+        args: &[S],
+        reach: Reach,
+        stdin: Stdin,
+    ) -> Result<Output, Error> {
         let options = &self.options;
         let command = describe(args);
 
@@ -439,7 +450,7 @@ impl Git {
             program: options.program.clone(),
             args: full,
             cwd: Some(dir.to_owned()),
-            stdin: Stdin::Empty,
+            stdin,
             env: Env { inherit, set },
             limits: Limits {
                 timeout: match reach {

@@ -19,6 +19,7 @@ pub mod control;
 mod error;
 pub mod experiments;
 pub mod gates;
+pub mod mirror;
 pub mod names;
 mod phases;
 pub mod ports;
