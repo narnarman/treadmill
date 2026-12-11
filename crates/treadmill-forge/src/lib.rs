@@ -188,12 +188,18 @@ impl CheckSummary {
     }
 }
 
+/// The longest first line of a commit message, in bytes, that every forge
+/// passes on as it is. A longer one may be cut.
+pub const MAX_SUBJECT_BYTES: usize = 250;
+
 /// What to merge, and how it is to be written down.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeRequest {
     /// The commit the engine's gates passed on. Nothing else is merged.
     pub expected_head: Oid,
     /// The message of the one commit the change becomes on the base branch.
+    /// Its first line is the first line of that commit's message when it
+    /// is no longer than [`MAX_SUBJECT_BYTES`].
     pub message: String,
 }
 

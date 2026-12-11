@@ -43,7 +43,7 @@ use treadmill_git::{Oid, is_valid_branch_name};
 use crate::http::{Method, Request, Response, Secret, Transport};
 use crate::{
     Change, ChangeId, ChangeSpec, ChangeState, CheckSummary, ControlSignals, Forge, ForgeError,
-    MergeRequest, MergeResult,
+    MAX_SUBJECT_BYTES, MergeRequest, MergeResult,
 };
 
 /// The label a person puts on a pull request to keep the engine from
@@ -918,7 +918,7 @@ impl Forge for GithubForge {
             Some(&json!({
                 "sha": head,
                 "merge_method": "squash",
-                "commit_title": clip(title, 250),
+                "commit_title": clip(title, MAX_SUBJECT_BYTES),
                 "commit_message": clip(body, MAX_BODY_BYTES),
             })),
         )?;
