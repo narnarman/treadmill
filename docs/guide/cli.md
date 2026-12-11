@@ -1,4 +1,4 @@
-# CLI 안내 (M3 4부 기준)
+# CLI 안내 (M3 5부 기준)
 
 지금 쓸 수 있는 명령과 그 약속을 정리한다. 캠페인을 레포에 붙이고 `tick`을 부르면 엔진이 기획, 개발, 실험, 피드백을 한 바퀴씩 돌고, 통과한 변경을 병합하거나 사람에게 넘긴다. 포지는 둘이다. 한 기계 안에서 끝나는 `local`(기본값)과, 변경을 풀 리퀘스트로 여는 `github`이다([GitHub에서 돌리기](#github에서-돌리기)). 데몬과 systemd 유닛은 M4에서 들어온다.
 
@@ -10,6 +10,7 @@
 | `status` | 어디까지 왔는지 읽기 | 캠페인 |
 | `pause`, `stop`, `resume` | 멈추기, 돌던 것까지 끝내며 멈추기, 풀기 | 캠페인 |
 | `ledger verify`, `ledger accept-loss` | 원장 검사와 유실 받아들이기 | 캠페인 |
+| `ledger restore` | 레포에 둔 저널의 사본에서 캠페인 되살리기 | 빈 상태 디렉터리, 레포 |
 | `config check` | 설정 파일 확인 | 설정 파일 |
 | `gate list`, `gate run` | 게이트 목록과 실행 | 설정 파일 |
 | `experiment run` | 실험을 돌려 지표 보기 | 설정 파일 |
@@ -87,6 +88,8 @@ treadmill init --campaign demo --mission "..." --repo /srv/git/game.git --base m
 
 `--repo`를 주면 만들면서 레포에 붙인다(`attach`와 같다). 레포를 잘못 적었으면 캠페인을 만들기 전에 거절하므로 반쯤 만들어진 캠페인이 남지 않는다.
 
+`--mission`과 `pause --reason`처럼 사람이 친 글은 저널에 적힌다. 그 안에 토큰 모양의 글이 있으면 그 글은 통째로 "지웠다"는 문구로 바뀌어 적힌다([저널의 사본](#저널의-사본과-다른-기계에서-이어받기)).
+
 ### attach
 
 ```
@@ -97,6 +100,7 @@ treadmill attach --campaign demo --repo https://example.com/team/game.git --base
 캠페인이 일할 레포와 base 브랜치를 정한다. 레포는 URL이거나 저장소가 있는 디렉터리다. 디렉터리는 절대 경로로 바꿔 기록한다. base의 기본값은 `main`이다.
 
 - 엔진은 base 브랜치의 `treadmill.toml`을 읽는다. 에이전트가 브랜치에서 고친 설정은 병합되기 전까지 효력이 없다.
+- **주소에 자격 증명을 넣지 않는다.** `https://이름:암호@host/…`나 `https://토큰@host/…` 같은 주소는 종료 코드 2로 거절한다. 주소는 저널과 엔진의 git 설정에 그대로 적히기 때문이다. `https` 원격의 토큰은 환경 변수 `TREADMILL_FORGE_TOKEN`에 둔다. `ssh://git@host/…`와 `git@host:…`는 된다. `init --repo`와 `ledger restore --repo`도 같다.
 - 다시 `attach`하면 캠페인이 옮겨 간다. 레포가 이사했을 때 쓴다. 같은 값으로 다시 부르면 아무것도 기록하지 않는다.
 - 이터레이션이 열려 있는 동안에는 종료 코드 6으로 거절한다. 하던 일의 브랜치가 옛 레포에 있기 때문이다.
 - 레포가 이 기계의 디렉터리이고 bare가 아니면, base 브랜치를 체크아웃해 둔 상태에서는 병합(그 브랜치로의 푸시)을 git이 거절한다. `doctor`가 미리 알려 준다. bare 저장소를 쓰거나 다른 브랜치를 체크아웃해 둔다.
@@ -134,6 +138,7 @@ a tick can run; look at the 1 warning
 | `forge` | 설정이 고른 포지를 여기서 쓸 수 있는지. `github`이면 curl이 있는지, 토큰 변수가 있는지, GitHub가 그 토큰을 받는지, 레포에 쓸 수 있는지, 레포가 squash 병합을 허용하는지 |
 | `git access` | (`github`, https 원격) git이 받아 오고 푸시할 때 토큰을 내는지, 이 기계의 git 설정에 맡기는지 |
 | `checks` | (`github`, `auto` 모드) 병합 전에 GitHub의 체크를 기다리는지, 얼마나 기다리는지 |
+| `mirror` | 저널의 사본을 두는지. 둔다면 그 브랜치가 저널의 몇 번 기록까지 갖고 있는지. 브랜치가 이 저널의 사본이 아니면 실패다. 다음 틱이 캠페인을 정지할 것이기 때문이다. 브랜치를 볼 수 없으면 경고다 |
 
 실패한 점검이 하나라도 있으면 종료 코드 1이다. 경고만 있으면 0이다. 에이전트 CLI의 버전과 옵션이 프리셋과 맞는지는 아직 보지 않는다. 프로그램이 있는지까지만 본다.
 
@@ -170,6 +175,7 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 - **신호.** `SIGTERM`, `SIGINT`, `SIGHUP`을 받으면 돌던 에이전트나 게이트를 끝내고(먼저 `SIGTERM`, 10초 뒤 `SIGKILL`) 틱이 끝난다. 캠페인은 `active`로 남고 다음 틱이 그 스텝부터 이어 간다. 캠페인을 멈추려면 신호가 아니라 `pause`나 `stop`을 쓴다.
 - **죽은 엔진.** 틱이 `SIGKILL`이나 전원 손실로 죽어도 다음 틱이 원장을 읽고 이어받는다. 같은 브랜치, 같은 변경, 같은 병합을 두 번 만들지 않는다. 같은 단계에서 거듭 죽으면 단계의 시도 상한(`loop.max_phase_attempts`)에 닿아 그 이터레이션이 실패로 끝난다.
 - 레포에 붙지 않은 캠페인의 틱은 종료 코드 6이다. base 브랜치의 `treadmill.toml`을 쓸 수 없으면 2다.
+- **경고.** 일을 막지 않는 문제는 표준 오류에 `treadmill: warning: …` 한 줄로, `--json`에서는 `warnings` 목록으로 나온다. 종료 코드를 바꾸지 않는다. 지금 경고는 하나다. 저널의 사본을 레포에 올리지 못한 경우다([저널의 사본](#저널의-사본과-다른-기계에서-이어받기)).
 
 ### status
 
@@ -247,6 +253,29 @@ treadmill ledger accept-loss --campaign demo --confirm
 
 확인된 적 있는 기록이 저널에서 사라졌을 때 쓰는 출구다. `--confirm` 없이 실행하면 무엇을 포기하게 되는지만 알려 준다. `--confirm`을 주면 남은 저널에서 계속하기로 하고, 그 사실을 `ledger.rewound` 기록으로 남긴다.
 
+### ledger restore
+
+```
+treadmill --state-dir /var/lib/treadmill/demo ledger restore --repo https://example.com/team/game.git
+treadmill --state-dir /var/lib/treadmill/demo ledger restore --repo /srv/git/game.git --branch treadmill/ledger --campaign demo
+```
+
+레포의 브랜치에 둔 저널의 사본에서 캠페인을 되살린다. 캠페인이 `[ledger] mirror = "branch"`로 사본을 두고 있었어야 한다. 절차와 주의는 [저널의 사본과 다른 기계에서 이어받기](#저널의-사본과-다른-기계에서-이어받기)에 있다.
+
+```
+restored campaign demo into /var/lib/treadmill/demo from the branch treadmill/ledger of /srv/git/game.git: 126 records, up to record 126 (commit 7269ba1a90b1 of that branch)
+the branch treadmill/ledger now ends at record 128, written from here
+not restored, because the copy holds the journal and nothing else: working trees, the output of earlier runs, measurements, and the change records of the local forge
+the campaign is paused. Make sure the engine that wrote the copy is stopped for good, then run `treadmill resume`
+```
+
+- **빈 자리에만 한다.** 상태 디렉터리에 원장이 이미 있으면 종료 코드 6으로 거절한다. 원격에 가기 전에 본다.
+- `--branch`의 기본값은 `treadmill/ledger`다. `treadmill/` 아래의 이름만 받는다(아니면 2).
+- `--campaign`을 주면 사본이 그 이름의 캠페인 것인지 확인한다. 아니면 6이다.
+- 브랜치가 없거나, 저널이 아니거나, 검증을 통과하지 못하거나, 이터레이션 한가운데에서 끝나는 저널이면 6이다. 어느 경우에도 원장 자리에 아무것도 남기지 않는다.
+- 되살린 캠페인은 일시정지로 선다. `resume` 전에는 틱이 아무것도 하지 않는다.
+- 되살리자마자 그 사실을 적은 기록(`ledger.restored`와, 일시정지했으면 `campaign.paused`)을 사본에 올린다. 이때부터 사본은 이 상태 디렉터리의 것이다. 이 푸시가 "다른 쪽이 먼저 썼다"로 거절되면 그사이에 다른 엔진이 일한 것이고, 명령은 그렇게 말하며 6으로 끝난다. 푸시가 다른 이유로 실패하면 경고만 하고, 다음 틱이 올린다.
+
 ### config check
 
 ```
@@ -270,7 +299,7 @@ phases      plan: cloud, build: local, feedback: cloud
 merge       mode review; left to a person above 800 lines or 40 files; dependency files: review
 ```
 
-설정에 실험과 지표가 있으면 `gates` 아래에 `experiments`와 `metrics` 줄이 더 나온다([실험과 지표](#실험과-지표)).
+설정에 실험과 지표가 있으면 `gates` 아래에 `experiments`와 `metrics` 줄이 더 나온다([실험과 지표](#실험과-지표)). 끝에는 저널의 사본을 두는지 말하는 `ledger` 줄이 있다. `ledger      no copy of the journal is kept outside the state directory`이거나 `ledger      a copy of the journal is kept on the branch treadmill/ledger of the repository`다.
 
 `executors` 줄은 프리셋과 설정을 합친 **최종 명령줄**이다. 에이전트로 무엇이 실행되는지는 이 줄을 보면 된다. 실행기가 없으면 `executors   none`이고, 그 설정으로는 게이트만 돌릴 수 있다.
 
@@ -709,6 +738,85 @@ PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스�
 
 봐 둘 것은 세 가지다. 토큰과 비용이 0이 아닌 값으로 잡히는가(0이면 사용량 추출이 그 CLI 버전의 출력과 맞지 않는 것이다). 에이전트가 권한 질문에 막혀 멈추지 않았는가(`stalled`나 `timed_out`으로 끝난 호출). 한 바퀴에 실제로 든 시간과 비용이 얼마인가. 마지막 값이 예산 기본값의 근거가 된다. 어긋난 점이 있으면 이슈로 남겨 주면 프리셋을 고친다.
 
+## 저널의 사본과 다른 기계에서 이어받기
+
+상태 디렉터리는 기계 한 대에 있다. 그 기계를 잃으면 캠페인이 어디까지 갔는지도 잃는다. 사본을 켜 두면 엔진이 저널을 레포의 브랜치에 올려 두고, 다른 기계가 거기서 이어받을 수 있다. 설계는 [계획서 02](../plan/02-ledger-and-resume.md) 9절에 있다.
+
+### 켜기
+
+레포의 base 브랜치에 있는 `treadmill.toml`에 적는다.
+
+```toml
+[ledger]
+mirror = "branch"
+# mirror_branch = "treadmill/ledger"   # 기본값. 한 레포에서 캠페인 둘이 사본을 두면 이름을 달리한다
+```
+
+- 엔진은 **이터레이션 사이에서만** 사본에 쓴다. 틱이 일을 시작할 때, 이터레이션이 끝날 때마다, 틱이 쉬러 갈 때다. 그래서 사본은 언제나 이터레이션의 경계에서 끝난다.
+- 쉬는 캠페인(일시정지, 정지, 대기)의 틱과 `pause` 같은 명령은 사본에 쓰지 않는다. 그 기록은 캠페인이 다시 일하는 틱이 올린다.
+- `doctor`의 `mirror` 줄이 사본이 어디까지 왔는지 보여 준다.
+
+  ```
+  ok    mirror      the branch treadmill/ledger holds all 126 records of the journal
+  ```
+
+- 브랜치의 파일은 저널의 파일 그대로다. 꺼내 놓으면 `ledger verify`가 통과한다.
+- **켜면 저널을 레포의 독자가 읽는다.** 저널에는 임무, 단계의 결과와 실패 사유, 사용량이 있다. 공개 레포라면 그것을 공개하는 것이다.
+
+### 사본을 올리지 못할 때
+
+원격에 닿지 않거나 푸시가 거절되면 틱은 경고 한 줄을 내고 하던 일을 한다. 종료 코드는 그대로다. 다음에 쓸 때 밀린 것이 한꺼번에 올라간다.
+
+```
+treadmill: warning: the journal could not be copied to the branch treadmill/ledger at the remote: …
+```
+
+경고가 이어지면 `doctor`로 본다. 브랜치 보호 규칙이 `treadmill/` 아래 브랜치의 생성이나 푸시를 막고 있지 않은지, 같은 이름 아래에 다른 브랜치(`treadmill/ledger/…`)가 있지 않은지 확인한다.
+
+### 다른 기계에서 이어받기
+
+1. **옛 엔진이 다시 돌지 않게 한다.** 그 기계의 타이머를 끈다. 기계가 사라졌다면 넘어간다.
+2. 새 기계에서, 빈 상태 디렉터리로 되살린다. `https` 원격이면 `TREADMILL_FORGE_TOKEN`이 환경에 있어야 한다.
+
+   ```
+   treadmill --state-dir /var/lib/treadmill/demo ledger restore --repo https://example.com/team/game.git
+   ```
+
+3. `treadmill doctor`로 이 기계에서 틱이 돌 수 있는지 본다. 에이전트 프로그램과 토큰은 저널에 없다. 새 기계에 따로 갖춘다.
+4. `treadmill resume` 뒤에 틱을 돌린다.
+
+되살아나는 것은 저널뿐이다. 작업 트리, 지난 실행의 출력(`runs/`), 측정 기록, `local` 포지의 변경 기록은 없이 시작한다. 엔진의 판단은 저널에만 기대므로 캠페인은 그대로 간다. 사본에 올라가지 못한 기록도 없다. 잃은 엔진이 이터레이션 한가운데였다면 새 엔진은 그 이터레이션을 같은 번호로 처음부터 다시 한다. 옛 엔진이 올려 둔 그 번호의 브랜치는 새 엔진이 치우고 시작한다.
+
+### 두 곳에서 도는 것을 알아챘을 때
+
+되살린 뒤에 옛 엔진이 살아 있었다면, 그쪽의 다음 틱이 사본이 자기 저널과 다르다는 것을 보고 캠페인을 정지한다. 아무것도 시작하지 않고, 사본에 쓰지 않는다. 종료 코드는 4다.
+
+```
+now:  the campaign is halted (fatal error: the branch treadmill/ledger at the remote is not a copy of this journal: it ends at record 128, which this journal does not reach. The campaign was continued somewhere else, or this journal lost its end. Nothing was written to that branch. …)
+```
+
+- 캠페인이 이제 다른 상태 디렉터리에서 돈다면, 정지한 쪽을 버린다. 타이머를 끄고 상태 디렉터리를 치운다. `resume`해도 다음 틱이 같은 이유로 다시 정지한다.
+- 브랜치가 다른 캠페인의 사본이라면(한 레포의 두 캠페인이 같은 이름을 쓴 경우) `mirror_branch`에 다른 이름을 주고 `resume`한다.
+- 이 저널이 끝을 잃은 것이라면(백업에서 되돌린 상태 디렉터리) 이 디렉터리를 치우고 `ledger restore`로 사본에서 되살린다.
+
+검사는 사본에 쓸 때와 틱이 일을 시작할 때 일어난다. 그래서 두 엔진이 동시에 일하고 있었다면 각자 하던 이터레이션 하나까지는 갈 수 있다. 그 이터레이션의 병합은 포지의 병합 규칙이 여느 때처럼 지킨다.
+
+### 저널에 자격 증명이 들어가지 않게
+
+사본은 레포로 나가는 글이다. 엔진은 세 군데에서 막는다([계획서 08](../plan/08-security.md) 6.2절).
+
+- **적기 전에 지운다.** 에이전트나 도구가 실패하며 찍은 글에 토큰 모양의 글이나 엔진이 맡은 값이 있으면, 그 글은 저널에 통째로 `[removed: this text held something shaped like a credential]`로 적힌다. 엔진이 맡은 값은 포지 토큰과, `env_allow`에 적은 변수 가운데 이름에 `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`이 든 것의 값이다(16바이트 이상). 실패 사유가 이 문구로 보일 때, 에이전트와 게이트가 찍은 원래 글은 `runs/` 아래의 출력 파일에 남아 있다. 그 파일은 상태 디렉터리 밖으로 나가지 않는다.
+- **올리기 전에 다시 본다.** 그래도 저널에 그런 글이 있으면(이 검사가 생기기 전에 쓰인 저널 같은 경우) 사본에 올리지 않는다. 틱이 경고로 몇 번 기록이 어느 규칙에 걸렸는지 말한다.
+
+  ```
+  treadmill: warning: the journal could not be copied to the branch treadmill/ledger at the remote: record 62 of the journal holds something shaped like a credential (github-token), and nothing was pushed. The copy cannot move past that record. …
+  ```
+
+  사본은 그 기록을 넘어가지 못한다. 저널은 고칠 수 없기 때문이다. 그 자격 증명을 폐기하고, `mirror = "none"`으로 사본을 끄거나 새 상태 디렉터리에서 새 캠페인을 시작한다. 캠페인 자체는 계속 돈다.
+- **주소에 든 자격 증명은 받지 않는다**([attach](#attach)).
+
+형식이 없고 엔진이 맡지도 않은 비밀은 알아보지 못한다. 에이전트에게 넘기는 비밀은 이름에 위의 말이 든 변수에 담아 `env_allow`로 넘겨야 엔진이 그 값을 안다.
+
 ## 종료 코드
 
 | 코드 | 뜻 |
@@ -717,9 +825,9 @@ PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스�
 | 1 | 그 밖의 실패(입출력 오류 등). `gate run`에서는 게이트가 통과하지 못했거나 중간에 멈춤. `experiment run`에서는 지표에 값이 없거나 범위 밖이거나 중간에 멈춤. `tick`에서는 스텝이 실패했고 나중에 다시 함. `doctor`에서는 점검이 실패 |
 | 2 | 사용법, 환경, 설정이 잘못됨. 설정 파일이 없거나 받아들일 수 없는 경우 포함 |
 | 3 | 원장이 손상됐거나, 기록이 사라졌거나, 더 새 버전이 필요함 |
-| 4 | `tick`: 캠페인이 정지(halted)돼 있고 `resume`을 기다림 |
+| 4 | `tick`: 캠페인이 정지(halted)돼 있고 `resume`을 기다림. 저널의 사본이 이 저널과 갈라진 경우 포함 |
 | 5 | 다른 treadmill 프로세스가 캠페인을 쓰는 중 |
-| 6 | 캠페인의 상태가 그 명령을 허용하지 않음. 레포에 붙지 않은 캠페인의 `tick` 포함 |
+| 6 | 캠페인의 상태가 그 명령을 허용하지 않음. 레포에 붙지 않은 캠페인의 `tick`, 받아들일 수 없는 사본에서의 `ledger restore` 포함 |
 
 타이머로 틱을 돌릴 때는 4와 1을 구분해 알림을 건다. 1은 대개 저절로 풀린다(원격이나 GitHub에 닿지 않음 같은 것). 저절로 풀리지 않는 1도 있다. 포지의 토큰이 없거나 거절된 경우다. 틱의 출력이 그렇게 말한다. 4는 사람이 원인을 보고 `resume`해야 풀린다.
 
@@ -729,7 +837,7 @@ PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스�
 
 **미완성 기록(찢긴 꼬리).** 기록을 쓰는 도중에 프로세스가 죽으면 마지막 세그먼트 끝에 줄바꿈 없는 조각이 남는다. 손상이 아니다. 그 기록은 확인 응답이 나간 적이 없다. `status`는 경고만 하고, 다음에 쓰는 명령이 조각을 잘라 `torn-<순번>.bin`으로 보관한 뒤 `ledger.repaired`를 기록하고 계속한다. 사람이 할 일은 없다.
 
-**손상.** 확인된 기록의 바이트가 바뀌었거나, 기록이 중간에서 빠졌거나, 세그먼트가 없어졌다. 모든 명령이 종료 코드 3으로 멈추고 파일과 위치를 알려 준다. 아무것도 고치지 않는다. 사본에서 `ledger/` 디렉터리를 복원한다.
+**손상.** 확인된 기록의 바이트가 바뀌었거나, 기록이 중간에서 빠졌거나, 세그먼트가 없어졌다. 모든 명령이 종료 코드 3으로 멈추고 파일과 위치를 알려 준다. 아무것도 고치지 않는다. 백업에서 `ledger/` 디렉터리를 복원한다. 캠페인이 레포에 저널의 사본을 두고 있었다면, 상태 디렉터리를 치우고 `ledger restore`로 되살릴 수 있다([저널의 사본과 다른 기계에서 이어받기](#저널의-사본과-다른-기계에서-이어받기)).
 
 **유실.** 저널 자체는 멀쩡한데 상태 사본이 기억하는 기록보다 일찍 끝난다. 파일이 잘렸거나 옛 사본으로 되돌려진 경우다. 읽기는 되고(`status`가 경고한다) 쓰기는 종료 코드 3으로 거절한다. 복원할 수 있으면 복원하고, 없으면 `ledger accept-loss --confirm`으로 받아들인다. 엔진의 스텝은 바깥 세계를 먼저 확인하고 적용하도록 설계되므로, 받아들인 뒤에도 같은 PR을 두 번 만드는 일은 없어야 한다.
 
