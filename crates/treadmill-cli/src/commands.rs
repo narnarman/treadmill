@@ -415,6 +415,8 @@ fn describe_next(action: &Action) -> String {
             reason,
         } => format!("wait for {reason}"),
         Action::ClearWait => "end the wait: its deadline has passed".to_owned(),
+        Action::StartWait { until, reason } => format!("wait until {until} ({reason})"),
+        Action::Pause { reason } => format!("pause the campaign: {reason}"),
         Action::Halt { reason } => format!("halt ({})", describe_halt(reason)),
         Action::StartIteration { iter } => format!("start iteration {iter}"),
         Action::StartPhase { iter, phase } => format!("start {phase} of iteration {iter}"),

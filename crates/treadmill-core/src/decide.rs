@@ -5,9 +5,15 @@
 //! engine records the action's start event, does the work, records the end,
 //! and asks again.
 
+use std::time::Duration;
+
 use serde::Serialize;
 
-use crate::event::{Event, FailureKind, HaltReason, IterationOutcome, PhaseOutcome};
+use crate::backoff::Backoff;
+use crate::budget::{BudgetPolicy, Dimension, Exhausted, Scope};
+use crate::event::{
+    Event, FailureKind, HaltReason, IterationOutcome, PhaseOutcome, WAIT_BACKOFF, WAIT_DAILY_BUDGET,
+};
 use crate::phase::Phase;
 use crate::state::{CampaignState, CampaignStatus, PhaseState};
 use crate::time::Timestamp;
@@ -23,13 +29,25 @@ pub struct Policy {
     /// resumed, so a phase that keeps killing the engine cannot hold the
     /// campaign forever.
     pub max_phase_attempts: u32,
+    /// The pause before the next iteration after a failed one.
+    pub backoff: Backoff,
+    /// What the campaign may spend.
+    pub budget: BudgetPolicy,
 }
 
 impl Default for Policy {
+    /// Three failures trip the breaker, a phase gets three attempts, the
+    /// pause after a failure grows from one minute to one hour, and nothing
+    /// is budgeted.
     fn default() -> Self {
         Self {
             breaker_threshold: 3,
             max_phase_attempts: 3,
+            backoff: Backoff {
+                initial: Duration::from_secs(60),
+                max: Duration::from_secs(60 * 60),
+            },
+            budget: BudgetPolicy::default(),
         }
     }
 }
@@ -53,6 +71,19 @@ pub enum Action {
     },
     /// The wait's deadline has passed; record that it is over.
     ClearWait,
+    /// Begin a wait: nothing may start before `until`.
+    StartWait {
+        /// When the wait ends.
+        until: Timestamp,
+        /// What the campaign waits for: [`WAIT_BACKOFF`] or
+        /// [`WAIT_DAILY_BUDGET`].
+        reason: String,
+    },
+    /// Pause the campaign until an operator resumes it.
+    Pause {
+        /// Why, for the operator.
+        reason: String,
+    },
     /// Stop the campaign.
     Halt {
         /// Why.
@@ -128,6 +159,13 @@ impl Action {
         Some(match self {
             Self::Idle { .. } | Self::Wait { .. } => return None,
             Self::ClearWait => Event::WaitCleared {},
+            Self::StartWait { until, reason } => Event::WaitSet {
+                until: Some(*until),
+                reason: reason.clone(),
+            },
+            Self::Pause { reason } => Event::CampaignPaused {
+                reason: reason.clone(),
+            },
             Self::Halt { reason } => Event::CampaignHalted {
                 reason: reason.clone(),
             },
@@ -182,17 +220,25 @@ impl Action {
 ///
 /// 1. A paused or halted campaign does nothing.
 /// 2. A recorded wait is honoured until its deadline.
-/// 3. With no open iteration, the breaker is checked, then an iteration starts.
-/// 4. In an open iteration, the first unsettled phase is resumed, failed,
-///    skipped or started.
-/// 5. With all phases settled, the iteration finishes.
+/// 3. A used-up total budget pauses the campaign.
+/// 4. With no open iteration: the breaker is checked, then the daily budget
+///    (wait until it frees up), then the pause that follows a failed
+///    iteration, and then an iteration starts.
+/// 5. In an open iteration, the first unsettled phase is failed (its budget
+///    or its attempts are used up), skipped, held back by the daily budget,
+///    resumed or started.
+/// 6. With all phases settled, the iteration finishes.
+///
+/// Feedback is exempt from the iteration and phase budgets here: it is the
+/// clean-up, and it always gets to finish. The phase runner gives it the
+/// short version when the budget is gone.
 #[must_use]
 pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action {
-    if state.campaign.is_none() {
+    let Some(campaign) = &state.campaign else {
         return Action::Idle {
             reason: IdleReason::NotCreated,
         };
-    }
+    };
     match state.status {
         CampaignStatus::Active => {}
         CampaignStatus::Paused { .. } => {
@@ -217,6 +263,29 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
         };
     }
 
+    let budget = &policy.budget;
+    // An open iteration was already counted when it started; from then on
+    // only what its work consumes can stop it.
+    let wide: &[Dimension] = if state.current.is_some() {
+        &Dimension::WORK
+    } else {
+        &Dimension::ALL
+    };
+    if let Some(exhausted) = budget.exhausted_in(Scope::Total, state, now, wide) {
+        return Action::Pause {
+            reason: exhausted.to_string(),
+        };
+    }
+    let wait_for_daily_budget = || {
+        state
+            .budget
+            .daily_release(&budget.daily, wide, now)
+            .map(|until| Action::StartWait {
+                until,
+                reason: WAIT_DAILY_BUDGET.to_owned(),
+            })
+    };
+
     let Some(iteration) = &state.current else {
         let threshold = if state.breaker.probation {
             1
@@ -231,6 +300,21 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
                 },
             };
         }
+        if let Some(wait) = wait_for_daily_budget() {
+            return wait;
+        }
+        if state.breaker.backoff_due {
+            // Mixing in the creation time keeps campaigns that fail together
+            // from retrying together.
+            let seed = state.next_iter ^ campaign.created_at.as_micros().cast_unsigned();
+            let delay = policy.backoff.delay(failures, seed);
+            if let Some(until) = now.checked_add(delay).filter(|until| *until > now) {
+                return Action::StartWait {
+                    until,
+                    reason: WAIT_BACKOFF.to_owned(),
+                };
+            }
+        }
         return Action::StartIteration {
             iter: state.next_iter,
         };
@@ -243,26 +327,33 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
             PhaseState::Finished { outcome, .. } => all_passed_so_far &= outcome.passed(),
             PhaseState::Skipped { .. } => all_passed_so_far = false,
             PhaseState::Running { attempt, .. } => {
-                return if *attempt >= policy.max_phase_attempts {
-                    Action::FailPhase {
+                let out_of_budget = phase != Phase::Feedback
+                    && own_budget_exhausted(budget, state, now, phase).is_some();
+                if out_of_budget {
+                    return Action::FailPhase {
+                        iter,
+                        phase,
+                        reason: FailureKind::BudgetExhausted,
+                    };
+                }
+                if *attempt >= policy.max_phase_attempts {
+                    return Action::FailPhase {
                         iter,
                         phase,
                         reason: FailureKind::ResumeLimit,
-                    }
-                } else {
-                    Action::ResumePhase {
-                        iter,
-                        phase,
-                        attempt: attempt.saturating_add(1),
-                    }
-                };
+                    };
+                }
+                return wait_for_daily_budget().unwrap_or(Action::ResumePhase {
+                    iter,
+                    phase,
+                    attempt: attempt.saturating_add(1),
+                });
             }
             PhaseState::Pending => {
-                return if all_passed_so_far || phase == Phase::Feedback {
-                    Action::StartPhase { iter, phase }
-                } else {
-                    Action::SkipPhase { iter, phase }
-                };
+                if !all_passed_so_far && phase != Phase::Feedback {
+                    return Action::SkipPhase { iter, phase };
+                }
+                return wait_for_daily_budget().unwrap_or(Action::StartPhase { iter, phase });
             }
         }
     }
@@ -272,17 +363,33 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
     }
 }
 
+/// The iteration's or the phase's own budget, if one of them is used up.
+fn own_budget_exhausted(
+    budget: &BudgetPolicy,
+    state: &CampaignState,
+    now: Timestamp,
+    phase: Phase,
+) -> Option<Exhausted> {
+    [Scope::Iteration, Scope::Phase(phase)]
+        .into_iter()
+        .find_map(|scope| budget.exhausted_in(scope, state, now, &Dimension::WORK))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
+    use crate::budget::{Limits, Usage};
     use crate::event::Disposition;
 
     const T0: Timestamp = Timestamp::UNIX_EPOCH;
 
+    /// The default policy without the pause after a failure, for the tests
+    /// that are about something else.
     fn policy() -> Policy {
-        Policy::default()
+        Policy {
+            backoff: Backoff::DISABLED,
+            ..Policy::default()
+        }
     }
 
     fn created() -> CampaignState {
@@ -631,7 +738,7 @@ mod tests {
         let mut state = created();
         let policy = Policy {
             breaker_threshold: 0,
-            ..Policy::default()
+            ..policy()
         };
         for _ in 0..5 {
             failed_iteration(&mut state, &policy);
@@ -640,6 +747,429 @@ mod tests {
             decide(&state, T0, &policy),
             Action::StartIteration { iter: 6 }
         ));
+    }
+
+    fn after(seconds: u64) -> Timestamp {
+        T0.checked_add(Duration::from_secs(seconds)).unwrap()
+    }
+
+    fn charge(state: &mut CampaignState, phase: Option<Phase>, usage: Usage) {
+        let iter = state.current.as_ref().map(|iteration| iteration.iter);
+        record(
+            state,
+            Event::BudgetCharged {
+                iter,
+                phase,
+                usage,
+                estimated: false,
+                source: "test".into(),
+            },
+        );
+    }
+
+    fn cost(micros: u64) -> Usage {
+        Usage {
+            cost_micros: micros,
+            ..Usage::ZERO
+        }
+    }
+
+    /// Runs one iteration in which everything passes and the change merges.
+    fn merged_iteration(state: &mut CampaignState, policy: &Policy) {
+        assert!(matches!(
+            step_with(state, policy),
+            Action::StartIteration { .. }
+        ));
+        for phase in Phase::ALL {
+            assert!(matches!(
+                step_with(state, policy),
+                Action::StartPhase { .. }
+            ));
+            if phase == Phase::Feedback {
+                let iter = state.current.as_ref().unwrap().iter;
+                record(
+                    state,
+                    Event::ChangeDisposed {
+                        iter,
+                        disposition: Disposition::Merged,
+                    },
+                );
+            }
+            finish(state, phase, PhaseOutcome::Passed);
+        }
+        assert!(matches!(
+            step_with(state, policy),
+            Action::FinishIteration { .. }
+        ));
+    }
+
+    /// The pause that `decide` asks for at `now`, recorded and waited out.
+    /// Returns the time at which the wait ended.
+    fn sit_out_the_wait(
+        state: &mut CampaignState,
+        now: Timestamp,
+        policy: &Policy,
+        expected_reason: &str,
+    ) -> Timestamp {
+        let action = decide(state, now, policy);
+        let Action::StartWait { until, reason } = &action else {
+            panic!("expected a wait, got {action:?}");
+        };
+        assert_eq!(reason, expected_reason);
+        assert!(*until > now);
+        state.apply(now, &action.event().unwrap()).unwrap();
+        // The wait holds until its last microsecond and then clears.
+        let just_before = Timestamp::from_micros(until.as_micros() - 1).unwrap();
+        assert!(matches!(
+            decide(state, just_before, policy),
+            Action::Wait { .. }
+        ));
+        assert_eq!(decide(state, *until, policy), Action::ClearWait);
+        state.apply(*until, &Event::WaitCleared {}).unwrap();
+        *until
+    }
+
+    #[test]
+    fn a_failed_iteration_is_followed_by_a_pause_that_doubles() {
+        let policy = Policy {
+            breaker_threshold: 0,
+            ..Policy::default()
+        };
+        let mut state = created();
+        let mut now = T0;
+        let mut ceiling = Duration::from_secs(60);
+        for iter in 1..=8 {
+            // The helper works at T0; only the waits below move the clock.
+            failed_iteration(&mut state, &policy);
+            let resumed_at = sit_out_the_wait(&mut state, now, &policy, WAIT_BACKOFF);
+            let paused =
+                Duration::from_micros((resumed_at.as_micros() - now.as_micros()).cast_unsigned());
+            assert!(
+                paused >= ceiling / 2 && paused <= ceiling,
+                "pause {iter} was {paused:?}, ceiling {ceiling:?}"
+            );
+            now = resumed_at;
+            ceiling = (ceiling * 2).min(Duration::from_secs(3600));
+            assert_eq!(
+                decide(&state, now, &policy),
+                Action::StartIteration { iter: iter + 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_resets_the_pause_and_a_merged_iteration_needs_none() {
+        let policy = Policy::default();
+        let mut state = created();
+        merged_iteration(&mut state, &policy);
+        assert_eq!(
+            decide(&state, T0, &policy),
+            Action::StartIteration { iter: 2 }
+        );
+
+        failed_iteration(&mut state, &policy);
+        let now = sit_out_the_wait(&mut state, T0, &policy, WAIT_BACKOFF);
+        // The clock moved, so drive this iteration by hand.
+        let action = decide(&state, now, &policy);
+        assert_eq!(action, Action::StartIteration { iter: 3 });
+        state.apply(now, &action.event().unwrap()).unwrap();
+        for phase in Phase::ALL {
+            let action = decide(&state, now, &policy);
+            assert_eq!(action, Action::StartPhase { iter: 3, phase });
+            state.apply(now, &action.event().unwrap()).unwrap();
+            if phase == Phase::Feedback {
+                record(
+                    &mut state,
+                    Event::ChangeDisposed {
+                        iter: 3,
+                        disposition: Disposition::Merged,
+                    },
+                );
+            }
+            finish(&mut state, phase, PhaseOutcome::Passed);
+        }
+        let action = decide(&state, now, &policy);
+        state.apply(now, &action.event().unwrap()).unwrap();
+        assert_eq!(
+            decide(&state, now, &policy),
+            Action::StartIteration { iter: 4 }
+        );
+        assert_eq!(state.breaker.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn the_breaker_is_checked_before_the_pause_and_a_human_resume_skips_it() {
+        let policy = Policy {
+            breaker_threshold: 1,
+            ..Policy::default()
+        };
+        let mut state = created();
+        failed_iteration(&mut state, &policy);
+        assert!(matches!(
+            step_with(&mut state, &policy),
+            Action::Halt { .. }
+        ));
+        record(&mut state, Event::CampaignResumed {});
+        assert_eq!(
+            decide(&state, T0, &policy),
+            Action::StartIteration { iter: 2 }
+        );
+    }
+
+    #[test]
+    fn a_used_up_daily_budget_waits_for_the_window_to_move_on() {
+        let policy = Policy {
+            budget: BudgetPolicy {
+                daily: Limits {
+                    iterations: Some(2),
+                    ..Limits::NONE
+                },
+                ..BudgetPolicy::default()
+            },
+            ..policy()
+        };
+        let mut state = created();
+        merged_iteration(&mut state, &policy);
+        merged_iteration(&mut state, &policy);
+
+        let resumed_at = sit_out_the_wait(&mut state, after(3600), &policy, WAIT_DAILY_BUDGET);
+        // Both iterations started at T0, so the window frees a day after that.
+        assert_eq!(resumed_at, after(24 * 3600));
+        assert_eq!(
+            decide(&state, resumed_at, &policy),
+            Action::StartIteration { iter: 3 }
+        );
+    }
+
+    #[test]
+    fn the_iteration_count_does_not_hold_back_an_iteration_that_has_started() {
+        let limit_one = Limits {
+            iterations: Some(1),
+            ..Limits::NONE
+        };
+        let policy = Policy {
+            budget: BudgetPolicy {
+                daily: limit_one,
+                total: limit_one,
+                ..BudgetPolicy::default()
+            },
+            ..policy()
+        };
+        let mut state = created();
+        // The first iteration runs from start to finish although it used up
+        // both counts the moment it started.
+        merged_iteration(&mut state, &policy);
+        // Only then does the total budget stop the campaign.
+        assert_eq!(
+            decide(&state, T0, &policy),
+            Action::Pause {
+                reason: "the total iterations budget is used up".into()
+            }
+        );
+    }
+
+    #[test]
+    fn the_daily_budget_holds_back_the_next_phase_and_a_resume() {
+        let policy = Policy {
+            budget: BudgetPolicy {
+                daily: Limits {
+                    cost_micros: Some(100),
+                    ..Limits::NONE
+                },
+                ..BudgetPolicy::default()
+            },
+            ..policy()
+        };
+        let mut state = created();
+        step_with(&mut state, &policy);
+        step_with(&mut state, &policy);
+        charge(&mut state, Some(Phase::Plan), cost(100));
+
+        // The plan phase is open (its engine died): no resume yet.
+        let mut waiting = state.clone();
+        let resumed_at = sit_out_the_wait(&mut waiting, after(60), &policy, WAIT_DAILY_BUDGET);
+        assert_eq!(resumed_at, after(24 * 3600));
+        assert!(matches!(
+            decide(&waiting, resumed_at, &policy),
+            Action::ResumePhase {
+                phase: Phase::Plan,
+                ..
+            }
+        ));
+
+        // The plan phase passed: the build phase does not start yet either.
+        finish(&mut state, Phase::Plan, PhaseOutcome::Passed);
+        let resumed_at = sit_out_the_wait(&mut state, after(60), &policy, WAIT_DAILY_BUDGET);
+        assert_eq!(
+            decide(&state, resumed_at, &policy),
+            Action::StartPhase {
+                iter: 1,
+                phase: Phase::Build
+            }
+        );
+    }
+
+    #[test]
+    fn a_used_up_total_budget_pauses_and_pauses_again_after_a_resume() {
+        let policy = Policy {
+            budget: BudgetPolicy {
+                total: Limits {
+                    cost_micros: Some(100),
+                    ..Limits::NONE
+                },
+                ..BudgetPolicy::default()
+            },
+            ..policy()
+        };
+        let mut state = created();
+        step_with(&mut state, &policy);
+        step_with(&mut state, &policy);
+        charge(&mut state, Some(Phase::Plan), cost(99));
+        assert!(matches!(
+            decide(&state, T0, &policy),
+            Action::ResumePhase { .. }
+        ));
+        charge(&mut state, Some(Phase::Plan), cost(1));
+
+        let pause = Action::Pause {
+            reason: "the total cost budget is used up".into(),
+        };
+        assert_eq!(step_with(&mut state, &policy), pause);
+        assert_eq!(state.status.name(), "paused");
+        // Resuming without raising the budget changes nothing.
+        record(&mut state, Event::CampaignResumed {});
+        assert_eq!(decide(&state, T0, &policy), pause);
+        // With a larger budget the open phase is picked up again.
+        let larger = Policy {
+            budget: BudgetPolicy::default(),
+            ..policy
+        };
+        assert!(matches!(
+            decide(&state, T0, &larger),
+            Action::ResumePhase { .. }
+        ));
+    }
+
+    #[test]
+    fn an_open_phase_whose_iteration_budget_is_gone_fails_and_feedback_still_runs() {
+        let policy = Policy {
+            budget: BudgetPolicy {
+                iteration: Limits {
+                    agent_runs: Some(2),
+                    ..Limits::NONE
+                },
+                ..BudgetPolicy::default()
+            },
+            ..policy()
+        };
+        let mut state = created();
+        step_with(&mut state, &policy);
+        step_with(&mut state, &policy);
+        let one_run = Usage {
+            agent_runs: 1,
+            ..Usage::ZERO
+        };
+        charge(&mut state, Some(Phase::Plan), one_run);
+        assert!(matches!(
+            decide(&state, T0, &policy),
+            Action::ResumePhase { .. }
+        ));
+        charge(&mut state, Some(Phase::Plan), one_run);
+
+        assert_eq!(
+            step_with(&mut state, &policy),
+            Action::FailPhase {
+                iter: 1,
+                phase: Phase::Plan,
+                reason: FailureKind::BudgetExhausted,
+            }
+        );
+        assert!(matches!(
+            step_with(&mut state, &policy),
+            Action::SkipPhase { .. }
+        ));
+        assert!(matches!(
+            step_with(&mut state, &policy),
+            Action::SkipPhase { .. }
+        ));
+        assert_eq!(
+            step_with(&mut state, &policy),
+            Action::StartPhase {
+                iter: 1,
+                phase: Phase::Feedback
+            }
+        );
+        // Feedback is the clean-up: an open feedback phase is resumed even
+        // though the iteration has nothing left.
+        assert_eq!(
+            step_with(&mut state, &policy),
+            Action::ResumePhase {
+                iter: 1,
+                phase: Phase::Feedback,
+                attempt: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_phase_budget_applies_to_its_phase_only() {
+        let mut budget = BudgetPolicy::default();
+        budget.phase[Phase::Build.index()].wall_clock_ms = Some(1000);
+        let policy = Policy { budget, ..policy() };
+        let second = Usage::from_wall_clock(Duration::from_secs(1));
+
+        let mut state = created();
+        step_with(&mut state, &policy);
+        step_with(&mut state, &policy);
+        charge(&mut state, Some(Phase::Plan), second);
+        // Plan has no budget of its own.
+        assert!(matches!(
+            decide(&state, T0, &policy),
+            Action::ResumePhase { .. }
+        ));
+        finish(&mut state, Phase::Plan, PhaseOutcome::Passed);
+        // A phase that has not started is started; noticing that it cannot
+        // afford a step is the runner's first act.
+        assert_eq!(
+            step_with(&mut state, &policy),
+            Action::StartPhase {
+                iter: 1,
+                phase: Phase::Build
+            }
+        );
+        charge(&mut state, Some(Phase::Build), second);
+        assert_eq!(
+            decide(&state, T0, &policy),
+            Action::FailPhase {
+                iter: 1,
+                phase: Phase::Build,
+                reason: FailureKind::BudgetExhausted,
+            }
+        );
+    }
+
+    #[test]
+    fn waits_and_pauses_are_recorded_as_such() {
+        assert_eq!(
+            Action::StartWait {
+                until: after(5),
+                reason: WAIT_BACKOFF.into()
+            }
+            .event(),
+            Some(Event::WaitSet {
+                until: Some(after(5)),
+                reason: "backoff".into()
+            })
+        );
+        assert_eq!(
+            Action::Pause {
+                reason: "why".into()
+            }
+            .event(),
+            Some(Event::CampaignPaused {
+                reason: "why".into()
+            })
+        );
     }
 
     #[test]

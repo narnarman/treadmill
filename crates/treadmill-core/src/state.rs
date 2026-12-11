@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::event::{Disposition, Event, HaltReason, IterationOutcome, PhaseOutcome};
+use crate::budget::{BudgetState, Scope, Usage};
+use crate::event::{Disposition, Event, HaltReason, IterationOutcome, PhaseOutcome, WAIT_BACKOFF};
 use crate::phase::Phase;
 use crate::time::Timestamp;
 
@@ -34,6 +35,8 @@ pub struct CampaignState {
     pub breaker: Breaker,
     /// Counts of finished iterations by outcome.
     pub totals: Totals,
+    /// What the campaign has spent in total and in the last 24 hours.
+    pub budget: BudgetState,
     /// Time of the last applied event.
     pub last_event_at: Option<Timestamp>,
 }
@@ -103,6 +106,10 @@ pub struct Breaker {
     /// Set after a human resumes a breaker halt. While set, a single failure
     /// trips the breaker again. Cleared by the next merge.
     pub probation: bool,
+    /// Set when an iteration ends in failure: the next iteration should not
+    /// start before a pause. Cleared when that pause is recorded, when an
+    /// iteration starts anyway, by a merge, and when a human lifts a halt.
+    pub backoff_due: bool,
 }
 
 /// Counts of finished iterations.
@@ -133,6 +140,10 @@ pub struct IterationState {
     pub steps: BTreeMap<String, StepState>,
     /// What happened to the change, once feedback has decided.
     pub disposition: Option<Disposition>,
+    /// What the iteration has spent.
+    pub usage: Usage,
+    /// What each phase has spent, indexed by [`Phase::index`].
+    pub phase_usage: [Usage; 4],
 }
 
 impl IterationState {
@@ -143,7 +154,18 @@ impl IterationState {
             phases: [const { PhaseState::Pending }; 4],
             steps: BTreeMap::new(),
             disposition: None,
+            usage: Usage::ZERO,
+            phase_usage: [Usage::ZERO; 4],
         }
+    }
+
+    /// The first phase that is neither finished nor skipped: the one the
+    /// next piece of work belongs to.
+    #[must_use]
+    pub fn current_phase(&self) -> Option<Phase> {
+        Phase::ALL
+            .into_iter()
+            .find(|phase| !self.phase(*phase).is_settled())
     }
 
     /// State of one phase.
@@ -393,6 +415,12 @@ pub enum TransitionError {
     /// `wait.cleared` appeared without a wait.
     #[error("there is no wait to clear")]
     NoWait,
+    /// A `budget.charged` record does not make sense.
+    #[error("invalid charge: {why}")]
+    InvalidCharge {
+        /// Which rule it breaks.
+        why: &'static str,
+    },
 }
 
 impl CampaignState {
@@ -453,8 +481,11 @@ impl CampaignState {
                         self.breaker = Breaker {
                             consecutive_failures: 0,
                             probation: true,
+                            backoff_due: false,
                         };
                     }
+                    // A human looked at the campaign; do not make them wait.
+                    self.breaker.backoff_due = false;
                     self.status = CampaignStatus::Active;
                 }
             },
@@ -484,6 +515,14 @@ impl CampaignState {
                     });
                 }
                 self.current = Some(IterationState::new(*iter, at));
+                self.breaker.backoff_due = false;
+                self.budget.charge(
+                    at,
+                    Usage {
+                        iterations: 1,
+                        ..Usage::ZERO
+                    },
+                );
             }
 
             Event::PhaseStarted {
@@ -697,6 +736,9 @@ impl CampaignState {
             }
 
             Event::WaitSet { until, reason } => {
+                if reason == WAIT_BACKOFF {
+                    self.breaker.backoff_due = false;
+                }
                 self.wait = Some(Wait {
                     until: *until,
                     reason: reason.clone(),
@@ -709,9 +751,67 @@ impl CampaignState {
                 }
                 self.wait = None;
             }
+
+            Event::BudgetCharged {
+                iter, phase, usage, ..
+            } => {
+                if usage.iterations != 0 {
+                    return Err(TransitionError::InvalidCharge {
+                        why: "iterations are counted from their start records",
+                    });
+                }
+                match (iter, phase) {
+                    (None, Some(_)) => {
+                        return Err(TransitionError::InvalidCharge {
+                            why: "a phase is named without its iteration",
+                        });
+                    }
+                    (Some(iter), phase) => {
+                        let iteration = self.open_iteration(event, *iter)?;
+                        if let Some(phase) = phase
+                            && !matches!(iteration.phase(*phase), PhaseState::Running { .. })
+                        {
+                            return Err(wrong_phase_state(
+                                event,
+                                *phase,
+                                iteration.phase(*phase),
+                                "running",
+                            ));
+                        }
+                    }
+                    (None, None) => {}
+                }
+                self.budget.charge(at, *usage);
+                if let (Some(_), Some(iteration)) = (iter, &mut self.current) {
+                    iteration.usage = iteration.usage.saturating_add(*usage);
+                    if let Some(phase) = phase {
+                        let spent = &mut iteration.phase_usage[phase.index()];
+                        *spent = spent.saturating_add(*usage);
+                    }
+                }
+            }
         }
         self.last_event_at = Some(at);
         Ok(())
+    }
+
+    /// What one budget scope has used as of `now`.
+    ///
+    /// The iteration and phase scopes refer to the open iteration and are
+    /// zero when none is open.
+    #[must_use]
+    pub fn usage(&self, scope: Scope, now: Timestamp) -> Usage {
+        match scope {
+            Scope::Total => self.budget.total,
+            Scope::Daily => self.budget.daily(now),
+            Scope::Iteration => self
+                .current
+                .as_ref()
+                .map_or(Usage::ZERO, |iteration| iteration.usage),
+            Scope::Phase(phase) => self.current.as_ref().map_or(Usage::ZERO, |iteration| {
+                iteration.phase_usage[phase.index()]
+            }),
+        }
     }
 
     fn require_active(&self, event: &Event) -> Result<(), TransitionError> {
@@ -753,6 +853,7 @@ impl CampaignState {
 
     fn count_failure(&mut self) {
         self.breaker.consecutive_failures = self.breaker.consecutive_failures.saturating_add(1);
+        self.breaker.backoff_due = true;
     }
 }
 
@@ -1399,6 +1500,7 @@ mod tests {
             Breaker {
                 consecutive_failures: 0,
                 probation: true,
+                backoff_due: false,
             }
         );
         apply_all(&mut state, &full_iteration(2, Disposition::Merged));
@@ -1422,8 +1524,197 @@ mod tests {
             Breaker {
                 consecutive_failures: 1,
                 probation: false,
+                backoff_due: false,
             }
         );
+    }
+
+    #[test]
+    fn a_failed_iteration_asks_for_a_pause_until_one_is_taken() {
+        let mut state = created();
+        apply_all(&mut state, &full_iteration(1, Disposition::Merged));
+        assert!(!state.breaker.backoff_due);
+
+        apply_all(&mut state, &full_iteration(2, Disposition::Closed));
+        assert!(state.breaker.backoff_due);
+        // A wait for some other reason does not count as the pause.
+        apply_all(
+            &mut state,
+            &[
+                Event::WaitSet {
+                    until: None,
+                    reason: "rate_limit".into(),
+                },
+                Event::WaitCleared {},
+            ],
+        );
+        assert!(state.breaker.backoff_due);
+        apply_all(
+            &mut state,
+            &[Event::WaitSet {
+                until: Some(T0),
+                reason: WAIT_BACKOFF.into(),
+            }],
+        );
+        assert!(!state.breaker.backoff_due);
+        apply_all(&mut state, &[Event::WaitCleared {}]);
+
+        // Starting the next iteration settles it too, and an escalation
+        // neither asks for a pause nor cancels one.
+        apply_all(&mut state, &full_iteration(3, Disposition::Closed));
+        assert!(state.breaker.backoff_due);
+        apply_all(&mut state, &[Event::IterationStarted { iter: 4 }]);
+        assert!(!state.breaker.backoff_due);
+    }
+
+    fn charge(iter: Option<u64>, phase: Option<Phase>, cost_micros: u64) -> Event {
+        Event::BudgetCharged {
+            iter,
+            phase,
+            usage: Usage {
+                cost_micros,
+                ..Usage::ZERO
+            },
+            estimated: false,
+            source: "test".into(),
+        }
+    }
+
+    #[test]
+    fn charges_add_up_in_every_scope_they_belong_to() {
+        let mut state = created();
+        apply_all(&mut state, &[charge(None, None, 1)]);
+        apply_all(
+            &mut state,
+            &[
+                Event::IterationStarted { iter: 1 },
+                started(1, Phase::Plan),
+                charge(Some(1), Some(Phase::Plan), 10),
+                charge(Some(1), None, 100),
+                passed(1, Phase::Plan),
+                started(1, Phase::Build),
+                charge(Some(1), Some(Phase::Build), 1000),
+            ],
+        );
+        let cost = |scope| state.usage(scope, T0).cost_micros;
+        assert_eq!(cost(Scope::Total), 1111);
+        assert_eq!(cost(Scope::Daily), 1111);
+        assert_eq!(cost(Scope::Iteration), 1110);
+        assert_eq!(cost(Scope::Phase(Phase::Plan)), 10);
+        assert_eq!(cost(Scope::Phase(Phase::Build)), 1000);
+        assert_eq!(cost(Scope::Phase(Phase::Experiment)), 0);
+        // The start of the iteration was counted without a charge record.
+        assert_eq!(state.usage(Scope::Total, T0).iterations, 1);
+        assert_eq!(state.usage(Scope::Daily, T0).iterations, 1);
+    }
+
+    #[test]
+    fn a_new_iteration_starts_with_nothing_spent() {
+        let mut state = created();
+        let mut events = full_iteration(1, Disposition::Merged);
+        events.insert(2, charge(Some(1), Some(Phase::Plan), 500));
+        apply_all(&mut state, &events);
+        assert_eq!(state.usage(Scope::Iteration, T0), Usage::ZERO);
+        apply_all(&mut state, &[Event::IterationStarted { iter: 2 }]);
+        assert_eq!(state.usage(Scope::Iteration, T0), Usage::ZERO);
+        assert_eq!(state.usage(Scope::Phase(Phase::Plan), T0), Usage::ZERO);
+        let total = state.usage(Scope::Total, T0);
+        assert_eq!((total.cost_micros, total.iterations), (500, 2));
+    }
+
+    #[test]
+    fn charges_that_do_not_fit_the_state_are_refused() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+        );
+        let before = state.clone();
+
+        let counts_iterations = Event::BudgetCharged {
+            iter: None,
+            phase: None,
+            usage: Usage {
+                iterations: 1,
+                ..Usage::ZERO
+            },
+            estimated: false,
+            source: "test".into(),
+        };
+        assert!(matches!(
+            state.apply(T0, &counts_iterations),
+            Err(TransitionError::InvalidCharge { .. })
+        ));
+        assert!(matches!(
+            state.apply(T0, &charge(None, Some(Phase::Plan), 1)),
+            Err(TransitionError::InvalidCharge { .. })
+        ));
+        assert!(matches!(
+            state.apply(T0, &charge(Some(2), None, 1)),
+            Err(TransitionError::NotTheOpenIteration { .. })
+        ));
+        // Build has not started, so nothing can have been spent in it.
+        assert!(matches!(
+            state.apply(T0, &charge(Some(1), Some(Phase::Build), 1)),
+            Err(TransitionError::WrongPhaseState { .. })
+        ));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn spending_can_be_recorded_whatever_the_campaign_status() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[
+                Event::IterationStarted { iter: 1 },
+                started(1, Phase::Plan),
+                Event::CampaignPaused {
+                    reason: "operator".into(),
+                },
+                charge(Some(1), Some(Phase::Plan), 5),
+                Event::CampaignResumed {},
+                Event::CampaignHalted {
+                    reason: HaltReason::Operator {
+                        note: String::new(),
+                    },
+                },
+                charge(Some(1), Some(Phase::Plan), 5),
+            ],
+        );
+        assert_eq!(state.usage(Scope::Iteration, T0).cost_micros, 10);
+        assert_eq!(
+            CampaignState::new().apply(T0, &charge(None, None, 1)),
+            Err(TransitionError::NotCreated)
+        );
+    }
+
+    #[test]
+    fn the_current_phase_is_the_first_unsettled_one() {
+        let mut state = created();
+        apply_all(&mut state, &[Event::IterationStarted { iter: 1 }]);
+        let current = |state: &CampaignState| state.current.as_ref().unwrap().current_phase();
+        assert_eq!(current(&state), Some(Phase::Plan));
+        apply_all(&mut state, &[started(1, Phase::Plan)]);
+        assert_eq!(current(&state), Some(Phase::Plan));
+        apply_all(&mut state, &[failed(1, Phase::Plan)]);
+        assert_eq!(current(&state), Some(Phase::Build));
+        for phase in [Phase::Build, Phase::Experiment] {
+            apply_all(
+                &mut state,
+                &[Event::PhaseSkipped {
+                    iter: 1,
+                    phase,
+                    reason: "plan failed".into(),
+                }],
+            );
+        }
+        assert_eq!(current(&state), Some(Phase::Feedback));
+        apply_all(
+            &mut state,
+            &[started(1, Phase::Feedback), passed(1, Phase::Feedback)],
+        );
+        assert_eq!(current(&state), None);
     }
 
     #[test]

@@ -768,7 +768,7 @@ fn status_names_the_next_step_of_an_interrupted_iteration() {
     let status = sandbox.status_json();
     assert_eq!(
         status["state"]["breaker"],
-        json!({"consecutive_failures": 0, "probation": true})
+        json!({"consecutive_failures": 0, "probation": true, "backoff_due": false})
     );
     assert_eq!(
         status["next"],

@@ -8,8 +8,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::budget::Usage;
 use crate::phase::Phase;
 use crate::time::Timestamp;
+
+/// The `reason` of a wait that spaces out iterations after a failure.
+///
+/// The state recognizes it: recording this wait is what marks the pause
+/// after a failed iteration as taken.
+pub const WAIT_BACKOFF: &str = "backoff";
+
+/// The `reason` of a wait for the daily budget window to free up.
+pub const WAIT_DAILY_BUDGET: &str = "budget.daily";
 
 /// A fact recorded in the ledger.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,6 +155,30 @@ pub enum Event {
     /// The wait is over.
     #[serde(rename = "wait.cleared")]
     WaitCleared {},
+    /// Resources were spent.
+    ///
+    /// Recorded after the step that spent them, because only then is the
+    /// amount known. Legal in any campaign status: spending that happened
+    /// must always be recordable.
+    #[serde(rename = "budget.charged")]
+    BudgetCharged {
+        /// The open iteration the spending belongs to. `None` for spending
+        /// outside any iteration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iter: Option<u64>,
+        /// The running phase the spending belongs to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<Phase>,
+        /// What was spent. Its `iterations` field must be zero; the state
+        /// counts iterations from their start records.
+        usage: Usage,
+        /// True when the amount is an estimate, for an executor that does
+        /// not report what it used.
+        #[serde(default, skip_serializing_if = "is_false")]
+        estimated: bool,
+        /// What spent it, such as a step key or a gate name.
+        source: String,
+    },
     /// A torn tail was cut off the journal when it was opened.
     #[serde(rename = "ledger.repaired")]
     LedgerRepaired {
@@ -166,6 +200,11 @@ pub enum Event {
         /// Sequence number the journal ended at when the loss was accepted.
         head_seq: u64,
     },
+}
+
+/// For `skip_serializing_if`, which passes a reference.
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// How a phase ended.
@@ -306,7 +345,7 @@ pub enum EventCodecError {
 }
 
 /// Every kind string, in declaration order.
-const KINDS: [&str; 18] = [
+const KINDS: [&str; 19] = [
     "campaign.created",
     "campaign.paused",
     "campaign.resumed",
@@ -325,6 +364,7 @@ const KINDS: [&str; 18] = [
     "wait.cleared",
     "ledger.repaired",
     "ledger.rewound",
+    "budget.charged",
 ];
 
 impl Event {
@@ -350,6 +390,7 @@ impl Event {
             Self::WaitCleared {} => KINDS[15],
             Self::LedgerRepaired { .. } => KINDS[16],
             Self::LedgerRewound { .. } => KINDS[17],
+            Self::BudgetCharged { .. } => KINDS[18],
         }
     }
 
@@ -604,6 +645,50 @@ mod tests {
                 },
                 "ledger.rewound",
                 json!({"known_seq": 12, "known_hash": "ab".repeat(32), "head_seq": 9}),
+            ),
+            (
+                Event::BudgetCharged {
+                    iter: Some(7),
+                    phase: Some(Phase::Build),
+                    usage: Usage {
+                        wall_clock_ms: 61_500,
+                        tokens_in: 12_000,
+                        tokens_out: 800,
+                        cost_micros: 43_200,
+                        agent_runs: 1,
+                        iterations: 0,
+                    },
+                    estimated: true,
+                    source: "build.agent.2".into(),
+                },
+                "budget.charged",
+                json!({
+                    "iter": 7,
+                    "phase": "build",
+                    "usage": {
+                        "wall_clock_ms": 61_500, "tokens_in": 12_000, "tokens_out": 800,
+                        "cost_micros": 43_200, "agent_runs": 1, "iterations": 0
+                    },
+                    "estimated": true,
+                    "source": "build.agent.2"
+                }),
+            ),
+            (
+                Event::BudgetCharged {
+                    iter: None,
+                    phase: None,
+                    usage: Usage::from_wall_clock(std::time::Duration::from_secs(2)),
+                    estimated: false,
+                    source: "doctor".into(),
+                },
+                "budget.charged",
+                json!({
+                    "usage": {
+                        "wall_clock_ms": 2000, "tokens_in": 0, "tokens_out": 0,
+                        "cost_micros": 0, "agent_runs": 0, "iterations": 0
+                    },
+                    "source": "doctor"
+                }),
             ),
         ]
     }

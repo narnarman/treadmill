@@ -1,0 +1,1646 @@
+//! The campaign's configuration file, `treadmill.toml`.
+//!
+//! [`Config::from_toml_str`] turns the text of the file into checked values
+//! or into a list of everything that is wrong with it. Reading the file from
+//! disk is the caller's business; this module has no I/O.
+//!
+//! The rules are strict on purpose. The file decides what an unattended
+//! process may spend and what counts as passing, so a typo must stop the
+//! engine instead of being skipped:
+//!
+//! * A key this version does not know is an error.
+//! * Durations and sizes carry a unit (`"90m"`, `"16MiB"`); a bare number is
+//!   an error.
+//! * A limit is a positive number. To have no limit, leave the key out;
+//!   zero is an error, because "zero" and "none" are too easy to confuse.
+//! * A value that looks like a credential is an error. Configuration names
+//!   the environment variable that holds a secret, never the secret.
+//!
+//! This is the first cut of the format: it covers the campaign, budgets,
+//! loop control, gates and the environment passed to gates. Sections for
+//! executors, the forge, merging and the rest arrive with the milestones
+//! that implement them, and until then they are unknown keys.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::backoff::Backoff;
+use crate::budget::{BudgetPolicy, Limits};
+use crate::decide::Policy;
+use crate::phase::Phase;
+use crate::progress::NoProgressPolicy;
+
+/// The format version this engine reads.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Longest accepted campaign or gate name, in bytes.
+pub const MAX_NAME_LEN: usize = 63;
+
+/// Most retries a gate may ask for.
+pub const MAX_GATE_RETRIES: u32 = 5;
+
+const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const DEFAULT_GATE_MAX_OUTPUT: u64 = 256 * 1024 * 1024;
+
+/// A checked configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// What the campaign is.
+    pub campaign: CampaignConfig,
+    /// Loop control and budgets, in the form [`decide()`](crate::decide())
+    /// takes.
+    pub policy: Policy,
+    /// When a run of attempts counts as stuck.
+    pub no_progress: NoProgressPolicy,
+    /// The gates, in the order they are declared and run.
+    pub gates: Vec<GateConfig>,
+    /// How gates and experiments are confined.
+    pub sandbox: SandboxConfig,
+}
+
+/// The `[campaign]` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CampaignConfig {
+    /// The campaign's name, also the name of its state directory.
+    pub name: String,
+    /// The file that holds the mission, relative to the repository root.
+    pub mission_file: String,
+    /// The branch that changes are based on and merged into.
+    pub base_branch: String,
+}
+
+/// When a gate runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// After every build attempt, and again in the experiment phase. These
+    /// gates sit inside the attempt loop and should be quick.
+    Build,
+    /// In the experiment phase only.
+    Experiment,
+}
+
+impl Stage {
+    /// The lowercase name used in the file.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Experiment => "experiment",
+        }
+    }
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One `[[gate]]` entry: a command that passes or fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateConfig {
+    /// Unique name: `[a-z0-9][a-z0-9_-]*`, at most [`MAX_NAME_LEN`] bytes.
+    pub name: String,
+    /// The command line, run by `/bin/sh -c` in the working tree. Exit code
+    /// zero means the gate passed.
+    pub run: String,
+    /// When the gate runs. Default: [`Stage::Build`].
+    pub stage: Stage,
+    /// Whether a failure fails the verdict. Default: true.
+    pub required: bool,
+    /// Longest allowed run time. Default: ten minutes.
+    pub timeout: Duration,
+    /// Longest allowed silence. Default: none.
+    pub idle_timeout: Option<Duration>,
+    /// How many times a failed run is repeated. A gate that passes on a
+    /// retry counts as passed and is reported as flaky. Default: 0.
+    pub retries: u32,
+    /// Whether the gate may run at the same time as the parallel gates next
+    /// to it. Default: false.
+    pub parallel: bool,
+    /// Bytes of output after which the gate is stopped. Default: 256 MiB.
+    pub max_output: u64,
+}
+
+/// The `[sandbox]` table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SandboxConfig {
+    /// The confinement mechanism.
+    pub kind: SandboxKind,
+    /// Environment variables passed on to gates, in addition to the basic
+    /// ones every command needs.
+    pub env_allow: Vec<String>,
+}
+
+/// How commands are confined.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SandboxKind {
+    /// Not at all beyond a process group and a cleared environment.
+    #[default]
+    None,
+}
+
+/// One thing wrong with a configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// The key it is about, such as `budget.daily.cost_usd` or `gate[1].run`.
+    pub key: String,
+    /// What is wrong, and where possible what to do about it.
+    pub message: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.key, self.message)
+    }
+}
+
+/// The configuration cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// The text is not TOML, or has an unknown key or a value of the wrong
+    /// type. The message says where.
+    #[error("{0}")]
+    Syntax(String),
+    /// The text was read, and these values in it are not acceptable. All of
+    /// them are listed, not only the first.
+    #[error("{}", list(.0))]
+    Invalid(Vec<Problem>),
+}
+
+fn list(problems: &[Problem]) -> String {
+    problems
+        .iter()
+        .map(Problem::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl Config {
+    /// Parses and checks the text of a `treadmill.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Syntax`] when the text cannot be read as this
+    /// format at all, and [`ConfigError::Invalid`] with every problem found
+    /// when it can be read but not accepted.
+    pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
+        let syntax = |error: toml::de::Error| ConfigError::Syntax(error.to_string());
+
+        // Credentials first, on the untyped document: a secret in an unknown
+        // key or a wrongly typed value is still a secret in the file.
+        let document: toml::Table = toml::from_str(text).map_err(syntax)?;
+        let mut problems = Problems::default();
+        find_secrets(
+            &toml::Value::Table(document),
+            &mut String::new(),
+            &mut problems,
+        );
+        if !problems.0.is_empty() {
+            return Err(ConfigError::Invalid(problems.0));
+        }
+
+        let raw: RawConfig = toml::from_str(text).map_err(syntax)?;
+        let config = raw.check(&mut problems);
+        if problems.0.is_empty() {
+            Ok(config)
+        } else {
+            Err(ConfigError::Invalid(problems.0))
+        }
+    }
+
+    /// The gates of one stage, in declaration order.
+    pub fn gates_for(&self, stage: Stage) -> impl Iterator<Item = &GateConfig> {
+        self.gates.iter().filter(move |gate| gate.stage == stage)
+    }
+}
+
+/// Whether `name` can name a campaign: `[a-z0-9][a-z0-9-]*`, at most
+/// [`MAX_NAME_LEN`] bytes.
+///
+/// The name becomes a directory name and part of branch and unit names, so
+/// it is kept to what is safe in all of those.
+#[must_use]
+pub fn is_valid_campaign_name(name: &str) -> bool {
+    is_name(name, |byte| byte == b'-')
+}
+
+/// Whether `name` can name a gate: `[a-z0-9][a-z0-9_-]*`, at most
+/// [`MAX_NAME_LEN`] bytes. Gate names become file names.
+#[must_use]
+pub fn is_valid_gate_name(name: &str) -> bool {
+    is_name(name, |byte| byte == b'-' || byte == b'_')
+}
+
+fn is_name(name: &str, extra: impl Fn(u8) -> bool) -> bool {
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let mut bytes = name.bytes();
+    name.len() <= MAX_NAME_LEN
+        && bytes.next().is_some_and(plain)
+        && bytes.all(|byte| plain(byte) || extra(byte))
+}
+
+/// Parses a duration such as `"90m"`, `"1h30m"` or `"500ms"`.
+///
+/// The units are `ms`, `s`, `m`, `h` and `d`. Several parts add up. A number
+/// without a unit is refused: `timeout = "10"` could mean seconds or minutes,
+/// and guessing wrong either way is expensive.
+///
+/// # Errors
+///
+/// Returns a description of what is wrong with the text.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return Err("is empty; write a duration such as \"90m\"".to_owned());
+    }
+    let mut total_ms: u64 = 0;
+    while !rest.is_empty() {
+        let (value, after_number) = leading_number(rest)
+            .ok_or_else(|| format!("{text:?} is not a duration; write one such as \"90m\""))?;
+        if after_number.starts_with(['.', ',']) {
+            return Err(format!(
+                "{text:?} has a fraction; combine units instead, as in \"1h30m\""
+            ));
+        }
+        let unit_len = after_number
+            .find(|character: char| !character.is_ascii_alphabetic())
+            .unwrap_or(after_number.len());
+        let (unit, after_unit) = after_number.split_at(unit_len);
+        let factor_ms: u64 = match unit {
+            "ms" => 1,
+            "s" => 1000,
+            "m" => 60 * 1000,
+            "h" => 60 * 60 * 1000,
+            "d" => 24 * 60 * 60 * 1000,
+            "" => {
+                return Err(format!(
+                    "{text:?} has no unit; use ms, s, m, h or d, as in \"{value}m\""
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "{other:?} is not a unit of time; use ms, s, m, h or d"
+                ));
+            }
+        };
+        total_ms = value
+            .checked_mul(factor_ms)
+            .and_then(|part| total_ms.checked_add(part))
+            .ok_or_else(|| format!("{text:?} is too long a time"))?;
+        rest = after_unit.trim_start();
+    }
+    Ok(Duration::from_millis(total_ms))
+}
+
+/// Parses a size in bytes such as `"16MiB"`, `"8G"` or `"500KB"`.
+///
+/// `K`, `M`, `G` and `KiB`, `MiB`, `GiB` are powers of 1024; `KB`, `MB`,
+/// `GB` are powers of 1000; `B` is bytes. A number without a unit is
+/// refused.
+///
+/// # Errors
+///
+/// Returns a description of what is wrong with the text.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let (value, unit) = leading_number(trimmed)
+        .ok_or_else(|| format!("{text:?} is not a size; write one such as \"16MiB\""))?;
+    let factor: u64 = match unit.trim_start() {
+        "B" => 1,
+        "K" | "KiB" => 1 << 10,
+        "M" | "MiB" => 1 << 20,
+        "G" | "GiB" => 1 << 30,
+        "KB" => 1000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "" => {
+            return Err(format!(
+                "{text:?} has no unit; use B, K, M, G, KiB, MiB, GiB, KB, MB or GB"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "{other:?} is not a unit of size; use B, K, M, G, KiB, MiB, GiB, KB, MB or GB"
+            ));
+        }
+    };
+    value
+        .checked_mul(factor)
+        .ok_or_else(|| format!("{text:?} is too large a size"))
+}
+
+/// Splits leading ASCII digits off `text` and reads them as a number.
+fn leading_number(text: &str) -> Option<(u64, &str)> {
+    let digits = text
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, rest) = text.split_at(digits);
+    Some((number.parse().ok()?, rest))
+}
+
+#[derive(Default)]
+struct Problems(Vec<Problem>);
+
+impl Problems {
+    fn add(&mut self, key: impl Into<String>, message: impl Into<String>) {
+        self.0.push(Problem {
+            key: key.into(),
+            message: message.into(),
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The file as written. Every table refuses keys it does not know.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    version: Option<i64>,
+    campaign: Option<RawCampaign>,
+    #[serde(default)]
+    budget: RawBudget,
+    #[serde(default, rename = "loop")]
+    loop_control: RawLoop,
+    #[serde(default, rename = "gate")]
+    gates: Vec<RawGate>,
+    #[serde(default)]
+    sandbox: RawSandbox,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCampaign {
+    name: Option<String>,
+    mission_file: Option<String>,
+    base_branch: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBudget {
+    iteration: Option<RawLimits>,
+    #[serde(default)]
+    phase: BTreeMap<String, RawLimits>,
+    daily: Option<RawLimits>,
+    total: Option<RawLimits>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    wall_clock: Option<String>,
+    cost_usd: Option<Number>,
+    tokens: Option<i64>,
+    agent_runs: Option<i64>,
+    iterations: Option<i64>,
+}
+
+/// TOML keeps integers and floats apart; an amount of money may be either.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum Number {
+    Integer(i64),
+    Float(f64),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLoop {
+    max_phase_attempts: Option<i64>,
+    breaker_threshold: Option<i64>,
+    backoff_initial: Option<String>,
+    backoff_max: Option<String>,
+    no_progress: Option<RawNoProgress>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNoProgress {
+    unchanged_tree: Option<i64>,
+    same_failure: Option<i64>,
+    oscillation: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGate {
+    name: Option<String>,
+    run: Option<String>,
+    stage: Option<Stage>,
+    required: Option<bool>,
+    timeout: Option<String>,
+    idle_timeout: Option<String>,
+    retries: Option<i64>,
+    parallel: Option<bool>,
+    max_output: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSandbox {
+    kind: Option<String>,
+    env_allow: Option<Vec<String>>,
+}
+
+// ---------------------------------------------------------------------------
+// Checking.
+// ---------------------------------------------------------------------------
+
+const NO_LIMIT_HINT: &str = "must be greater than 0; leave the key out for no limit";
+
+impl RawConfig {
+    fn check(self, problems: &mut Problems) -> Config {
+        match self.version {
+            Some(version) if version == i64::from(CONFIG_VERSION) => {}
+            Some(version) => problems.add(
+                "version",
+                format!(
+                    "version {version} is not supported; this engine reads version {CONFIG_VERSION}"
+                ),
+            ),
+            None => problems.add(
+                "version",
+                format!("is required; write `version = {CONFIG_VERSION}`"),
+            ),
+        }
+
+        let campaign = match self.campaign {
+            Some(campaign) => campaign.check(problems),
+            None => {
+                problems.add("campaign", "the [campaign] table is required");
+                CampaignConfig {
+                    name: String::new(),
+                    mission_file: String::new(),
+                    base_branch: String::new(),
+                }
+            }
+        };
+
+        let budget = self.budget.check(problems);
+        let (policy, no_progress) = self.loop_control.check(budget, problems);
+
+        let mut seen = BTreeSet::new();
+        let gates = self
+            .gates
+            .into_iter()
+            .enumerate()
+            .map(|(index, gate)| {
+                let gate = gate.check(index, problems);
+                if is_valid_gate_name(&gate.name) && !seen.insert(gate.name.clone()) {
+                    problems.add(
+                        format!("gate[{index}].name"),
+                        format!("there is already a gate named {:?}", gate.name),
+                    );
+                }
+                gate
+            })
+            .collect();
+
+        Config {
+            campaign,
+            policy,
+            no_progress,
+            gates,
+            sandbox: self.sandbox.check(problems),
+        }
+    }
+}
+
+impl RawCampaign {
+    fn check(self, problems: &mut Problems) -> CampaignConfig {
+        let name = match self.name {
+            None => {
+                problems.add("campaign.name", "is required");
+                String::new()
+            }
+            Some(name) => {
+                if !is_valid_campaign_name(&name) {
+                    problems.add(
+                        "campaign.name",
+                        format!(
+                            "{name:?} is not a valid name; use 1 to {MAX_NAME_LEN} lowercase \
+                             letters, digits and hyphens, starting with a letter or digit"
+                        ),
+                    );
+                }
+                name
+            }
+        };
+
+        let mission_file = self
+            .mission_file
+            .unwrap_or_else(|| ".treadmill/MISSION.md".to_owned());
+        let escapes = mission_file.split('/').any(|part| part == "..");
+        if mission_file.is_empty()
+            || mission_file.starts_with('/')
+            || escapes
+            || mission_file.contains('\0')
+        {
+            problems.add(
+                "campaign.mission_file",
+                "must be a path inside the repository, relative to its root",
+            );
+        }
+
+        let base_branch = self.base_branch.unwrap_or_else(|| "main".to_owned());
+        let odd = |character: char| character.is_whitespace() || character.is_control();
+        if base_branch.is_empty() || base_branch.starts_with('-') || base_branch.contains(odd) {
+            problems.add("campaign.base_branch", "is not a usable branch name");
+        }
+
+        CampaignConfig {
+            name,
+            mission_file,
+            base_branch,
+        }
+    }
+}
+
+impl RawBudget {
+    fn check(self, problems: &mut Problems) -> BudgetPolicy {
+        let mut policy = BudgetPolicy::default();
+        if let Some(limits) = self.iteration {
+            policy.iteration = limits.check("budget.iteration", false, problems);
+        }
+        for (name, limits) in self.phase {
+            let key = format!("budget.phase.{name}");
+            let phase = Phase::ALL.into_iter().find(|phase| phase.as_str() == name);
+            match phase {
+                Some(phase) => policy.phase[phase.index()] = limits.check(&key, false, problems),
+                None => problems.add(
+                    key,
+                    "is not a phase; the phases are plan, build, experiment and feedback",
+                ),
+            }
+        }
+        if let Some(limits) = self.daily {
+            policy.daily = limits.check("budget.daily", true, problems);
+        }
+        if let Some(limits) = self.total {
+            policy.total = limits.check("budget.total", true, problems);
+        }
+        policy
+    }
+}
+
+impl RawLimits {
+    fn check(self, table: &str, may_count_iterations: bool, problems: &mut Problems) -> Limits {
+        let mut count = |name: &str, value: Option<i64>| -> Option<u64> {
+            let value = value?;
+            match u64::try_from(value) {
+                Ok(count) if count > 0 => Some(count),
+                _ => {
+                    problems.add(format!("{table}.{name}"), NO_LIMIT_HINT);
+                    None
+                }
+            }
+        };
+        let tokens = count("tokens", self.tokens);
+        let agent_runs = count("agent_runs", self.agent_runs);
+        let iterations = count("iterations", self.iterations);
+        if iterations.is_some() && !may_count_iterations {
+            problems.add(
+                format!("{table}.iterations"),
+                "only budget.daily and budget.total can limit the number of iterations",
+            );
+        }
+
+        let wall_clock_ms = self.wall_clock.and_then(|text| {
+            positive_duration(&format!("{table}.wall_clock"), &text, problems)
+                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        });
+
+        let cost_micros = self.cost_usd.and_then(|number| {
+            let key = format!("{table}.cost_usd");
+            match micro_dollars(number) {
+                Ok(0) => {
+                    problems.add(key, NO_LIMIT_HINT);
+                    None
+                }
+                Ok(micros) => Some(micros),
+                Err(message) => {
+                    problems.add(key, message);
+                    None
+                }
+            }
+        });
+
+        Limits {
+            wall_clock_ms,
+            tokens,
+            cost_micros,
+            agent_runs,
+            iterations: iterations.filter(|_| may_count_iterations),
+        }
+    }
+}
+
+/// Converts an amount in US dollars to millionths of a dollar.
+fn micro_dollars(number: Number) -> Result<u64, &'static str> {
+    const TOO_MUCH: &str = "is too large an amount";
+    match number {
+        Number::Integer(dollars) => u64::try_from(dollars)
+            .map_err(|_| "must not be negative")?
+            .checked_mul(1_000_000)
+            .ok_or(TOO_MUCH),
+        Number::Float(dollars) => {
+            if !dollars.is_finite() {
+                return Err("must be a finite number");
+            }
+            if dollars < 0.0 {
+                return Err("must not be negative");
+            }
+            let micros = (dollars * 1e6).round();
+            // 2^53: up to here every whole number of micro-dollars is exact.
+            if micros > 9_007_199_254_740_992.0 {
+                return Err(TOO_MUCH);
+            }
+            if dollars > 0.0 && micros < 1.0 {
+                return Err("is less than a millionth of a dollar");
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "checked just above: finite, not negative, below 2^53"
+            )]
+            Ok(micros as u64)
+        }
+    }
+}
+
+fn positive_duration(key: &str, text: &str, problems: &mut Problems) -> Option<Duration> {
+    match parse_duration(text) {
+        Ok(duration) if duration.is_zero() => {
+            problems.add(key, "must be longer than zero");
+            None
+        }
+        Ok(duration) => Some(duration),
+        Err(message) => {
+            problems.add(key, message);
+            None
+        }
+    }
+}
+
+/// Reads a small non-negative count, reporting anything else.
+fn small_count(key: &str, value: Option<i64>, default: u32, problems: &mut Problems) -> u32 {
+    match value {
+        None => default,
+        Some(value) => u32::try_from(value).unwrap_or_else(|_| {
+            problems.add(key, "must be a whole number from 0 up");
+            default
+        }),
+    }
+}
+
+impl RawLoop {
+    fn check(self, budget: BudgetPolicy, problems: &mut Problems) -> (Policy, NoProgressPolicy) {
+        let defaults = Policy::default();
+
+        let max_phase_attempts = small_count(
+            "loop.max_phase_attempts",
+            self.max_phase_attempts,
+            defaults.max_phase_attempts,
+            problems,
+        );
+        if max_phase_attempts == 0 {
+            problems.add(
+                "loop.max_phase_attempts",
+                "must be at least 1: the first start of a phase counts",
+            );
+        }
+        let breaker_threshold = small_count(
+            "loop.breaker_threshold",
+            self.breaker_threshold,
+            defaults.breaker_threshold,
+            problems,
+        );
+
+        // Zero is allowed for the initial pause: it switches backoff off.
+        let mut pause = |key: &str, text: Option<String>, default: Duration| match text {
+            None => default,
+            Some(text) => parse_duration(&text).unwrap_or_else(|message| {
+                problems.add(key, message);
+                default
+            }),
+        };
+        let initial = pause(
+            "loop.backoff_initial",
+            self.backoff_initial,
+            defaults.backoff.initial,
+        );
+        let max = pause("loop.backoff_max", self.backoff_max, defaults.backoff.max);
+        if max < initial {
+            problems.add(
+                "loop.backoff_max",
+                "must not be shorter than loop.backoff_initial",
+            );
+        }
+
+        let no_progress_defaults = NoProgressPolicy::default();
+        let raw = self.no_progress.unwrap_or_default();
+        let no_progress = NoProgressPolicy {
+            unchanged_tree: small_count(
+                "loop.no_progress.unchanged_tree",
+                raw.unchanged_tree,
+                no_progress_defaults.unchanged_tree,
+                problems,
+            ),
+            same_failure: small_count(
+                "loop.no_progress.same_failure",
+                raw.same_failure,
+                no_progress_defaults.same_failure,
+                problems,
+            ),
+            oscillation: raw.oscillation.unwrap_or(no_progress_defaults.oscillation),
+        };
+
+        let policy = Policy {
+            breaker_threshold,
+            max_phase_attempts,
+            backoff: Backoff { initial, max },
+            budget,
+        };
+        (policy, no_progress)
+    }
+}
+
+impl RawGate {
+    fn check(self, index: usize, problems: &mut Problems) -> GateConfig {
+        let key = |field: &str| format!("gate[{index}].{field}");
+
+        let name = match self.name {
+            None => {
+                problems.add(key("name"), "is required");
+                String::new()
+            }
+            Some(name) => {
+                if !is_valid_gate_name(&name) {
+                    problems.add(
+                        key("name"),
+                        format!(
+                            "{name:?} is not a valid name; use 1 to {MAX_NAME_LEN} lowercase \
+                             letters, digits, hyphens and underscores, starting with a letter \
+                             or digit"
+                        ),
+                    );
+                }
+                name
+            }
+        };
+
+        let run = self.run.unwrap_or_default();
+        if run.trim().is_empty() {
+            problems.add(key("run"), "is required: the command that the gate runs");
+        } else if run.contains('\0') {
+            problems.add(key("run"), "must not contain a NUL character");
+        }
+
+        let timeout = self
+            .timeout
+            .and_then(|text| positive_duration(&key("timeout"), &text, problems))
+            .unwrap_or(DEFAULT_GATE_TIMEOUT);
+        let idle_timeout = self
+            .idle_timeout
+            .and_then(|text| positive_duration(&key("idle_timeout"), &text, problems));
+
+        let retries = small_count(&key("retries"), self.retries, 0, problems);
+        if retries > MAX_GATE_RETRIES {
+            problems.add(
+                key("retries"),
+                format!(
+                    "must be at most {MAX_GATE_RETRIES}; a gate that needs more is broken, \
+                     not flaky"
+                ),
+            );
+        }
+
+        let max_output = match self.max_output.as_deref().map(parse_size) {
+            None => DEFAULT_GATE_MAX_OUTPUT,
+            Some(Ok(0)) => {
+                problems.add(key("max_output"), "must be greater than 0");
+                DEFAULT_GATE_MAX_OUTPUT
+            }
+            Some(Ok(bytes)) => bytes,
+            Some(Err(message)) => {
+                problems.add(key("max_output"), message);
+                DEFAULT_GATE_MAX_OUTPUT
+            }
+        };
+
+        GateConfig {
+            name,
+            run,
+            stage: self.stage.unwrap_or(Stage::Build),
+            required: self.required.unwrap_or(true),
+            timeout,
+            idle_timeout,
+            retries,
+            parallel: self.parallel.unwrap_or(false),
+            max_output,
+        }
+    }
+}
+
+impl RawSandbox {
+    fn check(self, problems: &mut Problems) -> SandboxConfig {
+        match self.kind.as_deref() {
+            None | Some("none") => {}
+            Some(later @ ("bwrap" | "podman")) => problems.add(
+                "sandbox.kind",
+                format!("{later:?} is not supported by this version yet; use \"none\""),
+            ),
+            Some(other) => problems.add(
+                "sandbox.kind",
+                format!("{other:?} is not a sandbox kind; use \"none\""),
+            ),
+        }
+
+        let mut env_allow = Vec::new();
+        for (index, name) in self.env_allow.unwrap_or_default().into_iter().enumerate() {
+            let mut bytes = name.bytes();
+            let valid = bytes
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !valid {
+                problems.add(
+                    format!("sandbox.env_allow[{index}]"),
+                    format!("{name:?} is not the name of an environment variable"),
+                );
+            } else if !env_allow.contains(&name) {
+                env_allow.push(name);
+            }
+        }
+
+        SandboxConfig {
+            kind: SandboxKind::None,
+            env_allow,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Credentials.
+// ---------------------------------------------------------------------------
+
+/// Token formats that are recognizable by their prefix: the prefix, how many
+/// token characters must follow it, and what to call it.
+const TOKEN_PREFIXES: [(&str, usize, &str); 13] = [
+    ("sk-", 20, "an API secret key"),
+    ("ghp_", 30, "a GitHub token"),
+    ("gho_", 30, "a GitHub token"),
+    ("ghu_", 30, "a GitHub token"),
+    ("ghs_", 30, "a GitHub token"),
+    ("ghr_", 30, "a GitHub token"),
+    ("github_pat_", 30, "a GitHub token"),
+    ("glpat-", 20, "a GitLab token"),
+    ("xoxb-", 20, "a Slack token"),
+    ("xoxp-", 20, "a Slack token"),
+    ("xoxa-", 20, "a Slack token"),
+    ("AKIA", 16, "an AWS access key"),
+    ("AIza", 30, "a Google API key"),
+];
+
+/// Says what kind of credential `value` seems to contain, if any.
+fn looks_like_secret(value: &str) -> Option<&'static str> {
+    if value.contains("-----BEGIN") && value.contains("PRIVATE KEY-----") {
+        return Some("a private key");
+    }
+    let token_character =
+        |character: char| character.is_ascii_alphanumeric() || matches!(character, '_' | '-');
+    TOKEN_PREFIXES.iter().find_map(|(prefix, tail, what)| {
+        value.match_indices(prefix).find_map(|(position, _)| {
+            // `task-runner` contains `sk-` but does not start a token there.
+            let starts_a_token = !value[..position]
+                .chars()
+                .next_back()
+                .is_some_and(|previous| previous.is_ascii_alphanumeric());
+            let following = value[position + prefix.len()..]
+                .chars()
+                .take_while(|character| token_character(*character))
+                .count();
+            (starts_a_token && following >= *tail).then_some(*what)
+        })
+    })
+}
+
+/// Walks every string in the document. `path` is the key of `value`.
+fn find_secrets(value: &toml::Value, path: &mut String, problems: &mut Problems) {
+    match value {
+        toml::Value::String(text) => {
+            if let Some(what) = looks_like_secret(text) {
+                problems.add(
+                    path.clone(),
+                    format!(
+                        "looks like {what}; a configuration file names the environment \
+                         variable that holds a secret, never the secret itself"
+                    ),
+                );
+            }
+        }
+        toml::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let length = path.len();
+                path.push_str(&format!("[{index}]"));
+                find_secrets(item, path, problems);
+                path.truncate(length);
+            }
+        }
+        toml::Value::Table(table) => {
+            for (key, item) in table {
+                let length = path.len();
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(key);
+                find_secrets(item, path, problems);
+                path.truncate(length);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::Scope;
+
+    const MINIMAL: &str = "version = 1\n[campaign]\nname = \"demo\"\n";
+
+    fn parse(text: &str) -> Config {
+        Config::from_toml_str(text).unwrap_or_else(|error| panic!("rejected:\n{error}"))
+    }
+
+    /// The problems of a configuration made of the minimal one plus `extra`.
+    fn problems_of(extra: &str) -> Vec<Problem> {
+        match Config::from_toml_str(&format!("{MINIMAL}{extra}")) {
+            Err(ConfigError::Invalid(problems)) => problems,
+            other => panic!("expected problems, got {other:?}"),
+        }
+    }
+
+    /// Asserts that `extra` yields exactly one problem, about `key`, whose
+    /// message contains `needle`.
+    fn assert_problem(extra: &str, key: &str, needle: &str) {
+        let problems = problems_of(extra);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].key, key, "{problems:?}");
+        assert!(
+            problems[0].message.contains(needle),
+            "{:?} does not mention {needle:?}",
+            problems[0].message
+        );
+    }
+
+    #[test]
+    fn the_smallest_file_gets_every_default() {
+        let config = parse(MINIMAL);
+        assert_eq!(
+            config.campaign,
+            CampaignConfig {
+                name: "demo".into(),
+                mission_file: ".treadmill/MISSION.md".into(),
+                base_branch: "main".into(),
+            }
+        );
+        assert_eq!(config.policy, Policy::default());
+        assert_eq!(config.no_progress, NoProgressPolicy::default());
+        assert!(config.gates.is_empty());
+        assert_eq!(config.sandbox, SandboxConfig::default());
+    }
+
+    #[test]
+    fn a_full_file_is_read_as_written() {
+        let config = parse(
+            r#"
+            version = 1
+
+            [campaign]
+            name = "trpg-engine"
+            mission_file = "docs/MISSION.md"
+            base_branch = "trunk"
+
+            [budget.iteration]
+            wall_clock = "2h"
+            cost_usd = 5.0
+            tokens = 2_000_000
+            agent_runs = 12
+
+            [budget.phase.build]
+            wall_clock = "1h30m"
+            agent_runs = 8
+
+            [budget.daily]
+            cost_usd = 30
+            iterations = 40
+
+            [budget.total]
+            cost_usd = 0.000001
+
+            [loop]
+            max_phase_attempts = 4
+            breaker_threshold = 5
+            backoff_initial = "30s"
+            backoff_max = "20m"
+
+            [loop.no_progress]
+            unchanged_tree = 3
+            same_failure = 4
+            oscillation = false
+
+            [[gate]]
+            name = "build"
+            run = "cargo build --all-targets"
+
+            [[gate]]
+            name = "test_all"
+            run = "cargo test --workspace"
+            stage = "experiment"
+            required = false
+            timeout = "20m"
+            idle_timeout = "5m"
+            retries = 2
+            parallel = true
+            max_output = "16MiB"
+
+            [sandbox]
+            kind = "none"
+            env_allow = ["CARGO_HOME", "RUSTUP_HOME", "CARGO_HOME"]
+            "#,
+        );
+
+        assert_eq!(config.campaign.name, "trpg-engine");
+        assert_eq!(config.campaign.mission_file, "docs/MISSION.md");
+        assert_eq!(config.campaign.base_branch, "trunk");
+
+        let budget = &config.policy.budget;
+        assert_eq!(
+            *budget.limits(Scope::Iteration),
+            Limits {
+                wall_clock_ms: Some(2 * 60 * 60 * 1000),
+                tokens: Some(2_000_000),
+                cost_micros: Some(5_000_000),
+                agent_runs: Some(12),
+                iterations: None,
+            }
+        );
+        assert_eq!(
+            *budget.limits(Scope::Phase(Phase::Build)),
+            Limits {
+                wall_clock_ms: Some(90 * 60 * 1000),
+                agent_runs: Some(8),
+                ..Limits::NONE
+            }
+        );
+        assert!(budget.limits(Scope::Phase(Phase::Plan)).is_unlimited());
+        assert_eq!(
+            *budget.limits(Scope::Daily),
+            Limits {
+                cost_micros: Some(30_000_000),
+                iterations: Some(40),
+                ..Limits::NONE
+            }
+        );
+        assert_eq!(budget.limits(Scope::Total).cost_micros, Some(1));
+
+        assert_eq!(config.policy.max_phase_attempts, 4);
+        assert_eq!(config.policy.breaker_threshold, 5);
+        assert_eq!(
+            config.policy.backoff,
+            Backoff {
+                initial: Duration::from_secs(30),
+                max: Duration::from_secs(20 * 60),
+            }
+        );
+        assert_eq!(
+            config.no_progress,
+            NoProgressPolicy {
+                unchanged_tree: 3,
+                same_failure: 4,
+                oscillation: false,
+            }
+        );
+
+        assert_eq!(
+            config.gates,
+            vec![
+                GateConfig {
+                    name: "build".into(),
+                    run: "cargo build --all-targets".into(),
+                    stage: Stage::Build,
+                    required: true,
+                    timeout: Duration::from_secs(600),
+                    idle_timeout: None,
+                    retries: 0,
+                    parallel: false,
+                    max_output: 256 * 1024 * 1024,
+                },
+                GateConfig {
+                    name: "test_all".into(),
+                    run: "cargo test --workspace".into(),
+                    stage: Stage::Experiment,
+                    required: false,
+                    timeout: Duration::from_secs(1200),
+                    idle_timeout: Some(Duration::from_secs(300)),
+                    retries: 2,
+                    parallel: true,
+                    max_output: 16 * 1024 * 1024,
+                },
+            ]
+        );
+        assert_eq!(
+            config
+                .gates_for(Stage::Build)
+                .map(|gate| gate.name.as_str())
+                .collect::<Vec<_>>(),
+            ["build"]
+        );
+        // Listed twice, kept once.
+        assert_eq!(config.sandbox.env_allow, ["CARGO_HOME", "RUSTUP_HOME"]);
+    }
+
+    #[test]
+    fn text_that_is_not_toml_is_a_syntax_error_with_a_position() {
+        let error = Config::from_toml_str("version = 1\n[campaign\nname = \"x\"").unwrap_err();
+        let ConfigError::Syntax(message) = error else {
+            panic!("expected a syntax error");
+        };
+        assert!(message.contains("line 2"), "{message}");
+    }
+
+    #[test]
+    fn unknown_keys_are_errors_at_every_level() {
+        for text in [
+            "colour = \"red\"\n",
+            "[campaign]\nname = \"demo\"\nnmae = \"typo\"\n",
+            "[budget]\nweekly = {}\n",
+            "[budget.daily]\ncost = 3\n",
+            "[loop]\nbreaker = 3\n",
+            "[loop.no_progress]\nflip_flop = true\n",
+            "[[gate]]\nname = \"a\"\nrun = \"true\"\ncommand = \"true\"\n",
+            "[sandbox]\nnetwork = \"deny\"\n",
+            // Sections that later milestones add are unknown until then.
+            "[merge]\nmode = \"auto\"\n",
+        ] {
+            let text = if text.starts_with("[campaign]") {
+                format!("version = 1\n{text}")
+            } else {
+                format!("{MINIMAL}{text}")
+            };
+            let error = Config::from_toml_str(&text).unwrap_err();
+            let ConfigError::Syntax(message) = &error else {
+                panic!("{text:?} gave {error:?}");
+            };
+            assert!(message.contains("unknown field"), "{message}");
+        }
+    }
+
+    #[test]
+    fn values_of_the_wrong_type_are_errors() {
+        for extra in [
+            "[budget.daily]\nwall_clock = 3600\n",
+            "[budget.daily]\ntokens = \"many\"\n",
+            "[budget.daily]\ncost_usd = \"5\"\n",
+            "[[gate]]\nname = \"a\"\nrun = \"true\"\nstage = \"deploy\"\n",
+            "[[gate]]\nname = \"a\"\nrun = [\"true\"]\n",
+            "[loop.no_progress]\noscillation = 1\n",
+        ] {
+            let error = Config::from_toml_str(&format!("{MINIMAL}{extra}")).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Syntax(_)),
+                "{extra:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_version_and_the_campaign_are_required() {
+        let error = Config::from_toml_str("").unwrap_err();
+        let ConfigError::Invalid(problems) = error else {
+            panic!("expected problems");
+        };
+        let keys: Vec<&str> = problems
+            .iter()
+            .map(|problem| problem.key.as_str())
+            .collect();
+        assert_eq!(keys, ["version", "campaign"]);
+
+        let error = Config::from_toml_str("version = 2\n[campaign]\n").unwrap_err();
+        let ConfigError::Invalid(problems) = error else {
+            panic!("expected problems");
+        };
+        assert_eq!(problems.len(), 2);
+        assert!(problems[0].message.contains("version 2 is not supported"));
+        assert_eq!(problems[1].key, "campaign.name");
+    }
+
+    #[test]
+    fn campaign_values_are_checked() {
+        for name in ["", "Demo", "-demo", "de mo", "démo", &"a".repeat(64)] {
+            let text = format!("version = 1\n[campaign]\nname = {name:?}\n");
+            let result = Config::from_toml_str(&text);
+            assert!(
+                matches!(&result, Err(ConfigError::Invalid(problems)) if problems[0].key == "campaign.name"),
+                "{name:?}: {result:?}"
+            );
+        }
+        assert!(is_valid_campaign_name("a"));
+        assert!(is_valid_campaign_name(&"a".repeat(63)));
+        assert!(is_valid_campaign_name("trpg-engine-2"));
+        assert!(!is_valid_campaign_name("with_underscore"));
+        assert!(!is_valid_campaign_name(""));
+
+        for file in ["/etc/passwd", "../outside.md", "a/../../b", ""] {
+            let text =
+                format!("version = 1\n[campaign]\nname = \"demo\"\nmission_file = {file:?}\n");
+            let result = Config::from_toml_str(&text);
+            assert!(
+                matches!(&result, Err(ConfigError::Invalid(problems)) if problems[0].key == "campaign.mission_file"),
+                "{file:?}: {result:?}"
+            );
+        }
+        for branch in ["", "-rf", "has space", "tab\there"] {
+            let text =
+                format!("version = 1\n[campaign]\nname = \"demo\"\nbase_branch = {branch:?}\n");
+            let result = Config::from_toml_str(&text);
+            assert!(
+                matches!(&result, Err(ConfigError::Invalid(problems)) if problems[0].key == "campaign.base_branch"),
+                "{branch:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_refused_instead_of_meaning_no_limit() {
+        assert_problem(
+            "[budget.daily]\ntokens = 0\n",
+            "budget.daily.tokens",
+            "leave the key out",
+        );
+        assert_problem(
+            "[budget.daily]\ncost_usd = 0.0\n",
+            "budget.daily.cost_usd",
+            "leave the key out",
+        );
+        assert_problem(
+            "[budget.total]\ncost_usd = 0\n",
+            "budget.total.cost_usd",
+            "leave the key out",
+        );
+        assert_problem(
+            "[budget.iteration]\nagent_runs = -1\n",
+            "budget.iteration.agent_runs",
+            "greater than 0",
+        );
+        assert_problem(
+            "[budget.iteration]\nwall_clock = \"0s\"\n",
+            "budget.iteration.wall_clock",
+            "longer than zero",
+        );
+    }
+
+    #[test]
+    fn money_is_checked_and_converted_exactly() {
+        let cost = |text: &str| {
+            parse(&format!("{MINIMAL}[budget.total]\ncost_usd = {text}\n"))
+                .policy
+                .budget
+                .total
+                .cost_micros
+        };
+        assert_eq!(cost("5"), Some(5_000_000));
+        assert_eq!(cost("0.1"), Some(100_000));
+        assert_eq!(cost("12.345678"), Some(12_345_678));
+        assert_eq!(cost("1e3"), Some(1_000_000_000));
+
+        assert_problem(
+            "[budget.total]\ncost_usd = -2.5\n",
+            "budget.total.cost_usd",
+            "negative",
+        );
+        assert_problem(
+            "[budget.total]\ncost_usd = inf\n",
+            "budget.total.cost_usd",
+            "finite",
+        );
+        assert_problem(
+            "[budget.total]\ncost_usd = nan\n",
+            "budget.total.cost_usd",
+            "finite",
+        );
+        assert_problem(
+            "[budget.total]\ncost_usd = 1e30\n",
+            "budget.total.cost_usd",
+            "too large",
+        );
+        assert_problem(
+            "[budget.total]\ncost_usd = 0.0000001\n",
+            "budget.total.cost_usd",
+            "millionth",
+        );
+    }
+
+    #[test]
+    fn only_the_wide_budgets_count_iterations() {
+        assert_problem(
+            "[budget.iteration]\niterations = 3\n",
+            "budget.iteration.iterations",
+            "only budget.daily and budget.total",
+        );
+        assert_problem(
+            "[budget.phase.plan]\niterations = 3\n",
+            "budget.phase.plan.iterations",
+            "only budget.daily and budget.total",
+        );
+        assert_problem(
+            "[budget.phase.deploy]\nagent_runs = 3\n",
+            "budget.phase.deploy",
+            "is not a phase",
+        );
+    }
+
+    #[test]
+    fn durations_need_a_unit_and_may_have_several_parts() {
+        let seconds = |text: &str| parse_duration(text).unwrap().as_secs();
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(seconds("45s"), 45);
+        assert_eq!(seconds("90m"), 5400);
+        assert_eq!(seconds("2h"), 7200);
+        assert_eq!(seconds("1d"), 86_400);
+        assert_eq!(seconds("1h30m"), 5400);
+        assert_eq!(seconds(" 1h 30m 15s "), 5415);
+        assert_eq!(seconds("0s"), 0);
+
+        for (text, needle) in [
+            ("", "empty"),
+            ("10", "no unit"),
+            ("1h30", "no unit"),
+            ("5 minutes", "no unit"),
+            ("5minutes", "not a unit"),
+            ("5M", "not a unit"),
+            ("h", "not a duration"),
+            ("-5m", "not a duration"),
+            ("1.5h", "fraction"),
+            ("99999999999999999999s", "not a duration"),
+            ("18446744073709551615d", "too long"),
+        ] {
+            let message = parse_duration(text).unwrap_err();
+            assert!(message.contains(needle), "{text:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn sizes_need_a_unit() {
+        assert_eq!(parse_size("512B"), Ok(512));
+        assert_eq!(parse_size("4K"), Ok(4096));
+        assert_eq!(parse_size("16MiB"), Ok(16 << 20));
+        assert_eq!(parse_size("8G"), Ok(8 << 30));
+        assert_eq!(parse_size("2GiB"), Ok(2 << 30));
+        assert_eq!(parse_size("500KB"), Ok(500_000));
+        assert_eq!(parse_size("3MB"), Ok(3_000_000));
+        assert_eq!(parse_size("1GB"), Ok(1_000_000_000));
+        assert_eq!(parse_size(" 16 MiB "), Ok(16 << 20));
+        for (text, needle) in [
+            ("1024", "no unit"),
+            ("16mb", "not a unit"),
+            ("MiB", "not a size"),
+            ("1.5G", "not a unit"),
+            ("99999999999G", "too large"),
+        ] {
+            let message = parse_size(text).unwrap_err();
+            assert!(message.contains(needle), "{text:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn loop_values_are_checked() {
+        assert_problem(
+            "[loop]\nmax_phase_attempts = 0\n",
+            "loop.max_phase_attempts",
+            "at least 1",
+        );
+        assert_problem(
+            "[loop]\nbreaker_threshold = -3\n",
+            "loop.breaker_threshold",
+            "whole number",
+        );
+        assert_problem(
+            "[loop]\nbackoff_initial = \"2h\"\nbackoff_max = \"1h\"\n",
+            "loop.backoff_max",
+            "must not be shorter",
+        );
+        assert_problem(
+            "[loop]\nbackoff_initial = \"60\"\n",
+            "loop.backoff_initial",
+            "no unit",
+        );
+        assert_problem(
+            "[loop.no_progress]\nsame_failure = 99999999999\n",
+            "loop.no_progress.same_failure",
+            "whole number",
+        );
+
+        // Zero has a meaning for these: the breaker, the pause or the rule
+        // is switched off.
+        let config = parse(&format!(
+            "{MINIMAL}[loop]\nbreaker_threshold = 0\nbackoff_initial = \"0s\"\n\
+             [loop.no_progress]\nunchanged_tree = 0\nsame_failure = 0\n"
+        ));
+        assert_eq!(config.policy.breaker_threshold, 0);
+        assert!(config.policy.backoff.is_disabled());
+        assert_eq!(config.no_progress.unchanged_tree, 0);
+        assert_eq!(config.no_progress.same_failure, 0);
+    }
+
+    #[test]
+    fn gates_are_checked_one_by_one_and_against_each_other() {
+        assert_problem("[[gate]]\nrun = \"true\"\n", "gate[0].name", "required");
+        assert_problem("[[gate]]\nname = \"a\"\n", "gate[0].run", "required");
+        assert_problem(
+            "[[gate]]\nname = \"a\"\nrun = \"  \"\n",
+            "gate[0].run",
+            "required",
+        );
+        assert_problem(
+            "[[gate]]\nname = \"Unit Tests\"\nrun = \"true\"\n",
+            "gate[0].name",
+            "not a valid name",
+        );
+        assert_problem(
+            "[[gate]]\nname = \"../escape\"\nrun = \"true\"\n",
+            "gate[0].name",
+            "not a valid name",
+        );
+        assert_problem(
+            "[[gate]]\nname = \"a\"\nrun = \"true\"\ntimeout = \"0m\"\n",
+            "gate[0].timeout",
+            "longer than zero",
+        );
+        assert_problem(
+            "[[gate]]\nname = \"a\"\nrun = \"true\"\nidle_timeout = \"soon\"\n",
+            "gate[0].idle_timeout",
+            "not a duration",
+        );
+        assert_problem(
+            "[[gate]]\nname = \"a\"\nrun = \"true\"\nretries = 6\n",
+            "gate[0].retries",
+            "at most 5",
+        );
+        assert_problem(
+            "[[gate]]\nname = \"a\"\nrun = \"true\"\nmax_output = \"0B\"\n",
+            "gate[0].max_output",
+            "greater than 0",
+        );
+        assert_problem(
+            "[[gate]]\nname = \"a\"\nrun = \"true\"\nmax_output = \"lots\"\n",
+            "gate[0].max_output",
+            "not a size",
+        );
+        assert_problem(
+            "[[gate]]\nname = \"a\"\nrun = \"true\"\n[[gate]]\nname = \"a\"\nrun = \"false\"\n",
+            "gate[1].name",
+            "already a gate named",
+        );
+        assert!(is_valid_gate_name("unit_tests-2"));
+        assert!(!is_valid_gate_name("_hidden"));
+    }
+
+    #[test]
+    fn every_problem_is_reported_not_only_the_first() {
+        let problems = problems_of(
+            "[budget.daily]\ntokens = 0\n[loop]\nmax_phase_attempts = 0\n\
+             [[gate]]\nname = \"a\"\nrun = \"\"\ntimeout = \"1\"\n",
+        );
+        let keys: Vec<&str> = problems
+            .iter()
+            .map(|problem| problem.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "budget.daily.tokens",
+                "loop.max_phase_attempts",
+                "gate[0].run",
+                "gate[0].timeout"
+            ]
+        );
+        let rendered = ConfigError::Invalid(problems).to_string();
+        assert_eq!(rendered.lines().count(), 4);
+        assert!(rendered.starts_with("budget.daily.tokens: "));
+    }
+
+    #[test]
+    fn sandbox_values_are_checked() {
+        assert_problem(
+            "[sandbox]\nkind = \"bwrap\"\n",
+            "sandbox.kind",
+            "not supported by this version yet",
+        );
+        assert_problem(
+            "[sandbox]\nkind = \"chroot\"\n",
+            "sandbox.kind",
+            "not a sandbox kind",
+        );
+        assert_problem(
+            "[sandbox]\nenv_allow = [\"GOOD_ONE\", \"BAD-ONE\"]\n",
+            "sandbox.env_allow[1]",
+            "not the name of an environment variable",
+        );
+        assert_problem(
+            "[sandbox]\nenv_allow = [\"1ST\"]\n",
+            "sandbox.env_allow[0]",
+            "not the name",
+        );
+    }
+
+    #[test]
+    fn credentials_in_the_file_are_refused_wherever_they_are() {
+        // Assembled at run time so that this source file does not itself
+        // look like it contains credentials.
+        let fake =
+            |prefix: &str, length: usize| format!("{prefix}{}", "a1B2".repeat(length / 4 + 1));
+        let cases = [
+            (
+                format!("[[gate]]\nname = \"a\"\nrun = \"curl -H 'Authorization: Bearer {}' https://example.test\"\n", fake("sk-", 24)),
+                "gate[0].run",
+                "an API secret key",
+            ),
+            (
+                format!("[sandbox]\nenv_allow = [\"OK\", \"{}\"]\n", fake("ghp_", 36)),
+                "sandbox.env_allow[1]",
+                "a GitHub token",
+            ),
+            (
+                format!("[forge]\ntoken = \"{}\"\n", fake("github_pat_", 40)),
+                "forge.token",
+                "a GitHub token",
+            ),
+            (
+                format!("[notify]\nhook = {{ url = \"https://example.test/?key={}\" }}\n", fake("AIza", 35)),
+                "notify.hook.url",
+                "a Google API key",
+            ),
+            (
+                format!("[x]\naws = \"{}\"\n", fake("AKIA", 16).to_uppercase()),
+                "x.aws",
+                "an AWS access key",
+            ),
+            (
+                format!("[x]\nslack = \"{}\"\n", fake("xoxb-", 24)),
+                "x.slack",
+                "a Slack token",
+            ),
+            (
+                "[x]\nkey = \"\"\"-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\"\"\"\n".to_owned(),
+                "x.key",
+                "a private key",
+            ),
+        ];
+        for (extra, key, what) in cases {
+            let problems = problems_of(&extra);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert_eq!(problems[0].key, key);
+            assert!(
+                problems[0].message.contains(what),
+                "{}",
+                problems[0].message
+            );
+            // The message must not repeat the secret.
+            assert!(
+                !problems[0].message.contains("a1B2"),
+                "{}",
+                problems[0].message
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_text_is_not_mistaken_for_a_credential() {
+        for value in [
+            "task-runner --with-a-long-option-name-here",
+            "sk-short",
+            "ghp_short",
+            "ANTHROPIC_API_KEY",
+            "TREADMILL_FORGE_TOKEN",
+            "cargo test --workspace -- --skip slow_tests_that_take_forever",
+            "https://example.test/disk-usage-report-for-all-the-volumes",
+            "AKIA",
+            "-----BEGIN CERTIFICATE-----",
+        ] {
+            assert_eq!(looks_like_secret(value), None, "{value:?}");
+        }
+        // And a gate may of course mention the *name* of a secret.
+        parse(&format!(
+            "{MINIMAL}[[gate]]\nname = \"a\"\nrun = \"test -n \\\"$ANTHROPIC_API_KEY\\\"\"\n"
+        ));
+    }
+}
