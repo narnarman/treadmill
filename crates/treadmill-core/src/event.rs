@@ -28,6 +28,10 @@ pub const WAIT_RATE_LIMIT: &str = "rate_limit";
 /// previous iteration. It has no deadline: the engine asks the forge.
 pub const WAIT_REVIEW: &str = "human_review";
 
+/// The `reason` of a wait for the forge's own checks (continuous
+/// integration) to finish on a change that is about to be merged.
+pub const WAIT_CHECKS: &str = "checks";
+
 /// The `reason` of a wait that spaces out the retries of a step that failed
 /// for a reason outside the work, such as a remote that cannot be reached.
 pub const WAIT_ERROR: &str = "error";

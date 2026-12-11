@@ -31,6 +31,7 @@
 //!   under `.github` and a file called `.github` as well.
 
 use std::fmt;
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -132,11 +133,18 @@ pub struct MergeConfig {
     pub protected_paths: Vec<String>,
     /// Most test files a change may delete without a person looking.
     pub test_removal_limit: u64,
+    /// Whether the forge's own checks have to succeed on the commit before
+    /// the engine merges it.
+    pub require_ci: bool,
+    /// How long the engine waits for those checks before it leaves the
+    /// change to a person.
+    pub ci_timeout: Duration,
 }
 
 impl Default for MergeConfig {
     /// Review mode, 800 lines, 40 files, no extra patterns, no test file
-    /// may go.
+    /// may go, no checks of the forge to wait for, and an hour of patience
+    /// where there are.
     fn default() -> Self {
         Self {
             mode: MergeMode::Review,
@@ -144,6 +152,8 @@ impl Default for MergeConfig {
             max_changed_files: 40,
             protected_paths: Vec::new(),
             test_removal_limit: 0,
+            require_ci: false,
+            ci_timeout: Duration::from_secs(60 * 60),
         }
     }
 }
