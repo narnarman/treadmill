@@ -639,6 +639,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "treadmill-proc"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
