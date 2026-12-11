@@ -405,6 +405,8 @@ mod tests {
         // Nothing at all is still one line break, not an empty file.
         let nothing = Template::parse("t", "{{a}}").unwrap();
         assert_eq!(nothing.render(&values(&[("a", "")])).unwrap().text, "\n");
+        let empty = Template::parse("t", "").unwrap();
+        assert_eq!(empty.render(&BTreeMap::new()).unwrap().text, "\n");
         // Spaces and single line breaks are the template's business.
         let spaced = Template::parse("t", "  a  \n  b\t").unwrap();
         assert_eq!(
