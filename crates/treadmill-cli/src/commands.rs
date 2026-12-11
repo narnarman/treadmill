@@ -16,7 +16,7 @@ use treadmill_ledger::{Error as LedgerError, Head, RunLock, ScanReport, scan_anc
 
 use crate::campaign::{AnchorPolicy, Campaign, Layout, OpenNotes, read_anchor, replay_read_only};
 use crate::checks;
-use crate::cli::{Cli, Command, ConfigCommand, GateCommand, LedgerCommand};
+use crate::cli::{Cli, Command, ConfigCommand, ExperimentCommand, GateCommand, LedgerCommand};
 use crate::engine;
 use crate::error::CliError;
 use crate::paths::{Env, resolve_state_dir, validate_campaign_name};
@@ -91,6 +91,9 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
             GateCommand::List { file, json } => checks::gate_list(&file.config, *json, io),
             GateCommand::Run(args) => checks::gate_run(args, now, io),
         },
+        Command::Experiment {
+            command: ExperimentCommand::Run(args),
+        } => checks::experiment_run(args, now, io),
     }
 }
 

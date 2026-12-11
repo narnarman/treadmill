@@ -158,12 +158,7 @@ impl Run {
 
     fn build(config: &str, script: impl Fn(u64) -> Act + 'static, keep_events: bool) -> Self {
         let parsed = Config::from_toml_str(config).unwrap();
-        let gates: Vec<_> = parsed
-            .gates
-            .iter()
-            .map(|gate| (gate.name.clone(), gate.run.clone()))
-            .collect();
-        let sim = Sim::new(&seed(config), &gates, script);
+        let sim = Sim::new(&seed(config), &parsed, script);
         let ledger = SimLedger::new(
             sim.faults.clone(),
             parsed.policy.breaker_threshold,
@@ -1423,6 +1418,373 @@ fn a_forge_out_of_requests_during_a_review_is_left_alone_and_nothing_is_forgotte
 }
 
 // ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+/// The metric with a ratchet in [`with_metrics`].
+const SCORE: &str = "quality.score";
+
+/// [`plain_config`] for a campaign that measures what it merges. Its
+/// experiment scores the tree (see `reported` in [`world`]). The score may
+/// fall by five points from one merge to the next and never below eighty.
+/// The number of files is only written down.
+fn with_metrics() -> String {
+    config(
+        "breaker_threshold = 0",
+        r#"
+[[experiment]]
+name = "quality"
+run = "sum SCORE; fail NO_SCORE; leave bench.out; leave cache/bench"
+trials = 2
+
+[[metric]]
+name = "quality.score"
+direction = "up"
+ratchet = true
+tolerance = 5
+at_least = 80
+
+[[metric]]
+name = "quality.files"
+direction = "down"
+"#,
+    )
+}
+
+/// [`around`] in a campaign that measures. The iterations around `act` are
+/// good ones, and what becomes of the one in the middle is the caller's to
+/// say.
+fn measuring(act: Act) -> Run {
+    let mut run = Run::new(
+        &with_metrics(),
+        move |iter| {
+            if iter == 2 { act } else { Act::Good }
+        },
+    );
+    assert_eq!(run.drive(3), End::Finished, "{act:?}\n{}", run.story(40));
+    assert_eq!(run.outcomes()[0], IterationOutcome::Merged, "{act:?}");
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged, "{act:?}");
+    run.assert_tidy();
+    // What an experiment leaves in the tree is no part of any change.
+    assert!(!base_has(&run, "bench.out"));
+    run
+}
+
+/// What the judging step `key` of an iteration says about a metric.
+fn judged_metric(run: &Run, iter: u64, key: &str, name: &str) -> serde_json::Value {
+    let judged = run
+        .step_result(iter, key)
+        .unwrap_or_else(|| panic!("iteration {iter} has no step {key}\n{}", run.story(40)));
+    judged["metrics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|metric| metric["name"] == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("{key} of iteration {iter} says nothing of {name}: {judged}"))
+}
+
+/// How often the experiments ran.
+fn measurements(run: &Run) -> usize {
+    run.sim.inner.borrow().audit.measurements.len()
+}
+
+#[test]
+fn a_change_is_measured_against_the_commit_it_would_be_merged_onto() {
+    let run = measuring(Act::BuildRaisesScore);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+
+    let first = judged_metric(&run, 1, "experiment.gates", SCORE);
+    assert_eq!(
+        (&first["value"], &first["baseline"]),
+        (&100.0.into(), &100.0.into())
+    );
+    let second = judged_metric(&run, 2, "experiment.gates", SCORE);
+    assert_eq!(
+        (&second["value"], &second["baseline"]),
+        (&110.0.into(), &100.0.into())
+    );
+    assert!(second["problem"].is_null());
+    assert_eq!(
+        second["rule"],
+        "higher is better, may not fall by more than 5, at least 80"
+    );
+    // What was merged is the measure of what comes next.
+    let third = judged_metric(&run, 3, "experiment.gates", SCORE);
+    assert_eq!(
+        (&third["value"], &third["baseline"]),
+        (&110.0.into(), &110.0.into())
+    );
+    assert_eq!(run.sim.base_value(SCORE), Some(110.0));
+
+    // A metric nothing was asked of is written down and decides nothing,
+    // although every iteration here makes it worse.
+    let files = judged_metric(&run, 3, "experiment.gates", "quality.files");
+    assert_eq!(
+        (&files["value"], &files["baseline"]),
+        (&4.0.into(), &3.0.into())
+    );
+    assert!(files["problem"].is_null());
+
+    // A commit is measured once. The first iteration measures its own and
+    // the one the campaign started from. After that the commit a change
+    // would be merged onto is the one the last merge left, and what was
+    // measured on the way there counts for it.
+    assert_eq!(measurements(&run), 4);
+
+    // Whoever looks back is shown the numbers, and whoever plans and
+    // builds had been told what the campaign asks of them.
+    let inner = run.sim.inner.borrow();
+    let prompt = &inner.audit.prompts[&(2, "feedback")];
+    assert!(
+        prompt.contains("- [x] `quality.score`: 110, was 100 (higher is better"),
+        "{prompt}"
+    );
+    for phase in ["plan", "build"] {
+        let prompt = &inner.audit.prompts[&(2, phase)];
+        assert!(
+            prompt.contains(
+                "- `quality.score`: higher is better, may not fall by more than 5, at least 80."
+            ),
+            "{phase}: {prompt}"
+        );
+        assert!(!prompt.contains("quality.files"), "{phase}: {prompt}");
+    }
+}
+
+#[test]
+fn a_campaign_without_metrics_runs_no_experiment() {
+    let run = around(Act::BuildLowersScore);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(measurements(&run), 0);
+    let judged = run.step_result(2, "experiment.gates").unwrap();
+    assert_eq!(judged["metrics"], serde_json::json!([]));
+    assert_eq!(judged["worse"], serde_json::json!([]));
+}
+
+#[test]
+fn a_change_that_fails_a_gate_or_a_criterion_is_not_measured() {
+    // An experiment on a tree the gates turned down says little, and costs
+    // as much as one on a tree that works.
+    for (act, failure) in [
+        (Act::BuildFailsExperiment, FailureKind::GateFailed),
+        (Act::PlanWantsTheImpossible, FailureKind::AcceptanceUnmet),
+    ] {
+        let run = measuring(act);
+        assert_eq!(run.outcomes()[1], IterationOutcome::Rejected, "{act:?}");
+        assert_eq!(run.failure(2, Phase::Experiment), Some(failure), "{act:?}");
+        let judged = run.step_result(2, "experiment.gates").unwrap();
+        assert_eq!(judged["metrics"], serde_json::json!([]), "{act:?}");
+        // Two runs in the first iteration, one in the third, none here.
+        assert_eq!(measurements(&run), 3, "{act:?}");
+    }
+}
+
+#[test]
+fn a_change_that_makes_a_metric_worse_is_closed() {
+    let run = measuring(Act::BuildLowersScore);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    assert_eq!(
+        run.failure(2, Phase::Experiment),
+        Some(FailureKind::Regression)
+    );
+    // The gates had nothing against it.
+    let judged = run.step_result(2, "experiment.gates").unwrap();
+    assert_eq!(judged["verdict"], "pass");
+    assert_eq!(
+        judged["worse"],
+        serde_json::json!(["quality.score is 90, worse than the 100 it was before by more than 5"])
+    );
+    let inner = run.sim.inner.borrow();
+    assert_eq!(
+        inner.audit.changes_closed.get("treadmill/i000002"),
+        Some(&1)
+    );
+    assert_eq!(inner.audit.merges.len(), 2);
+    drop(inner);
+    assert_eq!(run.sim.base_value(SCORE), Some(100.0));
+    assert!(!base_has(&run, &agents::work_file("task-000002")));
+    // The next change is measured against what is still there.
+    let third = judged_metric(&run, 3, "experiment.gates", SCORE);
+    assert_eq!(
+        (&third["value"], &third["baseline"]),
+        (&100.0.into(), &100.0.into())
+    );
+    assert_eq!(measurements(&run), 4);
+}
+
+#[test]
+fn a_change_within_what_the_campaign_allows_is_merged_and_is_the_measure_from_then_on() {
+    let run = measuring(Act::BuildNudgesScore);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    let second = judged_metric(&run, 2, "experiment.gates", SCORE);
+    assert_eq!(
+        (&second["value"], &second["baseline"]),
+        (&97.0.into(), &100.0.into())
+    );
+    let third = judged_metric(&run, 3, "experiment.gates", SCORE);
+    assert_eq!(third["baseline"], 97.0);
+}
+
+#[test]
+fn a_metric_does_not_sink_below_its_floor_however_slowly() {
+    // Three points at a time are allowed, every time. The floor is what
+    // stops the slide.
+    let mut run = Run::new(&with_metrics(), |_| Act::BuildNudgesScore);
+    assert_eq!(run.drive(8), End::Finished, "{}", run.story(40));
+    let (merged, rejected) = (IterationOutcome::Merged, IterationOutcome::Rejected);
+    assert_eq!(
+        run.outcomes(),
+        [
+            merged, merged, merged, merged, merged, merged, rejected, rejected
+        ]
+    );
+    assert_eq!(run.sim.base_value(SCORE), Some(82.0));
+    assert_eq!(
+        run.step_result(7, "experiment.gates").unwrap()["worse"],
+        serde_json::json!(["quality.score is 79, below the least allowed, 80"])
+    );
+    assert_eq!(
+        run.failure(7, Phase::Experiment),
+        Some(FailureKind::Regression)
+    );
+    run.assert_tidy();
+}
+
+#[test]
+fn an_experiment_that_reports_nothing_turns_the_change_down() {
+    let run = measuring(Act::BuildSilencesExperiment);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    assert_eq!(
+        run.failure(2, Phase::Experiment),
+        Some(FailureKind::Regression)
+    );
+    let score = judged_metric(&run, 2, "experiment.gates", SCORE);
+    assert!(score["value"].is_null());
+    assert_eq!(score["baseline"], 100.0);
+    assert_eq!(score["problem"], "quality.score has no value");
+    assert_eq!(
+        score["note"],
+        "trial 1 of the experiment quality gave nothing: the command exited with code 1 (found \
+         NO_SCORE)"
+    );
+    // The metric nothing was asked of has no value either, and that
+    // decides nothing.
+    let files = judged_metric(&run, 2, "experiment.gates", "quality.files");
+    assert!(files["value"].is_null() && files["problem"].is_null());
+    assert!(!base_has(&run, &agents::work_file("task-000002")));
+}
+
+#[test]
+fn code_that_scores_worse_after_the_experiment_is_not_merged() {
+    let run = measuring(Act::FeedbackLowersScore);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Rejected);
+    // The experiment phase had judged the work as the builder left it.
+    let first = judged_metric(&run, 2, "experiment.gates", SCORE);
+    assert_eq!(first["value"], 100.0);
+    let again = judged_metric(&run, 2, "feedback.gates.1", SCORE);
+    assert_eq!(
+        (&again["value"], &again["baseline"]),
+        (&90.0.into(), &100.0.into())
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.close").unwrap()["reason"],
+        "the campaign's metrics turn the final commit down: quality.score is 90, worse than the \
+         100 it was before by more than 5"
+    );
+    assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
+    assert_eq!(run.sim.base_value(SCORE), Some(100.0));
+}
+
+#[test]
+fn a_base_branch_that_moved_is_what_the_change_is_measured_against() {
+    let run = measuring(Act::BaseGetsBetter);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    let first = judged_metric(&run, 2, "experiment.gates", SCORE);
+    assert_eq!(
+        (&first["value"], &first["baseline"]),
+        (&97.0.into(), &100.0.into())
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.merge.1").unwrap()["result"],
+        "behind"
+    );
+    // Somebody else's work is in both by now: in what the change would be
+    // merged onto, and in the change, which took it in.
+    let again = judged_metric(&run, 2, "feedback.gates.2", SCORE);
+    assert_eq!(
+        (&again["value"], &again["baseline"]),
+        (&117.0.into(), &120.0.into())
+    );
+    assert_eq!(run.sim.base_value(SCORE), Some(117.0));
+    let third = judged_metric(&run, 3, "experiment.gates", SCORE);
+    assert_eq!(third["baseline"], 117.0);
+}
+
+/// What a campaign with the configuration `config` keeps on record about
+/// the commit its base branch is at, saying that the score there is
+/// `score`.
+fn plant_measurement(run: &Run, config: &str, score: f64) {
+    let parsed = Config::from_toml_str(config).unwrap();
+    let mut inner = run.sim.inner.borrow_mut();
+    let commit = inner.remote[BASE].to_string();
+    let record = serde_json::json!({
+        "commit": commit,
+        "fingerprint":
+            treadmill_core::measurement_fingerprint(&parsed.experiments, &parsed.metrics)
+                .to_string(),
+        "metrics": [
+            {"name": SCORE, "value": score, "note": null},
+            {"name": "quality.files", "value": 1.0, "note": null},
+        ],
+    });
+    inner.records.insert(
+        treadmill_engine::names::measurement_file(&commit),
+        serde_json::to_vec(&record).unwrap(),
+    );
+}
+
+#[test]
+fn a_measurement_on_record_is_believed_only_when_it_was_taken_the_same_way() {
+    // The same experiments and metrics: what is on record stands, absurd
+    // as it is, and the commit is not measured again.
+    let config = with_metrics();
+    let mut run = Run::new(&config, |_| Act::Good);
+    plant_measurement(&run, &config, 104.0);
+    assert_eq!(run.drive(1), End::Finished, "{}", run.story(40));
+    assert_eq!(
+        judged_metric(&run, 1, "experiment.gates", SCORE)["baseline"],
+        104.0
+    );
+    assert_eq!(measurements(&run), 1);
+
+    // So it does when the campaign allowed the score less at the time:
+    // that changes what is made of the number, not the number.
+    let stricter = config.replace("tolerance = 5", "tolerance = 2");
+    assert_ne!(stricter, config);
+    let mut run = Run::new(&config, |_| Act::Good);
+    plant_measurement(&run, &stricter, 104.0);
+    assert_eq!(run.drive(1), End::Finished, "{}", run.story(40));
+    assert_eq!(
+        judged_metric(&run, 1, "experiment.gates", SCORE)["baseline"],
+        104.0
+    );
+
+    // Taken with another number of trials, it is no record as far as this
+    // campaign goes.
+    let other = config.replace("trials = 2", "trials = 3");
+    assert_ne!(other, config);
+    let mut run = Run::new(&config, |_| Act::Good);
+    plant_measurement(&run, &other, 104.0);
+    assert_eq!(run.drive(1), End::Finished, "{}", run.story(40));
+    assert_eq!(
+        judged_metric(&run, 1, "experiment.gates", SCORE)["baseline"],
+        100.0
+    );
+    assert_eq!(measurements(&run), 2);
+}
+
+// ---------------------------------------------------------------------------
 // Dying everywhere
 // ---------------------------------------------------------------------------
 
@@ -1534,6 +1896,31 @@ fn dying_anywhere_while_a_dependency_is_turned_down_changes_nothing() {
 }
 
 #[test]
+fn dying_anywhere_while_a_change_is_measured_changes_nothing() {
+    die_everywhere_in(&with_metrics(), Act::BuildRaisesScore, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_metric_turns_a_change_down_changes_nothing() {
+    die_everywhere_in(&with_metrics(), Act::BuildLowersScore, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_metric_turns_the_final_commit_down_changes_nothing() {
+    die_everywhere_in(&with_metrics(), Act::FeedbackLowersScore, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_change_is_measured_against_a_moved_base_changes_nothing() {
+    die_everywhere_in(&with_metrics(), Act::BaseGetsBetter, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_measured_merge_is_undone_changes_nothing() {
+    die_everywhere_in(&with_metrics(), Act::LandsBroken, &End::Finished);
+}
+
+#[test]
 fn dying_anywhere_while_a_merge_cannot_be_undone_changes_nothing() {
     die_everywhere_in(
         &plain_config(),
@@ -1590,15 +1977,32 @@ fn drawn(seed: u64) -> impl Fn(u64) -> Act + Clone + 'static {
 fn dying_again_and_again_changes_nothing() {
     // Many deaths in one run, at random distances. The limit on attempts
     // of a phase is out of the way here: it has a test of its own.
-    let config = config("breaker_threshold = 0\nmax_phase_attempts = 1000", "");
+    dying_again_and_again(&config(
+        "breaker_threshold = 0\nmax_phase_attempts = 1000",
+        "",
+    ));
+}
+
+#[test]
+fn dying_again_and_again_changes_nothing_in_a_campaign_that_measures() {
+    let config = with_metrics();
+    let with_key = config.replace(
+        "breaker_threshold = 0\n",
+        "breaker_threshold = 0\nmax_phase_attempts = 1000\n",
+    );
+    assert_ne!(with_key, config);
+    dying_again_and_again(&with_key);
+}
+
+fn dying_again_and_again(config: &str) {
     for seed in 0..40 {
         let iterations = 12;
-        let mut reference = Run::new(&config, drawn(seed));
+        let mut reference = Run::new(config, drawn(seed));
         assert_eq!(reference.drive(iterations), End::Finished, "seed {seed}");
         let picture = reference.picture();
 
         let mut dice = Dice::new(seed + 1_000);
-        let mut run = Run::new(&config, drawn(seed));
+        let mut run = Run::new(config, drawn(seed));
         let mut deaths = 0;
         loop {
             run.sim.faults.die_at(1 + dice.roll(120));
@@ -1808,9 +2212,44 @@ fn scripts_drawn_at_random_keep_every_rule() {
 }
 
 #[test]
+fn scripts_drawn_at_random_keep_every_rule_in_a_campaign_that_measures() {
+    let mut turned_down = 0;
+    for seed in 0..60 {
+        let mut run = Run::new(&with_metrics(), drawn(seed));
+        assert_eq!(
+            run.drive(25),
+            End::Finished,
+            "seed {seed}\n{}",
+            run.story(30)
+        );
+        run.assert_tidy();
+        assert_eq!(run.outcomes().len(), 25);
+        // The rule about metrics is checked inside the world at every
+        // merge. What is looked at here is where the campaign ends up.
+        let score = run.sim.base_value(SCORE).unwrap();
+        assert!(score >= 80.0, "seed {seed}: the score ended at {score}");
+        assert!(!base_has(&run, "bench.out"), "seed {seed}");
+        turned_down += (1..=25)
+            .filter(|iter| run.failure(*iter, Phase::Experiment) == Some(FailureKind::Regression))
+            .count();
+    }
+    // The scripts do try.
+    assert!(turned_down > 10, "{turned_down} changes were turned down");
+}
+
+#[test]
 fn a_world_that_stumbles_slows_the_campaign_and_breaks_no_rule() {
+    stumbling_through(&plain_config());
+}
+
+#[test]
+fn a_world_that_stumbles_breaks_no_rule_in_a_campaign_that_measures() {
+    stumbling_through(&with_metrics());
+}
+
+fn stumbling_through(config: &str) {
     for seed in 0..25 {
-        let mut run = Run::new(&plain_config(), drawn(seed));
+        let mut run = Run::new(config, drawn(seed));
         run.stumbling = true;
         // Three operations in a hundred fail, before or after they took
         // effect.

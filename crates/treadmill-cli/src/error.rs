@@ -72,9 +72,14 @@ pub(crate) enum CliError {
     /// The gates ran and the verdict is a fail.
     #[error("the gates did not pass: {0}")]
     GatesFailed(String),
-    /// The run was interrupted by a signal.
-    #[error("interrupted before the gates finished")]
-    Interrupted,
+    /// The experiments ran and did not give every metric a value the
+    /// campaign could use.
+    #[error("the experiments did not give what a campaign needs: {0}")]
+    ExperimentsFailed(String),
+    /// The run was interrupted by a signal. The field says what was
+    /// running.
+    #[error("interrupted before the {0} finished")]
+    Interrupted(&'static str),
     /// The configuration on the base branch of the campaign's repository
     /// cannot be used.
     #[error("{0}")]
@@ -133,7 +138,8 @@ impl CliError {
             | Self::Gate(GateError::OutDir { .. } | GateError::Workdir { .. }) => exit::USAGE,
             Self::Gate(GateError::Supervisor { .. })
             | Self::GatesFailed(_)
-            | Self::Interrupted
+            | Self::ExperimentsFailed(_)
+            | Self::Interrupted(_)
             | Self::World(_)
             | Self::Trouble(_)
             | Self::ChecksFailed(_) => exit::FAILURE,

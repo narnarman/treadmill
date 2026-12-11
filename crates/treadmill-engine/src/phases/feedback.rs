@@ -113,7 +113,10 @@ use treadmill_core::{
 use treadmill_forge::{ChangeId, ChangeSpec, ChangeState, CheckState, MergeRequest, MergeResult};
 use treadmill_git::Oid;
 
-use super::{Accepted, MAX_DOC_BYTES, findings_text, judgement_text, unmet_criteria};
+use super::{
+    Accepted, Judging, MAX_DOC_BYTES, findings_text, judgement_text, let_through, metric_problems,
+    unmet_criteria,
+};
 use crate::names::{self, BACKLOG_DIR};
 use crate::ports::TakeIn;
 use crate::report::{Summary, bullet_list, failure_excerpt, gate_lines, outcome_word};
@@ -521,20 +524,27 @@ impl Run<'_> {
 
     /// Whether a passing judgement on record covers `head`.
     fn covered(&self, iter: u64, head: &Oid) -> Result<bool, Flow> {
+        Ok(self.covering(iter, head)?.is_some())
+    }
+
+    /// The commit of a judgement on record that let its commit through and
+    /// covers `head`: the commit is `head`, or `head` holds the same apart
+    /// from the iteration's own documents.
+    fn covering(&self, iter: u64, head: &Oid) -> Result<Option<Oid>, Flow> {
         let keys = std::iter::once("experiment.gates".to_owned())
             .chain((1..=MAX_MERGE_ROUNDS).map(|round| format!("feedback.gates.{round}")));
         for key in keys {
             let Some(judged) = self.done(&key) else {
                 continue;
             };
-            if judged["verdict"].as_str() != Some("pass") || !unmet_criteria(judged).is_empty() {
+            if !let_through(judged) {
                 continue;
             }
             let Some(commit) = oid_of(judged, "head") else {
                 continue;
             };
             if commit == *head {
-                return Ok(true);
+                return Ok(Some(commit));
             }
             let only_books = self
                 .world
@@ -545,10 +555,10 @@ impl Run<'_> {
                     !changed.nested_repository && names::is_bookkeeping(&changed.path, iter)
                 });
             if only_books {
-                return Ok(true);
+                return Ok(Some(commit));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Asks the forge what its own checks say about the change, until they
@@ -665,7 +675,12 @@ impl Run<'_> {
                 let part = format!("feedback/gates.{round}");
                 let key = format!("feedback.gates.{round}");
                 let judged = self.step(iter, &key, json!({"head": head.as_str()}), |run| {
-                    run.judge(iter, Phase::Feedback, &part, &key, &head, accepted)
+                    let at = Judging {
+                        phase: Phase::Feedback,
+                        part: &part,
+                        source: &key,
+                    };
+                    run.judge(iter, at, &base, &head, accepted)
                 })?;
                 if judged["verdict"].as_str() != Some("pass") {
                     return self.close(
@@ -689,6 +704,20 @@ impl Run<'_> {
                         &format!(
                             "the plan's acceptance criteria are not met on the final commit: {}",
                             unmet.join(", ")
+                        ),
+                    );
+                }
+                // And so are the campaign's metrics: against the base
+                // branch as it is now, which is what the change would be
+                // merged onto.
+                let worse = metric_problems(&judged);
+                if !worse.is_empty() {
+                    return self.close(
+                        iter,
+                        id,
+                        &format!(
+                            "the campaign's metrics turn the final commit down: {}",
+                            worse.join("; ")
                         ),
                     );
                 }
@@ -1094,7 +1123,10 @@ impl Run<'_> {
         // The forge made the commit. The repository holds it once the base
         // branch was fetched.
         workspace.fetch_base()?;
-        if self.covered(iter, landed)? {
+        if let Some(judged) = self.covering(iter, landed)? {
+            // What was measured on the judged commit holds for this one,
+            // which the next iteration starts from.
+            self.measured_like(landed, &judged);
             return Ok(json!({"result": "judged", "head": landed.as_str()}));
         }
 

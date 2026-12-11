@@ -97,6 +97,15 @@ pub fn summary_file(iter: u64) -> String {
     format!("runs/i{iter:06}/summary.json")
 }
 
+/// What was measured on a commit, relative to the state directory:
+/// `metrics/<commit>.json`. The name is the commit's and not an
+/// iteration's: the commit a change starts from was measured, as often as
+/// not, when an earlier iteration proposed it.
+#[must_use]
+pub fn measurement_file(commit: &str) -> String {
+    format!("metrics/{commit}.json")
+}
+
 /// The engine's own account of an iteration, relative to the state
 /// directory: `runs/i000007/report.md`.
 #[must_use]

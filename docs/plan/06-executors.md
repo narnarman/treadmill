@@ -231,7 +231,7 @@ api_key_env = ""                 # 로컬은 비움
 | `campaign`, `iteration`, `attempt` | 캠페인 이름, 이터레이션 번호, 이 단계에서 몇 번째 호출인지 |
 | `iteration_dir`, `plan_file`, `plan_doc`, `report_file`, `backlog_dir` | 산출물을 쓸 경로 |
 | `gates` | 게이트의 이름, 단계, 필수 여부, 명령 |
-| `merge_rules` | 게이트를 통과한 변경이 어떻게 되는지(PLAN, BUILD). 병합 모드, 크기 상한, 테스트 삭제, 보호 경로, 의존성 정책을 한 줄씩. 캠페인이 더한 패턴은 여덟 개까지 적는다([05](05-git-forge-merge.md) 5.2절) |
+| `merge_rules` | 게이트를 통과한 변경이 어떻게 되는지(PLAN, BUILD). 병합 모드, 크기 상한, 테스트 삭제, 보호 경로, 의존성 정책을 한 줄씩. 캠페인이 더한 패턴은 여덟 개까지 적는다([05](05-git-forge-merge.md) 5.2절). 캠페인에 판정에 끼는 지표가 있으면 그 이름과 규칙도 한 줄씩 붙는다. 스무 개까지다([07](07-experiments-and-oracle.md) 4.2절) |
 | `history` | 최근 여덟 이터레이션이 어떻게 끝났는지, 한 줄씩(PLAN) |
 | `plan` | 받아들인 `plan.json`의 전문(BUILD, FEEDBACK) |
 | `experiment` | 실험 결과 요약(FEEDBACK) |
@@ -270,7 +270,7 @@ api_key_env = ""                 # 로컬은 비움
 - 포지 토큰의 권한 범위(너무 넓으면 경고)
 - 실행기: CLI 존재와 버전, 프리셋과의 일치, 로컬 서버 응답과 모델 존재, 도구 호출 지원 여부
 - 샌드박스 수단의 사용 가능 여부
-- 게이트 명령의 실행 가능 여부(base에서 한 번 돌려 기준선 확보)
+- 게이트 명령의 실행 가능 여부(base에서 한 번 돌려 기준선 확보). 기준선은 `doctor`가 아니라 판정 때 엔진이 잰다([07](07-experiments-and-oracle.md) 4.2절). 실험을 미리 돌려 보는 것은 `treadmill experiment run`이다
 
 처음 캠페인을 시작할 때 `doctor`가 통과해야 `init`이 끝난다.
 

@@ -16,11 +16,12 @@
 - M3 GitHub 1부: `github` 포지(PR 열기, 코멘트, 초안 해제, 병합, 닫기), 병합 전에 레포의 CI 체크 기다리기, GitHub의 요청 한도에 맞춰 기다리기, 토큰으로 받아 오고 푸시하기
 - M3 GitHub 2부: 병합한 뒤에 base에 들어간 커밋을 검증하고, 게이트가 통과하지 못하면 그 병합을 되돌리는 PR을 열어 병합하기. 되돌릴 수 없으면 캠페인을 세우기
 - M3 GitHub 3부: 의존성 파일(매니페스트, 잠금 파일, `vendor/` 등)을 건드린 변경을 사람에게 넘기거나 닫는 정책(`merge.dependencies`), 그 규칙을 에이전트에게 미리 알리기
+- M3 GitHub 4부: 실험과 지표. 캠페인이 정한 명령으로 수치를 재고, 변경이 올라갈 커밋에서 잰 값보다 나빠졌거나 정해 둔 범위를 벗어난 변경은 병합하지 않기(래칫). 캠페인 밖에서 재 보는 `experiment run` 명령
 
 아직 없는 것:
 
 - **실제 GitHub 레포에서 돌려 본 기록.** `github` 포지는 GitHub의 문서를 따라 만들었고 문서를 흉내 낸 대역 서버로 시험했습니다. 실제 레포에서의 첫 실행은 [CLI 안내](docs/guide/cli.md#github에서-돌리기)의 절차대로, 버려도 되는 레포에서 `review` 모드로 하세요.
-- M3의 나머지: 지표와 래칫, 원장 미러, GitHub의 이슈와 라벨로 캠페인 세우기.
+- M3의 나머지: 원장 미러, GitHub의 이슈와 라벨로 캠페인 세우기.
 - 데몬과 systemd 유닛(M4). 지금은 `tick`을 cron이나 타이머로 부릅니다.
 - 로컬 LLM을 직접 부르는 내장 에이전트(M5). 지금은 명령줄 에이전트만 붙습니다.
 - 샌드박스(M6). **에이전트와 게이트는 운영자의 권한으로 돕니다.** 믿는 레포에서, 잃어도 되는 계정으로 돌리세요.
@@ -55,6 +56,7 @@ treadmill status --campaign demo
 ```
 ./target/release/treadmill config check     # treadmill.toml 확인
 ./target/release/treadmill gate run         # 게이트를 엔진이 돌리는 방식 그대로 실행
+./target/release/treadmill experiment run   # 실험을 돌려 지표를 보기(설정에 [[experiment]]가 있을 때)
 ```
 
 ## 문서

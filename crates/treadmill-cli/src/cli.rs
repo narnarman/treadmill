@@ -117,6 +117,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: GateCommand,
     },
+    /// Run the experiments: the commands that report numbers.
+    Experiment {
+        #[command(subcommand)]
+        command: ExperimentCommand,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -196,6 +201,42 @@ pub(crate) struct GateRunArgs {
     pub(crate) keep_going: bool,
     /// Time allowed for the whole run, such as 30m. Gates that would start
     /// after it are not run.
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) time_limit: Option<String>,
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ExperimentCommand {
+    /// Run experiments the way the engine runs them and show the metrics.
+    ///
+    /// Each trial runs under `/bin/sh -c` in the working tree, with a
+    /// cleared environment, and writes its numbers to a file in the
+    /// directory named by TREADMILL_OUT. Without names, every experiment a
+    /// metric reads runs. Nothing is compared with an earlier commit: this
+    /// shows what a campaign would measure on the tree as it is.
+    Run(ExperimentRunArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ExperimentRunArgs {
+    /// Run only these experiments, in the order of the configuration.
+    #[arg(value_name = "NAME")]
+    pub(crate) names: Vec<String>,
+    #[command(flatten)]
+    pub(crate) file: ConfigFile,
+    /// The tree to measure. Default: the directory of the configuration
+    /// file.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) workdir: Option<PathBuf>,
+    /// Where the output of the trials is written. Default: a new directory
+    /// under the system's temporary directory.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) out_dir: Option<PathBuf>,
+    /// Time allowed for the whole run, such as 30m. Trials that would
+    /// start after it are not run.
     #[arg(long, value_name = "DURATION")]
     pub(crate) time_limit: Option<String>,
     /// Print machine-readable JSON.

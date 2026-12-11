@@ -1,4 +1,4 @@
-# CLI 안내 (M3 1부 기준)
+# CLI 안내 (M3 4부 기준)
 
 지금 쓸 수 있는 명령과 그 약속을 정리한다. 캠페인을 레포에 붙이고 `tick`을 부르면 엔진이 기획, 개발, 실험, 피드백을 한 바퀴씩 돌고, 통과한 변경을 병합하거나 사람에게 넘긴다. 포지는 둘이다. 한 기계 안에서 끝나는 `local`(기본값)과, 변경을 풀 리퀘스트로 여는 `github`이다([GitHub에서 돌리기](#github에서-돌리기)). 데몬과 systemd 유닛은 M4에서 들어온다.
 
@@ -12,8 +12,9 @@
 | `ledger verify`, `ledger accept-loss` | 원장 검사와 유실 받아들이기 | 캠페인 |
 | `config check` | 설정 파일 확인 | 설정 파일 |
 | `gate list`, `gate run` | 게이트 목록과 실행 | 설정 파일 |
+| `experiment run` | 실험을 돌려 지표 보기 | 설정 파일 |
 
-`config`와 `gate` 명령은 캠페인이 없어도 된다. 원장을 읽지도 쓰지도 않는다.
+`config`, `gate`, `experiment` 명령은 캠페인이 없어도 된다. 원장을 읽지도 쓰지도 않는다.
 
 처음이라면 [가짜 에이전트로 돌려 보기](../../tests/agents/README.md)부터 하면 된다. 모델도 네트워크도 쓰지 않고 몇 초 안에 루프가 도는 모습을 볼 수 있다.
 
@@ -269,6 +270,8 @@ phases      plan: cloud, build: local, feedback: cloud
 merge       mode review; left to a person above 800 lines or 40 files; dependency files: review
 ```
 
+설정에 실험과 지표가 있으면 `gates` 아래에 `experiments`와 `metrics` 줄이 더 나온다([실험과 지표](#실험과-지표)).
+
 `executors` 줄은 프리셋과 설정을 합친 **최종 명령줄**이다. 에이전트로 무엇이 실행되는지는 이 줄을 보면 된다. 실행기가 없으면 `executors   none`이고, 그 설정으로는 게이트만 돌릴 수 있다.
 
 문제가 있으면 찾은 것을 전부 키 경로와 함께 표준 오류에 적고 종료 코드 2로 끝난다. 모르는 키(오타 포함)와 TOML 문법 오류는 줄과 칸을 알려 준다. 토큰처럼 보이는 값이 들어 있으면 값을 다시 찍지 않고 키 경로만 알려 준다.
@@ -279,6 +282,7 @@ merge       mode review; left to a person above 800 lines or 40 files; dependenc
 - 예산이 하나도 없다.
 - 토큰 한도나 비용 한도가 있는데, 쓰이는 실행기가 그것을 보고하지 않는다. 그 한도는 그 실행기가 쓴 것을 보지 못한다. `usage_parser = "none"`인 실행기는 토큰도 비용도 보고하지 않고, `codex-jsonl`은 비용을 보고하지 않는다. 이런 실행기에는 시간(`wall_clock`)과 실행 횟수(`agent_runs`) 한도를 건다.
 - 어느 단계도 쓰지 않는 실행기가 있다.
+- 어느 지표도 읽지 않는 실험이 있다. 캠페인은 그 실험을 돌리지 않는다.
 
 ### gate list
 
@@ -341,6 +345,56 @@ output   /tmp/treadmill-gates-4242-1796950000000000
 `--json`은 같은 내용을 기계가 읽는 형태로 낸다. `report.verdict.verdict`가 `pass` 또는 `fail`이고, `report.results[]`에 게이트별 `status`(`passed`, `flaky`, `failed`, `not_run`)와 시도별 종료 종류(`exited`, `signaled`, `timed_out`, `stalled`, `output_limit`, `cancelled`), 종료 코드, 소요 시간, 출력 파일 경로가 들어 있다.
 
 **중간에 멈추기.** `Ctrl-C`(`SIGINT`), `SIGTERM`, `SIGHUP`을 받으면 돌고 있는 게이트를 위와 같은 방법으로 끝내고, 그때까지의 결과를 출력한 뒤 종료 코드 1로 끝난다. 게이트 프로세스를 남기지 않기 위해 시그널을 한 번 더 보내도 바로 죽지 않는다. 늦어도 유예 시간(10초) 안에 끝난다.
+
+### experiment run
+
+```
+treadmill experiment run                 # 지표가 읽는 실험 전부
+treadmill experiment run playthrough     # 이름으로 고르기
+treadmill experiment run --workdir ../worktree --time-limit 1h --out-dir ./out
+treadmill experiment run --json
+```
+
+실험을 엔진이 돌리는 방식 그대로 돌리고, 지금의 트리에서 캠페인이 무엇을 재게 되는지 보여 준다. 실험을 새로 쓰거나 고칠 때, 그리고 캠페인에 넣기 전에 수치가 제대로 나오는지 볼 때 쓴다. 다른 커밋과 비교하지는 않는다. 비교는 캠페인이 한다([실험과 지표](#실험과-지표)).
+
+```
+playthrough  trial 1    ok       2 numbers, 41.2s
+playthrough  trial 2    ok       2 numbers, 39.8s
+playthrough  trial 3    ok       2 numbers, 40.5s
+size         trial 1    ok       1 number, 0.3s
+
+playthrough.completion_rate  0.78        higher is better, may not fall by more than 0.02, at least 0.5
+playthrough.turn_ms          225         lower is better; written down, decides nothing
+size.binary_kb               8420        lower is better, at most 20000
+
+took     2m2s
+output   /tmp/treadmill-experiments-4242-1796950000000000
+```
+
+위는 시행, 아래는 그 시행들을 합친 지표다. 지표 줄의 오른쪽은 캠페인이 그 지표에 묻는 것이다. `may not fall by more than`으로 시작하는 래칫은 여기서는 보지 않는다. 비교할 커밋이 없기 때문이다. 범위(`at least`, `at most`)는 본다.
+
+종료 코드는 다음과 같다.
+
+- 0: 판정에 쓰는 지표가 모두 값을 얻었고 범위 안이다.
+- 1: 판정에 쓰는 지표에 값이 없거나, 값이 범위 밖이거나, 고른 실험이 아무것도 내놓지 못했거나, 중간에 멈췄다. 캠페인이라면 변경이 닫혔을 경우다. 마지막 줄이 이유를 말한다.
+- 2: 설정에 없는 실험 이름을 줬다.
+
+```
+playthrough.completion_rate  0.78        higher is better, may not fall by more than 0.02, at least 0.9  <- is 0.78, below the least allowed, 0.9
+treadmill: the experiments did not give what a campaign needs: playthrough.completion_rate is 0.78, below the least allowed, 0.9
+```
+
+돌리는 방식은 [gate run](#gate-run)과 같고, 다른 점은 다음이다. 근거는 [계획서 07](../plan/07-experiments-and-oracle.md) 3.1절에 있다.
+
+- 이름을 주지 않으면 **어느 지표가 읽는 실험만** 돈다. 캠페인이 하는 것과 같다. 이름을 주면 지표가 읽지 않는 실험도 돈다.
+- 시행은 차례로 돈다. 시행마다 환경 변수 넷을 받는다. `TREADMILL_EXPERIMENT`(실험 이름), `TREADMILL_TRIAL`(1부터 세는 시행 번호), `TREADMILL_SEED`(시행 번호와 같은 값), `TREADMILL_OUT`(이 시행만의 빈 디렉터리).
+- 수치는 `$TREADMILL_OUT/metrics.json`에 `{"이름": 숫자}` 하나로 적는다. 파일 이름은 설정의 `metrics_file`로 바꾼다. 다른 곳에 쓴 파일은 읽지 않는다.
+- 한 시행이 아무것도 내놓지 못하면(`NOTHING`) 그 실험의 남은 시행은 돌지 않는다(`not run`). 다른 실험은 계속 돈다. 그 시행의 표준 오류 끝부분을 화면에 보여 준다.
+- `--time-limit`은 실행 전체에 주는 시간이다. 다 되면 남은 시행은 돌지 않는다.
+
+출력은 `<실험>.<시행>.stdout`, `<실험>.<시행>.stderr` 파일로, 시행이 쓴 파일은 `<실험>/<시행>/` 디렉터리에 남는다. 위치는 `--out-dir`이고, 없으면 임시 디렉터리 아래에 소유자만 읽을 수 있는 새 디렉터리를 만들어 마지막 줄에 알려 준다.
+
+`--json`은 같은 내용을 기계가 읽는 형태로 낸다. `report.trials[]`에 시행별 종료 방식(`end`), 종료 코드, 수치(`values`)가, `metrics[]`에 지표별 값(`value`), 규칙(`rule`), 걸린 것(`problem`)이 들어 있다. 출력 파일의 위치는 `out_dir`이다.
 
 ## 사람에게 넘어온 변경
 
@@ -435,6 +489,81 @@ base를 고친 뒤 `treadmill resume`으로 다시 돌린다. 여기서도 엔�
 - `reverted`와 `broken`은 둘 다 차단기와 백오프에서 실패로 센다.
 - 어떤 게이트가 어떻게 실패했는지는 `<상태 디렉터리>/runs/i000001/report.md`의 `feedback.verify` 절과 원장의 같은 이름의 스텝에 있다.
 - 이 틈을 처음부터 닫는 것은 포지 쪽 규칙이다. GitHub에서는 base 브랜치 보호의 "병합 전에 브랜치를 최신으로 요구"가 그 일을 한다. 켜 두면 여기 적힌 일은 일어나지 않는다([GitHub에서 돌리기](#github에서-돌리기)의 준비 2번).
+
+## 실험과 지표
+
+게이트는 통과와 실패만 말한다. "느려지지 않았는가", "완주율이 떨어지지 않았는가"처럼 **수치로 답하는 질문**은 실험과 지표로 건다. 캠페인이 정한 지표를 나쁘게 만든 변경은 게이트를 통과해도 병합되지 않는다. 근거는 [계획서 07](../plan/07-experiments-and-oracle.md) 3절과 4.2절에 있다.
+
+### 설정
+
+```toml
+[[experiment]]
+name = "playthrough"
+run = ".treadmill/oracle/playthrough.sh"
+timeout = "30m"       # 시행 하나의 제한 시간
+trials = 3            # 같은 명령을 몇 번 돌릴지
+
+[[metric]]
+name = "playthrough.completion_rate"   # <실험 이름>.<실험이 적은 키>
+direction = "up"      # 클수록 좋다
+ratchet = true        # 변경이 올라갈 커밋보다 나빠지면 닫는다
+tolerance = 0.02      # 이만큼은 봐준다
+at_least = 0.5        # 어떤 경우에도 이 아래로는 안 된다
+
+[[metric]]
+name = "playthrough.turn_ms"
+direction = "down"
+aggregate = "p95"     # 기록만 한다. ratchet도 범위도 없다
+```
+
+실험 스크립트는 시행마다 받은 디렉터리에 수치를 적는다.
+
+```sh
+#!/bin/sh
+set -e
+cargo build --release --quiet            # 재는 것은 스스로 빌드한다
+./target/release/game --seed "$TREADMILL_SEED" --report "$TREADMILL_OUT/metrics.json"
+# metrics.json: {"completion_rate": 0.78, "turn_ms": 225}
+```
+
+`treadmill config check`가 엔진이 이해한 것을 보여 주고, `treadmill experiment run`이 실제로 돌려 본다.
+
+```
+experiments playthrough: 3 trials, at most 30m each, numbers from metrics.json
+metrics     playthrough.completion_rate: mean of 3 trials, higher is better, may not fall by more than 0.02, at least 0.5
+            playthrough.turn_ms: p95 of 3 trials, lower is better; written down, decides nothing
+```
+
+### 캠페인에서 일어나는 일
+
+1. 실험 단계에서 게이트가 통과하고 계획의 수용 기준이 충족되면, 엔진이 그 커밋에서 실험을 돌린다. 게이트에서 떨어진 변경은 재지 않는다.
+2. 같은 실험을 **변경이 올라갈 커밋**(그때의 base)에서도 돌린다. 이것이 기준선이다. 이미 같은 방법으로 잰 커밋이면 적어 둔 값을 쓴다. 병합된 커밋은 판정 때 잰 값을 물려받으므로, 보통은 이터레이션마다 후보 하나만 잰다.
+3. 판정에 쓰는 지표(`ratchet`이 켜졌거나 범위가 있는 것)를 하나씩 본다. 값이 없으면 불합격, 범위를 벗어나면 불합격, 기준선보다 `tolerance` 넘게 나쁘면 불합격이다.
+4. 불합격이면 실험 단계가 `regression`으로 실패하고 변경은 닫힌다. 이유는 변경의 코멘트와 그 이터레이션의 요약(`runs/i000007/summary.json`)에 있고, 다음 기획 에이전트가 그 한 줄을 읽는다.
+
+   ```
+   Metrics, against the commit the change would be merged onto:
+
+   - [ ] `size.padding`: 3, was 0 (lower is better, may not rise by more than 1)
+   ```
+
+5. 리뷰를 받아 고친 커밋이나 base를 따라잡은 커밋도 병합 전에 같은 방법으로 다시 본다. 판정받지 않은 내용은 병합되지 않는다.
+
+계획과 빌드 에이전트는 프롬프트에서 이 규칙을 미리 읽는다. 어느 지표가 어느 방향으로 얼마나 움직이면 닫히는지다.
+
+수치와 출력은 상태 디렉터리에 남는다. `metrics/<커밋>.json`이 그 커밋에서 잰 지표이고, `runs/i000007/experiment/metrics-<커밋 앞 12자>/`에 시행별 출력과 `experiments.json`이 있다.
+
+### 알아 둘 것
+
+- **실험은 자기가 재는 것을 스스로 빌드해야 한다.** 기준선을 잴 때는 그 앞에 게이트가 돌지 않는다. 게이트가 남긴 빌드 산출물을 그대로 재는 실험은 기준선에서도 후보의 산출물을 잰다. 그러면 두 값이 언제나 같고 래칫은 아무것도 잡지 못한다.
+- **실험 스크립트는 `.treadmill/oracle/` 아래에 둔다.** 보호 경로라서 이 디렉터리를 건드린 변경은 사람에게 간다. 다른 곳에 두면 변경이 자기 채점기를 고칠 수 있다.
+- **`tolerance`는 병합마다 다시 적용된다.** 0.02씩 열 번 나빠지면 0.2다. 내려가면 안 되는 바닥이 있으면 `at_least`나 `at_most`를 함께 적는다.
+- **값이 없는 것은 통과가 아니다.** 실험이 실패했거나, 제한 시간에 걸렸거나, 그 키를 적지 않았으면 판정에 쓰는 지표는 불합격이다. 기준선 쪽에만 값이 없으면 래칫은 통과시킨다. 지표를 방금 더한 캠페인의 첫 변경이 그렇다.
+- **흔들리는 수치에는 `trials`와 `tolerance`를 준다.** 같은 커밋을 두 번 재서 값이 다르면 래칫이 죄 없는 변경을 닫는다. `experiment run`을 몇 번 돌려 흔들리는 폭을 먼저 본다. 시드를 받는 실험은 `TREADMILL_SEED`를 쓴다. 같은 시행은 어느 커밋에서나 같은 시드를 받는다.
+- **지표가 읽지 않는 실험은 캠페인에서 돌지 않는다.** `config check`가 경고한다.
+- **실험 시간은 이터레이션의 시간 예산에서 나간다.** 남은 시간이 모자라면 남은 시행은 돌지 않고 그 단계가 예산 소진으로 실패한다. 시행 수와 제한 시간을 정할 때 시간 한도(`budget`)를 함께 본다. 기준선까지 재는 이터레이션은 두 배가 든다.
+- **실험과 지표의 설정을 바꾸면 적어 둔 값은 버려진다.** 명령, 시행 수, 파일 이름, 집계 방법 가운데 하나라도 바뀌면 다음 판정에서 두 커밋을 모두 다시 잰다. `tolerance`와 범위는 바꿔도 다시 재지 않는다.
+- **병합된 뒤에는 다시 재지 않는다.** [병합 후 검증](#병합한-뒤에-base가-깨졌을-때)은 게이트만 본다.
 
 ## GitHub에서 돌리기
 
@@ -584,8 +713,8 @@ PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스�
 
 | 코드 | 뜻 |
 |---|---|
-| 0 | 성공. `gate run`에서는 필수 게이트가 모두 통과. `tick`에서는 캠페인이 쉴 자리에 닿았거나 다른 틱이 일하는 중 |
-| 1 | 그 밖의 실패(입출력 오류 등). `gate run`에서는 게이트가 통과하지 못했거나 중간에 멈춤. `tick`에서는 스텝이 실패했고 나중에 다시 함. `doctor`에서는 점검이 실패 |
+| 0 | 성공. `gate run`에서는 필수 게이트가 모두 통과. `experiment run`에서는 판정에 쓰는 지표가 모두 값을 얻었고 범위 안. `tick`에서는 캠페인이 쉴 자리에 닿았거나 다른 틱이 일하는 중 |
+| 1 | 그 밖의 실패(입출력 오류 등). `gate run`에서는 게이트가 통과하지 못했거나 중간에 멈춤. `experiment run`에서는 지표에 값이 없거나 범위 밖이거나 중간에 멈춤. `tick`에서는 스텝이 실패했고 나중에 다시 함. `doctor`에서는 점검이 실패 |
 | 2 | 사용법, 환경, 설정이 잘못됨. 설정 파일이 없거나 받아들일 수 없는 경우 포함 |
 | 3 | 원장이 손상됐거나, 기록이 사라졌거나, 더 새 버전이 필요함 |
 | 4 | `tick`: 캠페인이 정지(halted)돼 있고 `resume`을 기다림 |

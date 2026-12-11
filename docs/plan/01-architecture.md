@@ -45,13 +45,13 @@ Cargo 워크스페이스로 구성한다. 경계는 입출력의 종류로 나�
 
 | 크레이트 | 책임 | 입출력 | 도입 |
 |---|---|---|---|
-| `treadmill-core` | 도메인 타입, 이벤트, 상태 투영, 전이 결정, 예산, 무진전 탐지, 설정 해석과 검증, 머지 정책 판정 | 없음(순수) | M0, M1 |
+| `treadmill-core` | 도메인 타입, 이벤트, 상태 투영, 전이 결정, 예산, 무진전 탐지, 설정 해석과 검증, 머지 정책 판정, 지표 집계와 판정 | 없음(순수) | M0, M1, M3 |
 | `treadmill-ledger` | 저널 추가와 재생, 해시 체인, 찢긴 꼬리 복구, 락, 원자적 파일 쓰기 | 파일 | M0 |
 | `treadmill-proc` | 자식 프로세스 감독: 타임아웃, 유휴 감시, 출력 상한, 프로세스 그룹 종료, 샌드박스 래핑 | 프로세스 | M1 |
 | `treadmill-git` | git CLI 래퍼: 엔진 전용 저장소, 워크트리, 브랜치, 커밋, 푸시, 병합, 스쿼시, 트리 해시, 차이 요약 | 프로세스 | M2 |
 | `treadmill-forge` | `Forge` 트레이트와 구현(`local`, `github`) | 파일과 프로세스(`local`), 네트워크(`github`) | M2, M3 |
 | `treadmill-agent` | `Executor` 트레이트와 구현(`command`, `openai-compat`), 프롬프트 렌더링 | 프로세스, 네트워크 | M2, M5 |
-| `treadmill-engine` | 게이트 실행기, 틱 실행, 단계 러너, 스텝 대사, 하트비트, 알림 | 위 전부 조합 | M1(게이트 실행기), M2, M4 |
+| `treadmill-engine` | 게이트 실행기, 실험 실행기, 틱 실행, 단계 러너, 스텝 대사, 하트비트, 알림 | 위 전부 조합 | M1(게이트 실행기), M2, M3(실험 실행기), M4 |
 | `treadmill-failpoint` | 이름 붙은 실패 지점. 테스트가 지정한 곳에서 프로세스를 죽인다. 릴리즈 빌드에서는 빈 함수다 | 없음 | M2 |
 | `treadmill-cli` | 바이너리 `treadmill`. 인자 해석과 출력. 원장 파일과 엔진을 잇는다 | 터미널 | M0 |
 
@@ -146,7 +146,7 @@ pub struct World<'a> {
     pub host: &'a dyn Host,            // 시계, 환경 변수, 상태 디렉터리의 파일, 운영자의 요청
     pub ledger: &'a mut dyn Ledger,    // 상태 읽기와 이벤트 기록
     pub workspace: &'a dyn Workspace,  // 저장소: 워크트리, 스냅숏, 커밋, 푸시
-    pub runner: &'a dyn Runner,        // 게이트와 에이전트 실행
+    pub runner: &'a dyn Runner,        // 게이트, 실험, 에이전트 실행
     pub forges: &'a dyn Forges,        // 설정이 가리키는 포지를 고른다 (M3)
     pub cancel: &'a Cancel,            // 밖에서 세우면 지금 돌리는 것을 끝낸다
 }
@@ -177,12 +177,12 @@ pub fn tick(world: World<'_>, options: &TickOptions) -> Result<TickReport, Engin
     엔진: 무진전·예산 확인
   엔진: 커밋, 푸시, PR 생성(초안)
 [EXPERIMENT]
-  엔진: 전체 게이트와 실험 명령 실행(필요하면 병렬), 지표 수집
-  엔진: 기준선과 비교해 판정(verdict) 기록
+  엔진: 전체 게이트 실행. 통과하면 실험 명령을 돌려 지표 수집
+  엔진: 변경이 올라갈 커밋에서 잰 값과 비교해 판정(verdict) 기록
 [FEEDBACK]
   엔진: 머지 정책 평가 → 병합, 사람 호출, 또는 닫기
   실행기: 에이전트가 보고서와 백로그·교훈 갱신안 작성
-  엔진: 병합 후 base 검증, 기준선 갱신, 뒷정리
+  엔진: 병합 후 base 검증, 뒷정리
 ```
 
 에이전트가 엔진에 결과를 전달하는 통로는 **파일**뿐이다. 엔진은 에이전트의 채팅 출력을 판정에 쓰지 않는다.
@@ -201,7 +201,6 @@ treadmill.toml                 # 캠페인 설정. 보호 경로.
   iterations/
     000007-dice-roller/
       plan.md  plan.json       # 기획 산출물
-      experiment.md  metrics.json
       report.md                # 피드백 산출물
   prompts/                     # 프롬프트 재정의(선택). 보호 경로.
   oracle/                      # 판정에 쓰는 스크립트와 기준 데이터. 보호 경로.
@@ -225,8 +224,10 @@ runs/i000007/
   plan/  build/  feedback/             # 에이전트 호출마다 <단계>.<시도>.prompt.md, .stdout, .stderr
   build/check.2/                       # 시도별 게이트 출력
   experiment/                          # 게이트 출력과 gates.json
+  experiment/metrics-<커밋>/            # 그 커밋에서 돌린 실험의 시행별 출력과 experiments.json
   summary.json                         # 이터레이션 한 줄 요약. 다음 기획의 프롬프트에 들어간다
   report.md                            # 엔진이 쓴 이터레이션 보고
+metrics/<커밋>.json                    # 그 커밋에서 잰 지표. 같은 방법으로 잰 것이면 다시 재지 않는다
 repo/                                  # 엔진 전용 bare 저장소. 원격 origin이 대상 레포를 가리킨다.
 worktrees/i000007/                     # git 워크트리. repo/에 매달린다.
 forge/changes/                         # local 포지의 기록(변경 하나에 파일 하나)
@@ -249,7 +250,7 @@ scratch/                               # git 출력, 커밋 메시지, HTTP 요�
 - **원장 기록자는 하나다.** 엔진 안의 한 태스크만 저널에 쓴다. 다른 태스크는 채널로 이벤트를 보낸다. 순번은 기록 시점에 매긴다.
 - **한 캠페인에 엔진 프로세스는 하나다.** 실행 락으로 보장한다.
 - 병렬이 들어가는 곳은 세 군데다.
-  1. 단계 안 부채꼴 실행: 독립적인 게이트와 실험 시행을 동시에 돌린다. 동시 실행 수는 설정으로 제한한다.
+  1. 단계 안 부채꼴 실행: 독립적인 게이트와 실험 시행을 동시에 돌린다. 동시 실행 수는 설정으로 제한한다. 아직 없다. 게이트도 실험의 시행도 차례로 돈다([07](07-experiments-and-oracle.md) 3.3절).
   2. 레인(M7): 서로 다른 작업 항목을 각자 워크트리에서 동시에 진행한다. 병합은 머지 큐가 직렬로 처리한다.
   3. 다중 캠페인(M7): 한 데몬이 여러 레포의 캠페인을 돌린다. 캠페인끼리는 상태를 공유하지 않는다.
 - 원 아이디어의 "순차 접근"은 **레인 안의 규칙**으로 지킨다. 한 레인의 단계는 절대 겹치지 않는다.

@@ -64,12 +64,16 @@ fn own_patterns(patterns: &[String]) -> String {
     )
 }
 
+/// The metrics that fit in a prompt.
+const LISTED_METRICS: usize = 20;
+
 /// What becomes of a change whose gates pass, for a prompt: what the engine
 /// merges, what it leaves for a person and what it closes.
 ///
 /// The agent that plans and the agent that builds are told this before they
 /// work, so that a campaign which takes no new dependency is not handed one
-/// every iteration.
+/// every iteration, and one that measures is not handed a change that
+/// measures worse.
 pub(crate) fn merge_rules(config: &Config) -> String {
     let merge = &config.merge;
     let mut text = String::new();
@@ -122,6 +126,26 @@ pub(crate) fn merge_rules(config: &Config) -> String {
                  already depends on.",
         }
     );
+
+    let deciding: Vec<_> = config
+        .metrics
+        .iter()
+        .filter(|metric| metric.decides())
+        .collect();
+    if !deciding.is_empty() {
+        let _ = writeln!(
+            text,
+            "\nThe campaign also measures every change whose gates pass, and compares it with \
+             the commit the change would be merged onto. A change that does not keep to the \
+             following is closed unmerged, whoever looks at it:\n"
+        );
+        for metric in deciding.iter().take(LISTED_METRICS) {
+            let _ = writeln!(text, "- `{}`: {}.", metric.name, metric.rule());
+        }
+        if deciding.len() > LISTED_METRICS {
+            let _ = writeln!(text, "- And {} more.", deciding.len() - LISTED_METRICS);
+        }
+    }
     text.trim_end().to_owned()
 }
 
@@ -476,6 +500,26 @@ mod tests {
 
         let open = merge_rules(&parsed("dependencies = \"allow\""));
         assert!(open.ends_with("vendored code): judged like any other change."));
+
+        // A campaign that measures says what it asks of the numbers, and
+        // nothing of the numbers it only writes down.
+        let measuring = merge_rules(&parsed(
+            "mode = \"auto\"\n\n[[experiment]]\nname = \"play\"\nrun = \"./play\"\n\n\
+             [[metric]]\nname = \"play.rate\"\ndirection = \"up\"\nratchet = true\n\
+             tolerance = 0.02\n\n[[metric]]\nname = \"play.ms\"\ndirection = \"down\"\n\
+             at_most = 250\n\n[[metric]]\nname = \"play.turns\"\ndirection = \"down\"",
+        ));
+        assert!(
+            measuring.ends_with(
+                "the work cannot be done without it.\n\nThe campaign also measures every change whose \
+                 gates pass, and compares it with the commit the change would be merged onto. A \
+                 change that does not keep to the following is closed unmerged, whoever looks \
+                 at it:\n\n- `play.rate`: higher is better, may not fall by more than 0.02.\n- \
+                 `play.ms`: lower is better, at most 250."
+            ),
+            "{measuring}"
+        );
+        assert!(!by_default.contains("measures"));
 
         // A long list of the campaign's own patterns is cut.
         let many: Vec<String> = (0..11).map(|n| format!("\"own-{n}/**\"")).collect();

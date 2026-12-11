@@ -1560,3 +1560,337 @@ fn the_configuration_of_this_repository_is_accepted() {
         .collect();
     assert_eq!(names, ["fmt", "clippy", "test", "doc"]);
 }
+
+// ---------------------------------------------------------------------------
+// Experiments and metrics
+// ---------------------------------------------------------------------------
+
+/// A campaign that measures: an experiment that counts the lines of
+/// `notes.txt` in the tree three times over, and one that fails unless the
+/// tree holds `bench.ok`.
+const MEASURES: &str = r#"
+version = 1
+
+[campaign]
+name = "demo"
+
+[[gate]]
+name = "build"
+run = "true"
+
+[[experiment]]
+name = "size"
+run = """
+lines=$(wc -l < notes.txt | tr -d ' ')
+echo "counted $lines lines in trial $TREADMILL_TRIAL"
+printf '{"lines": %s, "trial": %s}' "$lines" "$TREADMILL_TRIAL" > "$TREADMILL_OUT/metrics.json"
+"""
+trials = 3
+timeout = "1m"
+
+[[experiment]]
+name = "bench"
+run = """
+if [ ! -f bench.ok ]; then echo 'bench: no build to measure' >&2; exit 2; fi
+printf '{"ms": 120}' > "$TREADMILL_OUT/metrics.json"
+"""
+
+[[experiment]]
+name = "spare"
+run = "true"
+
+[[metric]]
+name = "size.lines"
+direction = "down"
+aggregate = "max"
+ratchet = true
+tolerance = 2
+at_most = 5
+
+[[metric]]
+name = "size.trial"
+direction = "up"
+aggregate = "median"
+
+[[metric]]
+name = "bench.ms"
+direction = "down"
+ratchet = true
+"#;
+
+impl Project {
+    /// A project that measures, with `lines` lines of notes in its tree.
+    fn measuring(lines: usize, bench: bool) -> Self {
+        let project = Self::new(MEASURES);
+        fs::write(project.tree().join("notes.txt"), "a note\n".repeat(lines)).unwrap();
+        if bench {
+            fs::write(project.tree().join("bench.ok"), "").unwrap();
+        }
+        project
+    }
+
+    /// `experiment run` on the tree, with the output kept inside the
+    /// project directory.
+    fn experiment_run(&self, args: &[&str]) -> Run {
+        let (out, tree) = (self.out(), self.tree());
+        let mut all = vec![
+            "experiment",
+            "run",
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--workdir",
+            tree.to_str().unwrap(),
+        ];
+        all.extend_from_slice(args);
+        self.run(&all)
+    }
+}
+
+#[test]
+fn experiments_and_metrics_are_summarized_with_what_is_asked_of_them() {
+    let project = Project::new(MEASURES);
+    let run = project.run(&["config", "check"]);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    assert!(
+        run.stdout.contains(
+            "experiments size: 3 trials, at most 1m each, numbers from metrics.json\n            \
+             bench: 1 trial, at most 10m each, numbers from metrics.json\n            \
+             spare: 1 trial, at most 10m each, numbers from metrics.json\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains(
+            "metrics     size.lines: max of 3 trials, lower is better, may not rise by more than \
+             2, at most 5\n            \
+             size.trial: median of 3 trials, higher is better; written down, decides nothing\n            \
+             bench.ms: lower is better, may not rise\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stderr.contains(
+            "warning: no metric reads the experiment spare, so a campaign does not run it\n"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains("experiment size"), "{}", run.stderr);
+
+    // A campaign that measures nothing shows neither row.
+    let plain = Project::new(GATES);
+    let run = plain.run(&["config", "check"]);
+    assert!(!run.stdout.contains("experiments"), "{}", run.stdout);
+    assert!(!run.stdout.contains("metrics"), "{}", run.stdout);
+
+    // What is wrong with a metric is said the way everything else is.
+    let broken = Project::new(&MEASURES.replace("name = \"bench.ms\"", "name = \"ghost.ms\""));
+    let run = broken.run(&["config", "check"]);
+    assert_eq!(run.code, USAGE, "{}", run.stdout);
+    assert!(run.stderr.contains("ghost"), "{}", run.stderr);
+}
+
+#[test]
+fn the_experiments_a_campaign_would_run_show_what_it_would_measure() {
+    let project = Project::measuring(4, true);
+    let run = project.experiment_run(&[]);
+    assert_eq!(run.code, OK, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.stderr, "");
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    // The experiment no metric reads is left out, as in a campaign.
+    assert!(
+        lines[0].starts_with("size   trial 1    ok       2 numbers, "),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        lines[2].starts_with("size   trial 3    ok       2 numbers, "),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        lines[3].starts_with("bench  trial 1    ok       1 number, "),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(lines[4], "");
+    assert_eq!(
+        &lines[5..8],
+        [
+            "size.lines  4           lower is better, may not rise by more than 2, at most 5",
+            "size.trial  2           higher is better; written down, decides nothing",
+            "bench.ms    120         lower is better, may not rise",
+        ],
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("\ntook     "), "{}", run.stdout);
+    assert!(
+        run.stdout
+            .ends_with(&format!("output   {}\n", project.out().display())),
+        "{}",
+        run.stdout
+    );
+    // What each trial printed and reported is kept.
+    assert_eq!(
+        fs::read_to_string(project.out().join("size.2.stdout")).unwrap(),
+        "counted 4 lines in trial 2\n"
+    );
+    assert!(project.out().join("size/3/metrics.json").is_file());
+    assert!(!project.out().join("spare").exists());
+    // Nothing was written into the tree.
+    let mut left: Vec<_> = fs::read_dir(project.tree())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["bench.ok", "notes.txt"]);
+}
+
+#[test]
+fn a_metric_without_a_value_or_outside_its_bounds_fails_the_run() {
+    // Too many notes for the bound, and nothing for the bench to measure.
+    let project = Project::measuring(7, false);
+    let run = project.experiment_run(&[]);
+    assert_eq!(run.code, FAILURE, "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("bench  trial 1    NOTHING  the command exited with code 2, "),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains(
+            "--- bench, trial 1: the end of its stderr ---\nbench: no build to measure\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains(
+            "size.lines  7           lower is better, may not rise by more than 2, at most 5  \
+             <- is 7, above the most allowed, 5\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains(
+            "bench.ms    no value    lower is better, may not rise  <- the experiment bench gave \
+             nothing: the command exited with code 2\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        run.stderr,
+        "treadmill: the experiments did not give what a campaign needs: size.lines is 7, above \
+         the most allowed, 5; bench.ms has no value\n"
+    );
+
+    // As JSON, with the whole report.
+    let run = project.experiment_run(&["--json"]);
+    assert_eq!(run.code, FAILURE, "{}", run.stdout);
+    let output: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(output["workdir"], json!(project.tree()));
+    assert_eq!(output["report"]["trials"].as_array().unwrap().len(), 4);
+    assert_eq!(output["report"]["trials"][1]["values"]["lines"], 7.0);
+    assert_eq!(output["report"]["trials"][3]["exit_code"], 2);
+    let metrics = output["metrics"].as_array().unwrap();
+    assert_eq!(metrics[0]["name"], "size.lines");
+    assert_eq!(metrics[0]["value"], 7.0);
+    assert_eq!(metrics[0]["decides"], true);
+    assert_eq!(metrics[0]["problem"], "is 7, above the most allowed, 5");
+    assert_eq!(metrics[1]["decides"], false);
+    assert!(metrics[1]["problem"].is_null());
+    assert!(metrics[2]["value"].is_null());
+    assert_eq!(metrics[2]["problem"], "has no value");
+}
+
+#[test]
+fn chosen_experiments_run_alone_and_unknown_ones_are_usage_errors() {
+    let project = Project::measuring(1, false);
+    // The one that would fail is not asked for. The one no metric reads
+    // runs when it is named, and has to work: it reports nothing.
+    let run = project.experiment_run(&["size"]);
+    assert_eq!(run.code, OK, "{}{}", run.stdout, run.stderr);
+    assert!(!run.stdout.contains("bench"), "{}", run.stdout);
+
+    let run = project.experiment_run(&["spare", "size"]);
+    assert_eq!(run.code, FAILURE, "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("spare  trial 1    NOTHING  the file metrics.json was not written, "),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        run.stderr,
+        "treadmill: the experiments did not give what a campaign needs: the experiment spare \
+         gave nothing\n"
+    );
+
+    let run = project.experiment_run(&["nope"]);
+    assert_eq!(run.code, USAGE);
+    assert_eq!(
+        run.stderr,
+        "treadmill: there is no experiment named \"nope\"; the experiments are: size, bench, \
+         spare\n"
+    );
+
+    for bad in ["10", "0s", "soon"] {
+        let run = project.experiment_run(&["--time-limit", bad]);
+        assert_eq!(run.code, USAGE, "{bad}: {}", run.stderr);
+        assert!(run.stderr.contains("--time-limit: "), "{}", run.stderr);
+    }
+
+    // A configuration with nothing to run says what is missing.
+    let none = Project::new(GATES);
+    let run = none.run(&["experiment", "run"]);
+    assert_eq!(run.code, USAGE);
+    assert!(
+        run.stderr
+            .ends_with("defines no experiments; add an [[experiment]] table\n"),
+        "{}",
+        run.stderr
+    );
+    let unread = Project::new(&format!(
+        "{GATES}\n[[experiment]]\nname = \"spare\"\nrun = \"true\"\n"
+    ));
+    let run = unread.run(&["experiment", "run"]);
+    assert_eq!(run.code, USAGE);
+    assert!(
+        run.stderr.contains(
+            "defines no metric, so a campaign would run no experiment; add a [[metric]] table, \
+             or name the experiments to run"
+        ),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_time_limit_stops_the_experiments_and_the_run_says_so() {
+    let project = Project::new(
+        "version = 1\n[campaign]\nname = \"demo\"\n\
+         [[experiment]]\nname = \"forever\"\nrun = \"sleep 600\"\n\
+         [[metric]]\nname = \"forever.x\"\ndirection = \"up\"\n",
+    );
+    let started = Instant::now();
+    let run = project.experiment_run(&["--time-limit", "300ms"]);
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(run.code, FAILURE, "{}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("forever  trial 1    NOTHING  the command did not finish in time, "),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        run.stderr,
+        "treadmill: the experiments did not give what a campaign needs: the time limit was \
+         reached before every trial had run\n"
+    );
+}

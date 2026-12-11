@@ -34,6 +34,10 @@ use crate::backoff::Backoff;
 use crate::budget::{BudgetPolicy, Limits};
 use crate::decide::Policy;
 use crate::merge::{DependencyPolicy, MergeConfig, MergeMode, pattern_problem};
+use crate::metrics::{
+    Aggregate, Direction, ExperimentConfig, MAX_EXPERIMENTS, MAX_METRICS, MAX_TRIALS, MetricConfig,
+    RESERVED_EXPERIMENT_NAMES, is_valid_metric_key,
+};
 use crate::phase::Phase;
 use crate::progress::NoProgressPolicy;
 
@@ -82,6 +86,10 @@ pub struct Config {
     pub max_agent_attempts: u32,
     /// The gates, in the order they are declared and run.
     pub gates: Vec<GateConfig>,
+    /// The experiments, in the order they are declared and run.
+    pub experiments: Vec<ExperimentConfig>,
+    /// The metrics, in the order they are declared.
+    pub metrics: Vec<MetricConfig>,
     /// How gates and experiments are confined.
     pub sandbox: SandboxConfig,
     /// The agent programs, in name order.
@@ -315,6 +323,22 @@ impl Config {
         self.gates.iter().filter(move |gate| gate.stage == stage)
     }
 
+    /// The experiments at least one metric reads, in declaration order.
+    /// The others are not run in a campaign: nobody would look at what
+    /// they report.
+    #[must_use]
+    pub fn measured_experiments(&self) -> Vec<ExperimentConfig> {
+        self.experiments
+            .iter()
+            .filter(|experiment| {
+                self.metrics
+                    .iter()
+                    .any(|metric| metric.experiment() == experiment.name)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The executor that does the work of `phase`. `None` for the
     /// experiment phase, which calls no agent, and when the file has no
     /// executor.
@@ -476,6 +500,10 @@ struct RawConfig {
     loop_control: RawLoop,
     #[serde(default, rename = "gate")]
     gates: Vec<RawGate>,
+    #[serde(default, rename = "experiment")]
+    experiments: Vec<RawExperiment>,
+    #[serde(default, rename = "metric")]
+    metrics: Vec<RawMetric>,
     #[serde(default)]
     sandbox: RawSandbox,
     #[serde(default, rename = "executor")]
@@ -581,6 +609,29 @@ struct RawGate {
     max_output: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExperiment {
+    name: Option<String>,
+    run: Option<String>,
+    timeout: Option<String>,
+    trials: Option<i64>,
+    metrics_file: Option<String>,
+    max_output: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMetric {
+    name: Option<String>,
+    direction: Option<String>,
+    aggregate: Option<String>,
+    ratchet: Option<bool>,
+    tolerance: Option<Number>,
+    at_least: Option<Number>,
+    at_most: Option<Number>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSandbox {
@@ -655,6 +706,58 @@ impl RawConfig {
             .collect();
 
         let gates: Vec<GateConfig> = gates;
+
+        if self.experiments.len() > MAX_EXPERIMENTS {
+            problems.add(
+                "experiment",
+                format!(
+                    "there are {} experiments; the limit is {MAX_EXPERIMENTS}",
+                    self.experiments.len()
+                ),
+            );
+        }
+        let mut seen = BTreeSet::new();
+        let experiments: Vec<ExperimentConfig> = self
+            .experiments
+            .into_iter()
+            .enumerate()
+            .map(|(index, experiment)| {
+                let experiment = experiment.check(index, problems);
+                if is_valid_gate_name(&experiment.name) && !seen.insert(experiment.name.clone()) {
+                    problems.add(
+                        format!("experiment[{index}].name"),
+                        format!("there is already an experiment named {:?}", experiment.name),
+                    );
+                }
+                experiment
+            })
+            .collect();
+        if self.metrics.len() > MAX_METRICS {
+            problems.add(
+                "metric",
+                format!(
+                    "there are {} metrics; the limit is {MAX_METRICS}",
+                    self.metrics.len()
+                ),
+            );
+        }
+        let mut seen = BTreeSet::new();
+        let metrics: Vec<MetricConfig> = self
+            .metrics
+            .into_iter()
+            .enumerate()
+            .map(|(index, metric)| {
+                let metric = metric.check(index, &experiments, problems);
+                if !metric.name.is_empty() && !seen.insert(metric.name.clone()) {
+                    problems.add(
+                        format!("metric[{index}].name"),
+                        format!("there is already a metric named {:?}", metric.name),
+                    );
+                }
+                metric
+            })
+            .collect();
+
         let sandbox = self.sandbox.check(problems);
         let (executors, phases) = executor::check(self.executors, self.phases, problems);
         let forge = self.forge.check(problems);
@@ -674,6 +777,8 @@ impl RawConfig {
             no_progress,
             max_agent_attempts,
             gates,
+            experiments,
+            metrics,
             sandbox,
             executors,
             phases,
@@ -1024,6 +1129,225 @@ impl RawGate {
             retries,
             parallel: self.parallel.unwrap_or(false),
             max_output,
+        }
+    }
+}
+
+impl RawExperiment {
+    fn check(self, index: usize, problems: &mut Problems) -> ExperimentConfig {
+        let key = |field: &str| format!("experiment[{index}].{field}");
+
+        let name = match self.name {
+            None => {
+                problems.add(key("name"), "is required");
+                String::new()
+            }
+            Some(name) => {
+                if !is_valid_gate_name(&name) {
+                    problems.add(
+                        key("name"),
+                        format!(
+                            "{name:?} is not a valid name; use 1 to {MAX_NAME_LEN} lowercase \
+                             letters, digits, hyphens and underscores, starting with a letter \
+                             or digit"
+                        ),
+                    );
+                } else if RESERVED_EXPERIMENT_NAMES.contains(&name.as_str()) {
+                    problems.add(
+                        key("name"),
+                        format!(
+                            "{name:?} is kept for numbers the engine collects by itself; \
+                             choose another name"
+                        ),
+                    );
+                }
+                name
+            }
+        };
+
+        let run = self.run.unwrap_or_default();
+        if run.trim().is_empty() {
+            problems.add(
+                key("run"),
+                "is required: the command that the experiment runs",
+            );
+        } else if run.contains('\0') {
+            problems.add(key("run"), "must not contain a NUL character");
+        }
+
+        let timeout = self
+            .timeout
+            .and_then(|text| positive_duration(&key("timeout"), &text, problems))
+            .unwrap_or(DEFAULT_GATE_TIMEOUT);
+
+        let trials = small_count(&key("trials"), self.trials, 1, problems);
+        if trials == 0 || trials > MAX_TRIALS {
+            problems.add(key("trials"), format!("must be from 1 to {MAX_TRIALS}"));
+        }
+
+        let metrics_file = self
+            .metrics_file
+            .unwrap_or_else(|| "metrics.json".to_owned());
+        let odd = |part: &str| part.is_empty() || part == "." || part == "..";
+        if metrics_file.len() > 255
+            || metrics_file.chars().any(char::is_control)
+            || metrics_file.split('/').any(odd)
+        {
+            problems.add(
+                key("metrics_file"),
+                "must be the path of a file below the directory the engine makes for a trial, \
+                 such as \"metrics.json\"",
+            );
+        }
+
+        let max_output = match self.max_output.as_deref().map(parse_size) {
+            None => DEFAULT_GATE_MAX_OUTPUT,
+            Some(Ok(0)) => {
+                problems.add(key("max_output"), "must be greater than 0");
+                DEFAULT_GATE_MAX_OUTPUT
+            }
+            Some(Ok(bytes)) => bytes,
+            Some(Err(message)) => {
+                problems.add(key("max_output"), message);
+                DEFAULT_GATE_MAX_OUTPUT
+            }
+        };
+
+        ExperimentConfig {
+            name,
+            run,
+            timeout,
+            trials: trials.clamp(1, MAX_TRIALS),
+            metrics_file,
+            max_output,
+        }
+    }
+}
+
+impl RawMetric {
+    fn check(
+        self,
+        index: usize,
+        experiments: &[ExperimentConfig],
+        problems: &mut Problems,
+    ) -> MetricConfig {
+        let key = |field: &str| format!("metric[{index}].{field}");
+
+        let name = match self.name {
+            None => {
+                problems.add(key("name"), "is required");
+                String::new()
+            }
+            Some(name) => {
+                match name.split_once('.') {
+                    Some((experiment, number))
+                        if !experiment.is_empty() && is_valid_metric_key(number) =>
+                    {
+                        if !experiments.iter().any(|one| one.name == experiment) {
+                            problems.add(
+                                key("name"),
+                                format!(
+                                    "{name:?} begins with {experiment:?}, and there is no \
+                                     experiment of that name; a metric is named \
+                                     <experiment>.<key in its metrics file>"
+                                ),
+                            );
+                        }
+                    }
+                    _ => problems.add(
+                        key("name"),
+                        format!(
+                            "{name:?} is not the name of a metric; write \
+                             <experiment>.<key in its metrics file>, the key in letters, \
+                             digits, dots, hyphens and underscores"
+                        ),
+                    ),
+                }
+                name
+            }
+        };
+
+        let direction = match self.direction.as_deref() {
+            Some("up") => Direction::Up,
+            Some("down") => Direction::Down,
+            None => {
+                problems.add(
+                    key("direction"),
+                    "is required: \"up\" when more is better, \"down\" when less is",
+                );
+                Direction::Up
+            }
+            Some(other) => {
+                problems.add(
+                    key("direction"),
+                    format!("{other:?} is not a direction; use \"up\" or \"down\""),
+                );
+                Direction::Up
+            }
+        };
+        let aggregate = match self.aggregate.as_deref() {
+            None | Some("mean") => Aggregate::Mean,
+            Some("median") => Aggregate::Median,
+            Some("min") => Aggregate::Min,
+            Some("max") => Aggregate::Max,
+            Some("p95") => Aggregate::P95,
+            Some(other) => {
+                problems.add(
+                    key("aggregate"),
+                    format!(
+                        "{other:?} is not a way to put trials together; use \"mean\", \
+                         \"median\", \"min\", \"max\" or \"p95\""
+                    ),
+                );
+                Aggregate::Mean
+            }
+        };
+
+        let mut number = |field: &str, value: Option<Number>| -> Option<f64> {
+            let value = match value? {
+                Number::Integer(whole) => whole as f64,
+                Number::Float(float) => float,
+            };
+            if value.is_finite() {
+                Some(value)
+            } else {
+                problems.add(key(field), "must be a finite number");
+                None
+            }
+        };
+        let tolerance = number("tolerance", self.tolerance).unwrap_or(0.0);
+        let at_least = number("at_least", self.at_least);
+        let at_most = number("at_most", self.at_most);
+        if tolerance < 0.0 {
+            problems.add(
+                key("tolerance"),
+                "must not be negative: it is how much worse a change may make the metric",
+            );
+        }
+        let ratchet = self.ratchet.unwrap_or(false);
+        if self.tolerance.is_some() && !ratchet {
+            problems.add(
+                key("tolerance"),
+                "has no effect without `ratchet = true`; set that or leave this out",
+            );
+        }
+        if let (Some(least), Some(most)) = (at_least, at_most)
+            && least > most
+        {
+            problems.add(
+                key("at_least"),
+                "is greater than at_most: no value could be both",
+            );
+        }
+
+        MetricConfig {
+            name,
+            direction,
+            aggregate,
+            ratchet,
+            tolerance: tolerance.max(0.0),
+            at_least,
+            at_most,
         }
     }
 }
@@ -1653,8 +1977,9 @@ mod tests {
             "[sandbox]\nnetwork = \"deny\"\n",
             "[merge]\nmethod = \"squash\"\n",
             "[forge]\ncontrol_issue = 1\n",
+            "[[experiment]]\nname = \"play\"\nrun = \"true\"\nseed = \"trial\"\n",
+            "[[metric]]\nname = \"play.rate\"\ndirection = \"up\"\nweight = 2\n",
             // Sections that later milestones add are unknown until then.
-            "[[experiment]]\nname = \"playthrough\"\n",
             "[notify]\nwebhook_env = \"X\"\n",
         ] {
             let text = if text.starts_with("[campaign]") {
@@ -1925,6 +2250,200 @@ mod tests {
         assert!(config.policy.backoff.is_disabled());
         assert_eq!(config.no_progress.unchanged_tree, 0);
         assert_eq!(config.no_progress.same_failure, 0);
+    }
+
+    #[test]
+    fn experiments_and_metrics_are_read_with_their_defaults() {
+        let config = parse(&format!(
+            "{MINIMAL}\
+             [[experiment]]\nname = \"play\"\nrun = \".treadmill/oracle/play.sh\"\n\
+             timeout = \"30m\"\ntrials = 8\nmetrics_file = \"out/numbers.json\"\n\
+             max_output = \"1MiB\"\n\
+             [[experiment]]\nname = \"bench\"\nrun = \"make bench\"\n\
+             [[metric]]\nname = \"play.completion_rate\"\ndirection = \"up\"\n\
+             aggregate = \"median\"\nratchet = true\ntolerance = 0.02\nat_least = 0.5\n\
+             at_most = 1\n\
+             [[metric]]\nname = \"bench.p95.ms\"\ndirection = \"down\"\n"
+        ));
+        assert_eq!(
+            config.experiments,
+            [
+                ExperimentConfig {
+                    name: "play".into(),
+                    run: ".treadmill/oracle/play.sh".into(),
+                    timeout: Duration::from_secs(30 * 60),
+                    trials: 8,
+                    metrics_file: "out/numbers.json".into(),
+                    max_output: 1024 * 1024,
+                },
+                ExperimentConfig {
+                    name: "bench".into(),
+                    run: "make bench".into(),
+                    timeout: Duration::from_secs(10 * 60),
+                    trials: 1,
+                    metrics_file: "metrics.json".into(),
+                    max_output: 256 * 1024 * 1024,
+                },
+            ]
+        );
+        assert_eq!(
+            config.metrics,
+            [
+                MetricConfig {
+                    name: "play.completion_rate".into(),
+                    direction: Direction::Up,
+                    aggregate: Aggregate::Median,
+                    ratchet: true,
+                    tolerance: 0.02,
+                    at_least: Some(0.5),
+                    at_most: Some(1.0),
+                },
+                MetricConfig {
+                    name: "bench.p95.ms".into(),
+                    direction: Direction::Down,
+                    aggregate: Aggregate::Mean,
+                    ratchet: false,
+                    tolerance: 0.0,
+                    at_least: None,
+                    at_most: None,
+                },
+            ]
+        );
+        assert_eq!(config.metrics[1].experiment(), "bench");
+        assert_eq!(config.metrics[1].key(), "p95.ms");
+        // A file without them measures nothing.
+        let plain = parse(MINIMAL);
+        assert!(plain.experiments.is_empty() && plain.metrics.is_empty());
+    }
+
+    #[test]
+    fn experiments_and_metrics_are_checked_one_by_one_and_against_each_other() {
+        const PLAY: &str = "[[experiment]]\nname = \"play\"\nrun = \"./play\"\n";
+        assert_problem(
+            "[[experiment]]\nrun = \"./play\"\n",
+            "experiment[0].name",
+            "required",
+        );
+        assert_problem(
+            "[[experiment]]\nname = \"play\"\n",
+            "experiment[0].run",
+            "required",
+        );
+        assert_problem(
+            "[[experiment]]\nname = \"Play.Through\"\nrun = \"./play\"\n",
+            "experiment[0].name",
+            "not a valid name",
+        );
+        assert_problem(
+            "[[experiment]]\nname = \"gate\"\nrun = \"./play\"\n",
+            "experiment[0].name",
+            "kept for numbers the engine collects",
+        );
+        assert_problem(
+            &format!("{PLAY}{PLAY}"),
+            "experiment[1].name",
+            "already an experiment named",
+        );
+        for trials in ["0", "101", "-1"] {
+            assert_problem(
+                &format!("{PLAY}trials = {trials}\n"),
+                "experiment[0].trials",
+                "",
+            );
+        }
+        assert_problem(
+            &format!("{PLAY}timeout = \"0s\"\n"),
+            "experiment[0].timeout",
+            "longer than zero",
+        );
+        for file in ["", "/tmp/metrics.json", "../metrics.json", "a//b", "./m"] {
+            assert_problem(
+                &format!("{PLAY}metrics_file = {file:?}\n"),
+                "experiment[0].metrics_file",
+                "below the directory the engine makes",
+            );
+        }
+        assert_problem(
+            &format!("{PLAY}max_output = \"0B\"\n"),
+            "experiment[0].max_output",
+            "greater than 0",
+        );
+
+        let metric = |keys: &str| format!("{PLAY}[[metric]]\n{keys}");
+        assert_problem(
+            &metric("direction = \"up\"\n"),
+            "metric[0].name",
+            "required",
+        );
+        assert_problem(
+            &metric("name = \"play.rate\"\n"),
+            "metric[0].direction",
+            "required",
+        );
+        assert_problem(
+            &metric("name = \"play.rate\"\ndirection = \"sideways\"\n"),
+            "metric[0].direction",
+            "not a direction",
+        );
+        for name in ["rate", "play.", "play.a b", ".rate"] {
+            assert_problem(
+                &metric(&format!("name = {name:?}\ndirection = \"up\"\n")),
+                "metric[0].name",
+                "not the name of a metric",
+            );
+        }
+        assert_problem(
+            &metric("name = \"bench.ms\"\ndirection = \"down\"\n"),
+            "metric[0].name",
+            "no experiment of that name",
+        );
+        assert_problem(
+            &metric("name = \"play.rate\"\ndirection = \"up\"\naggregate = \"mode\"\n"),
+            "metric[0].aggregate",
+            "not a way to put trials together",
+        );
+        assert_problem(
+            &metric("name = \"play.rate\"\ndirection = \"up\"\nratchet = true\ntolerance = -0.1\n"),
+            "metric[0].tolerance",
+            "must not be negative",
+        );
+        assert_problem(
+            &metric("name = \"play.rate\"\ndirection = \"up\"\ntolerance = 0.1\n"),
+            "metric[0].tolerance",
+            "no effect without",
+        );
+        assert_problem(
+            &metric("name = \"play.rate\"\ndirection = \"up\"\nat_least = inf\n"),
+            "metric[0].at_least",
+            "finite",
+        );
+        assert_problem(
+            &metric("name = \"play.rate\"\ndirection = \"up\"\nat_least = 2\nat_most = 1\n"),
+            "metric[0].at_least",
+            "greater than at_most",
+        );
+        assert_problem(
+            &metric(
+                "name = \"play.rate\"\ndirection = \"up\"\n\
+                 [[metric]]\nname = \"play.rate\"\ndirection = \"down\"\n",
+            ),
+            "metric[1].name",
+            "already a metric named",
+        );
+
+        let many = "[[experiment]]\nname = \"e\"\nrun = \"true\"\n".repeat(MAX_EXPERIMENTS + 1);
+        assert!(
+            problems_of(&many)
+                .iter()
+                .any(|problem| problem.key == "experiment"
+                    && problem.message.contains("the limit is 20"))
+        );
+        // A key the format does not have is a mistake, not an option: the
+        // draft of the format had `parallel` and `seed`.
+        assert!(matches!(
+            Config::from_toml_str(&format!("{MINIMAL}{PLAY}parallel = 4\n")),
+            Err(ConfigError::Syntax(message)) if message.contains("parallel")
+        ));
     }
 
     #[test]

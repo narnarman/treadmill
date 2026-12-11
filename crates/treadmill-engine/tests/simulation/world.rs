@@ -17,8 +17,9 @@
 //!
 //! The world checks what it can at the moment it happens and panics when a
 //! rule is broken: a merge of something that no full run of the gates
-//! passed on, a merge that touches a protected path, a second change for
-//! one branch, an undoing of a merge that is anything but its exact
+//! passed on, a merge that touches a protected path, a merge that makes a
+//! metric with a ratchet worse than the campaign allows, a second change
+//! for one branch, an undoing of a merge that is anything but its exact
 //! inverse.
 
 use std::cell::{Cell, RefCell};
@@ -31,9 +32,11 @@ use std::time::Duration;
 use treadmill_agent::{AgentError, AgentFiles, AgentOutcome, AgentRequest, AgentUsage, End};
 use treadmill_core::ForgeConfig;
 use treadmill_core::{
-    CampaignState, Event, ExecutorConfig, FailedGate, GateOutcome, GateStatus, MergeConfig,
-    PathChange, Timestamp, failure_fingerprint, gate_verdict, looks_like_test,
+    CampaignState, Config, Direction, Event, ExecutorConfig, FailedGate, GateOutcome, GateStatus,
+    MergeConfig, MetricConfig, PathChange, Timestamp, failure_fingerprint, gate_verdict,
+    looks_like_test,
 };
+use treadmill_engine::experiments::{ExperimentReport, ExperimentRun, TrialResult};
 use treadmill_engine::gates::{GateAttempt, GateError, GateReport, GateResult, GateRun};
 use treadmill_engine::names;
 use treadmill_engine::ports::{
@@ -359,6 +362,9 @@ pub(crate) struct Audit {
     /// What the agent was last told in each phase of each iteration.
     pub(crate) prompts: BTreeMap<(u64, &'static str), String>,
     pub(crate) gate_runs: Vec<GateNote>,
+    /// Every run of the experiments: the iteration whose working tree they
+    /// ran in, and the tracked files they measured.
+    pub(crate) measurements: Vec<(u64, Rc<Files>)>,
     pub(crate) changes_opened: BTreeMap<String, u32>,
     pub(crate) changes_closed: BTreeMap<String, u32>,
     pub(crate) merges: Vec<MergeNote>,
@@ -407,6 +413,11 @@ pub(crate) struct Inner {
     pub(crate) all_gates: Vec<String>,
     /// What each of those gates runs, in the same order.
     rules: Vec<String>,
+    /// The experiments of the configuration: the name of each and what it
+    /// runs.
+    experiments: Vec<(String, String)>,
+    /// The metrics of the configuration.
+    metrics: Vec<MetricConfig>,
     /// Things that happen once: an agent's usage limit, a push by somebody
     /// else. The world remembers them across the death of an engine.
     pub(crate) happened: BTreeSet<(u64, &'static str)>,
@@ -527,6 +538,21 @@ impl Inner {
             .iter()
             .zip(&self.rules)
             .find_map(|(gate, rule)| objection(gate, rule, files))
+    }
+
+    /// The value of a metric on `files`. Nobody runs an experiment for
+    /// this: the world knows. Every trial of a simulated experiment reports
+    /// the same, so the value is the same whichever way the trials are
+    /// combined.
+    fn value_of(&self, metric: &MetricConfig, files: &Files) -> Option<f64> {
+        let (_, rule) = self
+            .experiments
+            .iter()
+            .find(|(name, _)| name == metric.experiment())?;
+        reported(metric.experiment(), rule, files)
+            .ok()?
+            .get(metric.key())
+            .copied()
     }
 
     fn worktree(&self, iter: u64) -> Result<&Files, PortError> {
@@ -725,6 +751,58 @@ fn objection(gate: &str, rule: &str, files: &Files) -> Option<String> {
     problem
 }
 
+/// The score of a tree in which no file under `src/` says anything about
+/// it.
+pub(crate) const PLAIN_SCORE: f64 = 100.0;
+
+/// What a trial of a simulated experiment that runs `rule` reports about
+/// `files`, or why it reports nothing. The command of a simulated
+/// experiment is a list of clauses:
+///
+/// ```text
+/// sum WORD        report `score`: a hundred, and every number that follows
+///                 WORD at the start of a line in a file under src/, added
+///                 to it
+/// fail WORD       report nothing when a file under src/ contains WORD
+/// leave PATH      write a file into the tree, as a benchmark would
+/// ```
+///
+/// Every trial also reports `files`, the number of files under `src/`.
+fn reported(experiment: &str, rule: &str, files: &Files) -> Result<BTreeMap<String, f64>, String> {
+    let sources = || files.iter().filter(|(path, _)| path.starts_with("src/"));
+    let mut values = BTreeMap::new();
+    #[allow(clippy::cast_precision_loss, reason = "a handful of files")]
+    values.insert("files".to_owned(), sources().count() as f64);
+    for clause in rule.split(';').map(str::trim) {
+        match clause.split_once(' ') {
+            Some(("sum", word)) => {
+                let mut score = PLAIN_SCORE;
+                for (_, blob) in sources() {
+                    let text = String::from_utf8_lossy(&blob.bytes);
+                    score += text
+                        .lines()
+                        .filter_map(|line| line.strip_prefix(word)?.trim().parse::<f64>().ok())
+                        .sum::<f64>();
+                }
+                values.insert("score".to_owned(), score);
+            }
+            Some(("fail", word)) => {
+                let found = sources().any(|(_, blob)| {
+                    blob.bytes
+                        .windows(word.len())
+                        .any(|window| window == word.as_bytes())
+                });
+                if found {
+                    return Err(format!("the command exited with code 1 (found {word})"));
+                }
+            }
+            Some(("leave", _)) => {}
+            _ => panic!("the simulated experiment {experiment} has the unknown clause {clause:?}"),
+        }
+    }
+    Ok(values)
+}
+
 // ---------------------------------------------------------------------------
 // The world
 // ---------------------------------------------------------------------------
@@ -741,16 +819,23 @@ pub(crate) struct Sim {
 
 impl Sim {
     /// A world whose remote repository holds `seed` on its base branch.
-    /// `gates` are the gates of the configuration: the name of each and
-    /// what it runs.
+    /// `config` is the configuration in that seed: the world knows what the
+    /// gates and the experiments of the campaign make of a tree, and what
+    /// its metrics may do.
     pub(crate) fn new(
         seed: &Files,
-        gates: &[(String, String)],
+        config: &Config,
         script: impl Fn(u64) -> Act + 'static,
     ) -> Self {
         let mut inner = Inner {
-            all_gates: gates.iter().map(|(name, _)| name.clone()).collect(),
-            rules: gates.iter().map(|(_, rule)| rule.clone()).collect(),
+            all_gates: config.gates.iter().map(|gate| gate.name.clone()).collect(),
+            rules: config.gates.iter().map(|gate| gate.run.clone()).collect(),
+            experiments: config
+                .experiments
+                .iter()
+                .map(|experiment| (experiment.name.clone(), experiment.run.clone()))
+                .collect(),
+            metrics: config.metrics.clone(),
             ..Inner::default()
         };
         let tree = inner.store_tree(seed.clone());
@@ -859,6 +944,15 @@ impl Sim {
         inner.wrong_with(&files)
     }
 
+    /// The value of the metric `name` on the base branch as it is. Nobody
+    /// runs an experiment for this: the world knows.
+    pub(crate) fn base_value(&self, name: &str) -> Option<f64> {
+        let inner = self.inner.borrow();
+        let files = inner.files(&inner.remote[BASE]).unwrap();
+        let metric = inner.metrics.iter().find(|metric| metric.name == name)?;
+        inner.value_of(metric, &files)
+    }
+
     // -- People ------------------------------------------------------------
 
     /// Somebody pushes a commit to the base branch.
@@ -934,6 +1028,7 @@ impl Sim {
         let mut guard = self.inner.borrow_mut();
         let inner = &mut *guard;
         inner.audit.gate_runs.retain(|run| run.iter >= oldest);
+        inner.audit.measurements.retain(|(iter, _)| *iter >= oldest);
         inner
             .audit
             .agent_calls
@@ -1433,7 +1528,10 @@ impl Sim {
             return;
         };
         let act = self.act(iter);
-        if !matches!(act, Act::BaseMoves | Act::BaseConflicts) {
+        if !matches!(
+            act,
+            Act::BaseMoves | Act::BaseConflicts | Act::BaseGetsBetter
+        ) {
             return;
         }
         if !self
@@ -1449,6 +1547,8 @@ impl Sim {
                 "docs/elsewhere.md",
                 &format!("written during iteration {iter}\n"),
             );
+        } else if act == Act::BaseGetsBetter {
+            self.person_pushes(&agents::clashing_file(iter), &agents::score(20));
         } else {
             // The file the change is about, changed in another way.
             let path = {
@@ -1974,6 +2074,50 @@ impl Sim {
             "iteration {iter} is being merged although a person holds the change"
         );
 
+        // I15: the metrics that decide were measured on what is merged, each
+        // has a value there within its bounds, and none with a ratchet is
+        // worse than on the commit the change is merged onto by more than
+        // the campaign allows. Written out here, not asked of the function
+        // the engine uses.
+        if inner.metrics.iter().any(MetricConfig::decides) {
+            let measured = inner.audit.measurements.iter().any(|(of, tree)| {
+                *of == iter
+                    && compare(tree, &merged)
+                        .iter()
+                        .all(|changed| names::is_bookkeeping(&changed.path, iter))
+            });
+            assert!(
+                measured,
+                "I15: iteration {iter} is being merged at {head}, and no experiment ran on that \
+                 content"
+            );
+        }
+        let onto = inner.files(base).unwrap();
+        for metric in inner.metrics.iter().filter(|metric| metric.decides()) {
+            let name = &metric.name;
+            let Some(value) = inner.value_of(metric, &merged) else {
+                panic!("I15: iteration {iter} is being merged, and {name} has no value on it");
+            };
+            assert!(
+                metric.at_least.is_none_or(|least| value >= least)
+                    && metric.at_most.is_none_or(|most| value <= most),
+                "I15: iteration {iter} is being merged with {name} at {value}, outside its bounds"
+            );
+            let Some(before) = inner.value_of(metric, &onto).filter(|_| metric.ratchet) else {
+                continue;
+            };
+            let worse_by = match metric.direction {
+                Direction::Up => before - value,
+                Direction::Down => value - before,
+            };
+            assert!(
+                worse_by <= metric.tolerance,
+                "I15: iteration {iter} is being merged with {name} at {value}; it was {before} \
+                 on the commit it is merged onto, and may get worse by {}",
+                metric.tolerance
+            );
+        }
+
         // What the plan asked for is in what is merged. The plan in the
         // tree is the accepted one: the engine writes it back with the
         // report.
@@ -2006,19 +2150,23 @@ fn gate_error(error: PortError) -> GateError {
     }
 }
 
+/// The iteration whose working tree `workdir` is.
+fn iteration_of_dir(workdir: &Path) -> Result<u64, GateError> {
+    workdir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix('i'))
+        .and_then(|number| number.parse::<u64>().ok())
+        .ok_or_else(|| gate_error(PortError::new("the working directory is no iteration's")))
+}
+
 impl Runner for Sim {
     fn gates(&self, run: &GateRun<'_>, _cancel: &Cancel) -> Result<GateReport, GateError> {
         self.faults.point().map_err(gate_error)?;
         if self.faults.hiccup() {
             return Err(gate_error(PortError::new("the gates could not be started")));
         }
-        let iter = run
-            .workdir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix('i'))
-            .and_then(|number| number.parse::<u64>().ok())
-            .ok_or_else(|| gate_error(PortError::new("the working directory is no iteration's")))?;
+        let iter = iteration_of_dir(run.workdir)?;
         let Some(seen) = self.tree(iter) else {
             return Err(GateError::Workdir {
                 path: run.workdir.to_owned(),
@@ -2133,6 +2281,82 @@ impl Runner for Sim {
             verdict,
             failure,
             cancelled: false,
+            duration_ms,
+        })
+    }
+
+    fn experiments(
+        &self,
+        run: &ExperimentRun<'_>,
+        _cancel: &Cancel,
+    ) -> Result<ExperimentReport, GateError> {
+        self.faults.point().map_err(gate_error)?;
+        if self.faults.hiccup() {
+            return Err(gate_error(PortError::new(
+                "the experiments could not be started",
+            )));
+        }
+        let iter = iteration_of_dir(run.workdir)?;
+        let Some(seen) = self.tree(iter) else {
+            return Err(GateError::Workdir {
+                path: run.workdir.to_owned(),
+            });
+        };
+        let seen = tracked(&seen);
+        let run_number = {
+            let mut inner = self.inner.borrow_mut();
+            inner.gate_runs += 1;
+            inner.gate_runs
+        };
+
+        let mut trials = Vec::new();
+        for experiment in run.experiments {
+            let answer = reported(&experiment.name, &experiment.run, &seen);
+            for clause in experiment.run.split(';').map(str::trim) {
+                if let Some(("leave", path)) = clause.split_once(' ') {
+                    // Different every time, as what a gate leaves is.
+                    self.write_in_tree(iter, path, format!("run {run_number}\n").as_bytes())
+                        .map_err(gate_error)?;
+                }
+            }
+            for number in 1..=experiment.trials {
+                // The first trial that gives nothing ends its experiment.
+                let ran = number == 1 || answer.is_ok();
+                trials.push(TrialResult {
+                    experiment: experiment.name.clone(),
+                    trial: number,
+                    end: if ran { "exited" } else { "not_run" },
+                    exit_code: ran.then_some(i32::from(answer.is_err())),
+                    duration_ms: if ran { 3_000 } else { 0 },
+                    values: answer.clone().ok(),
+                    note: match (&answer, ran) {
+                        (Ok(_), _) => None,
+                        (Err(why), true) => Some(why.clone()),
+                        (Err(_), false) => Some(
+                            "trial 1 gave nothing, and the metrics need every trial".to_owned(),
+                        ),
+                    },
+                });
+            }
+        }
+        let duration_ms: u64 = trials.iter().map(|trial| trial.duration_ms).sum();
+        self.advance(Duration::from_millis(duration_ms));
+        self.inner
+            .borrow_mut()
+            .audit
+            .measurements
+            .push((iter, Rc::new(seen)));
+
+        self.faults.point().map_err(gate_error)?;
+        if self.faults.hiccup() {
+            return Err(gate_error(PortError::new(
+                "the result of the experiments was lost",
+            )));
+        }
+        Ok(ExperimentReport {
+            trials,
+            cancelled: false,
+            out_of_time: false,
             duration_ms,
         })
     }

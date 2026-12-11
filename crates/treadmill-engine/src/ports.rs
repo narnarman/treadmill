@@ -25,6 +25,7 @@ use treadmill_forge::Forge;
 use treadmill_git::Oid;
 use treadmill_proc::Cancel;
 
+use crate::experiments::{ExperimentReport, ExperimentRun};
 use crate::gates::{GateError, GateReport, GateRun};
 
 /// Something outside the engine did not work.
@@ -104,8 +105,9 @@ pub trait Host {
 
     /// Writes a file below the state directory, replacing what is there.
     /// These files are derived: reports and summaries for people and for
-    /// the next planner. Nothing the engine decides depends on one of them
-    /// having been written.
+    /// the next planner, and measurements kept so that a commit is not
+    /// measured twice. Nothing the engine decides depends on one of them
+    /// having been written: what is lost is written or measured again.
     ///
     /// # Errors
     ///
@@ -430,7 +432,7 @@ pub trait Workspace {
     fn drop_revert_branch(&self, iter: u64) -> Result<(), PortError>;
 }
 
-/// The programs the engine runs: gates and agents.
+/// The programs the engine runs: gates, experiments and agents.
 pub trait Runner {
     /// Runs gates in a working tree and judges the result.
     ///
@@ -438,6 +440,18 @@ pub trait Runner {
     ///
     /// Returns [`GateError`] when the gates could not be run at all.
     fn gates(&self, run: &GateRun<'_>, cancel: &Cancel) -> Result<GateReport, GateError>;
+
+    /// Runs experiments in a working tree and reads the numbers their
+    /// trials report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] when the experiments could not be run at all.
+    fn experiments(
+        &self,
+        run: &ExperimentRun<'_>,
+        cancel: &Cancel,
+    ) -> Result<ExperimentReport, GateError>;
 
     /// Calls an agent once.
     ///
