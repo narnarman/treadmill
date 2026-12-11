@@ -1,9 +1,10 @@
 //! Commands that need only the configuration file: `config check`,
-//! `gate list` and `gate run`.
+//! `gate list`, `gate run` and `experiment run`.
 //!
 //! None of them touches a campaign's state. They answer the questions an
 //! operator has before letting the engine loose: is my configuration what I
-//! think it is, and do the gates behave when the engine runs them?
+//! think it is, do the gates behave when the engine runs them, and do the
+//! experiments report the numbers the metrics ask for?
 
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -12,12 +13,14 @@ use std::time::Duration;
 
 use serde_json::json;
 use treadmill_core::{
-    AGENT_PHASES, Config, Dimension, ExecutorConfig, GateConfig, GateStatus, Limits, Phase, Scope,
-    Stage, Timestamp, UsageParser, Verdict, parse_duration, strip_control_sequences,
+    AGENT_PHASES, Config, Dimension, ExecutorConfig, ExperimentConfig, GateConfig, GateStatus,
+    Limits, Measured, MetricConfig, Phase, Scope, Stage, Timestamp, UsageParser, Verdict,
+    judge_metric, parse_duration, show_number, strip_control_sequences, summarize as put_together,
 };
+use treadmill_engine::experiments::{ExperimentReport, ExperimentRun, run_experiments};
 use treadmill_engine::gates::{GateReport, GateResult, GateRun, run_gates};
 
-use crate::cli::{GateRunArgs, StageArg};
+use crate::cli::{ExperimentRunArgs, GateRunArgs, StageArg};
 use crate::commands::Io;
 use crate::error::CliError;
 use crate::signals::cancel_on_termination;
@@ -96,6 +99,37 @@ fn describe_limits(limits: &Limits) -> String {
         })
         .collect();
     parts.join(", ")
+}
+
+fn describe_experiment(experiment: &ExperimentConfig) -> String {
+    format!(
+        "{}: {}, at most {} each, numbers from {}",
+        experiment.name,
+        if experiment.trials == 1 {
+            "1 trial".to_owned()
+        } else {
+            format!("{} trials", experiment.trials)
+        },
+        human_duration(experiment.timeout),
+        experiment.metrics_file
+    )
+}
+
+/// A metric with what the campaign asks of it. `trials` is the number of
+/// trials of its experiment.
+fn describe_metric(metric: &MetricConfig, trials: u32) -> String {
+    let mut text = format!("{}: ", metric.name);
+    if trials > 1 {
+        text.push_str(&format!(
+            "{} of {trials} trials, ",
+            metric.aggregate.as_str()
+        ));
+    }
+    text.push_str(&metric.rule());
+    if !metric.decides() {
+        text.push_str("; written down, decides nothing");
+    }
+    text
 }
 
 fn describe_gate(gate: &GateConfig) -> String {
@@ -187,6 +221,20 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
         },
     )?;
 
+    for (index, experiment) in config.experiments.iter().enumerate() {
+        let key = if index == 0 { "experiments" } else { "" };
+        row(key, describe_experiment(experiment))?;
+    }
+    for (index, metric) in config.metrics.iter().enumerate() {
+        let key = if index == 0 { "metrics" } else { "" };
+        let trials = config
+            .experiments
+            .iter()
+            .find(|experiment| experiment.name == metric.experiment())
+            .map_or(1, |experiment| experiment.trials);
+        row(key, describe_metric(metric, trials))?;
+    }
+
     let budget = &config.policy.budget;
     let scopes = [
         ("iteration".to_owned(), Scope::Iteration),
@@ -263,7 +311,10 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
     if !config.sandbox.env_allow.is_empty() {
         row(
             "environment",
-            format!("gates also see {}", config.sandbox.env_allow.join(", ")),
+            format!(
+                "gates and experiments also see {}",
+                config.sandbox.env_allow.join(", ")
+            ),
         )?;
     }
     if config.executors.is_empty() {
@@ -333,6 +384,15 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
         io.note(format_args!(
             "warning: no required gate is defined, so nothing can fail a change"
         ));
+    }
+    let measured = config.measured_experiments();
+    for experiment in &config.experiments {
+        if !measured.iter().any(|read| read.name == experiment.name) {
+            io.note(format_args!(
+                "warning: no metric reads the experiment {}, so a campaign does not run it",
+                experiment.name
+            ));
+        }
     }
     if budget.iteration.is_unlimited() && budget.daily.is_unlimited() && budget.total.is_unlimited()
     {
@@ -443,20 +503,43 @@ fn select(config: &Config, args: &GateRunArgs, path: &Path) -> Result<Vec<GateCo
         .collect())
 }
 
-/// A directory of our own for the output of one run.
-fn fresh_out_dir(now: Timestamp) -> Result<PathBuf, CliError> {
+/// A directory of our own for the output of one run of `what`.
+fn fresh_out_dir(what: &str, now: Timestamp) -> Result<PathBuf, CliError> {
     let dir = std::env::temp_dir().join(format!(
-        "treadmill-gates-{}-{}",
+        "treadmill-{what}-{}-{}",
         std::process::id(),
         now.as_micros()
     ));
     // Not recursive: the directory must not exist yet, so nobody can have
-    // put anything in our way. Owner-only: gate output may quote the tree.
+    // put anything in our way. Owner-only: the output may quote the tree.
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
         .map_err(CliError::io(format!("cannot create {}", dir.display())))?;
     Ok(dir)
+}
+
+/// The value of `--time-limit`, when it was given.
+fn time_limit_of(given: Option<&str>) -> Result<Option<Duration>, CliError> {
+    given
+        .map(|text| match parse_duration(text) {
+            Ok(limit) if limit.is_zero() => Err("must be longer than zero".to_owned()),
+            other => other,
+        })
+        .transpose()
+        .map_err(|message| CliError::Usage(format!("--time-limit: {message}")))
+}
+
+/// The tree a run looks at: the one that was named, or the directory of
+/// the configuration file.
+fn workdir_of(given: Option<&PathBuf>, config: &Path) -> PathBuf {
+    match given {
+        Some(dir) => dir.clone(),
+        None => match config.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+            _ => PathBuf::from("."),
+        },
+    }
 }
 
 /// `treadmill gate run`
@@ -469,26 +552,11 @@ pub(crate) fn gate_run(
     let config = load(path)?;
     let gates = select(&config, args, path)?;
 
-    let time_limit = args
-        .time_limit
-        .as_deref()
-        .map(|text| match parse_duration(text) {
-            Ok(limit) if limit.is_zero() => Err("must be longer than zero".to_owned()),
-            other => other,
-        })
-        .transpose()
-        .map_err(|message| CliError::Usage(format!("--time-limit: {message}")))?;
-
-    let workdir = match &args.workdir {
-        Some(dir) => dir.clone(),
-        None => match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
-            _ => PathBuf::from("."),
-        },
-    };
+    let time_limit = time_limit_of(args.time_limit.as_deref())?;
+    let workdir = workdir_of(args.workdir.as_ref(), path);
     let out_dir = match &args.out_dir {
         Some(dir) => dir.clone(),
-        None => fresh_out_dir(now)?,
+        None => fresh_out_dir("gates", now)?,
     };
 
     let cancel = cancel_on_termination()?;
@@ -512,12 +580,273 @@ pub(crate) fn gate_run(
     }
 
     if report.cancelled {
-        return Err(CliError::Interrupted);
+        return Err(CliError::Interrupted("gates"));
     }
     match &report.verdict {
         Verdict::Pass { .. } => Ok(()),
         Verdict::Fail { failed, not_run } => Err(CliError::GatesFailed(summarize(failed, not_run))),
     }
+}
+
+/// Picks the experiments to run, in the order of the configuration.
+fn select_experiments(
+    config: &Config,
+    names: &[String],
+    path: &Path,
+) -> Result<Vec<ExperimentConfig>, CliError> {
+    if config.experiments.is_empty() {
+        return Err(CliError::Usage(format!(
+            "{} defines no experiments; add an [[experiment]] table",
+            path.display()
+        )));
+    }
+    if names.is_empty() {
+        let selected = config.measured_experiments();
+        if selected.is_empty() {
+            return Err(CliError::Usage(format!(
+                "{} defines no metric, so a campaign would run no experiment; add a [[metric]] \
+                 table, or name the experiments to run",
+                path.display()
+            )));
+        }
+        return Ok(selected);
+    }
+    let known = |name: &String| {
+        config
+            .experiments
+            .iter()
+            .any(|experiment| experiment.name == *name)
+    };
+    if let Some(unknown) = names.iter().find(|name| !known(name)) {
+        let all: Vec<&str> = config
+            .experiments
+            .iter()
+            .map(|experiment| experiment.name.as_str())
+            .collect();
+        return Err(CliError::Usage(format!(
+            "there is no experiment named {unknown:?}; the experiments are: {}",
+            all.join(", ")
+        )));
+    }
+    Ok(config
+        .experiments
+        .iter()
+        .filter(|experiment| names.contains(&experiment.name))
+        .cloned()
+        .collect())
+}
+
+/// What is wrong with the value of a metric on the tree as it is, with
+/// nothing to compare it with: there is none, or it is outside the bounds
+/// the campaign set.
+fn metric_trouble(metric: &MetricConfig, measured: &Measured) -> Option<String> {
+    match measured.value {
+        None => Some("has no value".to_owned()),
+        Some(value) => judge_metric(metric, Some(value), None).map(|problem| problem.to_string()),
+    }
+}
+
+/// `treadmill experiment run`
+pub(crate) fn experiment_run(
+    args: &ExperimentRunArgs,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let path = &args.file.config;
+    let config = load(path)?;
+    let experiments = select_experiments(&config, &args.names, path)?;
+    let time_limit = time_limit_of(args.time_limit.as_deref())?;
+    let workdir = workdir_of(args.workdir.as_ref(), path);
+    let out_dir = match &args.out_dir {
+        Some(dir) => dir.clone(),
+        None => fresh_out_dir("experiments", now)?,
+    };
+
+    let cancel = cancel_on_termination()?;
+    let mut run = ExperimentRun::new(&experiments, &workdir, &out_dir);
+    run.env_allow = &config.sandbox.env_allow;
+    run.time_limit = time_limit;
+    let report = run_experiments(&run, &cancel)?;
+
+    // The metrics of the experiments that ran, and what each comes to.
+    let metrics: Vec<MetricConfig> = config
+        .metrics
+        .iter()
+        .filter(|metric| {
+            experiments
+                .iter()
+                .any(|experiment| experiment.name == metric.experiment())
+        })
+        .cloned()
+        .collect();
+    let measured = put_together(&metrics, &experiments, &report.by_experiment());
+    let troubles: Vec<Option<String>> = metrics
+        .iter()
+        .zip(&measured)
+        .map(|(metric, measured)| metric_trouble(metric, measured))
+        .collect();
+
+    if args.json {
+        let metrics: Vec<_> = metrics
+            .iter()
+            .zip(&measured)
+            .zip(&troubles)
+            .map(|((metric, measured), trouble)| {
+                json!({
+                    "name": metric.name,
+                    "value": measured.value,
+                    "note": measured.note,
+                    "rule": metric.rule(),
+                    "decides": metric.decides(),
+                    "problem": trouble,
+                })
+            })
+            .collect();
+        io.json(&json!({
+            "config": path,
+            "workdir": workdir,
+            "out_dir": out_dir,
+            "report": report,
+            "metrics": metrics,
+        }))?;
+    } else {
+        for line in render_experiments(&report, &metrics, &measured, &troubles, &out_dir) {
+            io.say(format_args!("{line}"))?;
+        }
+    }
+
+    if report.cancelled {
+        return Err(CliError::Interrupted("experiments"));
+    }
+    if report.out_of_time {
+        return Err(CliError::ExperimentsFailed(
+            "the time limit was reached before every trial had run".to_owned(),
+        ));
+    }
+    let mut wrong: Vec<String> = metrics
+        .iter()
+        .zip(&troubles)
+        .filter_map(|(metric, trouble)| Some(format!("{} {}", metric.name, trouble.as_ref()?)))
+        .collect();
+    // An experiment that was named and that no metric reads still has to
+    // work.
+    for experiment in &experiments {
+        let silent = report
+            .trials
+            .iter()
+            .any(|trial| trial.experiment == experiment.name && trial.values.is_none());
+        let read = metrics
+            .iter()
+            .any(|metric| metric.experiment() == experiment.name);
+        if silent && !read {
+            wrong.push(format!("the experiment {} gave nothing", experiment.name));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::ExperimentsFailed(wrong.join("; ")))
+    }
+}
+
+fn render_experiments(
+    report: &ExperimentReport,
+    metrics: &[MetricConfig],
+    measured: &[Measured],
+    troubles: &[Option<String>],
+    out_dir: &Path,
+) -> Vec<String> {
+    let width = report
+        .trials
+        .iter()
+        .map(|trial| trial.experiment.len())
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for trial in &report.trials {
+        let (word, detail) = match (&trial.values, trial.end) {
+            (Some(values), _) => (
+                "ok",
+                format!(
+                    "{}, {}",
+                    if values.len() == 1 {
+                        "1 number".to_owned()
+                    } else {
+                        format!("{} numbers", values.len())
+                    },
+                    seconds(trial.duration_ms)
+                ),
+            ),
+            (None, "not_run") => ("not run", trial.note.clone().unwrap_or_default()),
+            (None, _) => (
+                "NOTHING",
+                format!(
+                    "{}, {}",
+                    trial.note.as_deref().unwrap_or("it gave nothing"),
+                    seconds(trial.duration_ms)
+                ),
+            ),
+        };
+        lines.push(format!(
+            "{:<width$}  trial {:<3}  {word:<7}  {}",
+            trial.experiment,
+            trial.trial,
+            strip_control_sequences(&detail)
+        ));
+    }
+
+    // What a trial that gave nothing printed is the first place to look.
+    for trial in &report.trials {
+        if trial.values.is_some() || trial.end == "not_run" {
+            continue;
+        }
+        let file =
+            |stream: &str| out_dir.join(format!("{}.{}.{stream}", trial.experiment, trial.trial));
+        let (stream, tail) = ["stderr", "stdout"]
+            .into_iter()
+            .find_map(|stream| {
+                let tail = tail_of(&file(stream));
+                (!tail.is_empty()).then_some((stream, tail))
+            })
+            .unwrap_or(("stderr", String::new()));
+        lines.push(String::new());
+        let name = format!("{}, trial {}", trial.experiment, trial.trial);
+        if tail.is_empty() {
+            lines.push(format!("--- {name}: no output ---"));
+        } else {
+            lines.push(format!("--- {name}: the end of its {stream} ---"));
+            lines.extend(tail.lines().map(str::to_owned));
+        }
+    }
+
+    if !metrics.is_empty() {
+        lines.push(String::new());
+        let width = metrics
+            .iter()
+            .map(|metric| metric.name.len())
+            .max()
+            .unwrap_or(0);
+        for ((metric, measured), trouble) in metrics.iter().zip(measured).zip(troubles) {
+            let value = measured
+                .value
+                .map_or_else(|| "no value".to_owned(), show_number);
+            let mut text = format!("{:<width$}  {value:<10}  {}", metric.name, metric.rule());
+            if !metric.decides() {
+                text.push_str("; written down, decides nothing");
+            }
+            match (trouble, &measured.note) {
+                (Some(_), Some(note)) => text.push_str(&format!("  <- {note}")),
+                (Some(trouble), None) => text.push_str(&format!("  <- {trouble}")),
+                (None, _) => {}
+            }
+            lines.push(strip_control_sequences(&text));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(format!("took     {}", seconds(report.duration_ms)));
+    lines.push(format!("output   {}", out_dir.display()));
+    lines
 }
 
 fn summarize(failed: &[String], not_run: &[String]) -> String {

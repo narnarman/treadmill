@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use treadmill_core::Timestamp;
 
 mod hub;
@@ -67,6 +67,8 @@ struct Cast {
     loop_keys: &'static str,
     /// The `[merge]` table.
     merge: &'static str,
+    /// The `[[experiment]]` and `[[metric]]` tables.
+    measures: &'static str,
 }
 
 impl Cast {
@@ -80,6 +82,7 @@ impl Cast {
             builder_keys: "",
             loop_keys: "",
             merge: "[merge]\nmode = \"auto\"\n",
+            measures: "",
         }
     }
 
@@ -105,7 +108,8 @@ impl Cast {
              [phase.plan]\nexecutor = \"planner\"\n[phase.build]\nexecutor = \"builder\"\n\
              [phase.feedback]\nexecutor = \"reviewer\"\n\n\
              [[gate]]\nname = \"build\"\nrun = \"! grep -rq BROKEN src\"\n\n\
-             [[gate]]\nname = \"test\"\nrun = \"! grep -rq FAILS_TEST src\"\nstage = \"experiment\"\n",
+             [[gate]]\nname = \"test\"\nrun = \"! grep -rq FAILS_TEST src\"\nstage = \"experiment\"\n\
+             {}",
             self.loop_keys,
             self.merge,
             executor("planner", &self.plan, "1m", ""),
@@ -116,9 +120,31 @@ impl Cast {
                 self.builder_keys
             ),
             executor("reviewer", &self.feedback, "1m", ""),
+            self.measures,
         )
     }
 }
+
+/// What a campaign that measures adds to its configuration: an experiment
+/// that counts the lines of padding in the work, twice over, and a metric
+/// that lets that number rise by one from one merge to the next. The
+/// experiment leaves a file in the tree, as a benchmark would.
+const MEASURES: &str = r#"
+[[experiment]]
+name = "size"
+run = """
+echo "trial $TREADMILL_TRIAL of $TREADMILL_EXPERIMENT"
+printf '{"padding": %s}' "$(cat src/*.txt | grep -c PADDING)" > "$TREADMILL_OUT/metrics.json"
+touch measured-here
+"""
+trials = 2
+
+[[metric]]
+name = "size.padding"
+direction = "down"
+ratchet = true
+tolerance = 1
+"#;
 
 struct Run {
     code: i32,
@@ -1353,6 +1379,139 @@ fn a_campaign_chooses_what_becomes_of_a_change_of_dependencies() {
         "the campaign does not take a change like this: it changes what the project depends on: \
          src/task-000001.txt"
     );
+}
+
+/// The directories below the experiment phase's run directory that hold
+/// the output of one measurement each.
+fn measurement_dirs(bench: &Bench, iter: u64) -> Vec<String> {
+    bench
+        .run_files(iter, "experiment")
+        .into_iter()
+        .filter(|name| name.starts_with("metrics-"))
+        .collect()
+}
+
+#[test]
+fn a_campaign_that_measures_closes_work_that_measures_worse() {
+    let bench = Bench::new(&Cast {
+        measures: MEASURES,
+        ..Cast::builder("bloater")
+    });
+    let seed = bench.git(&bench.remote(), &["rev-parse", "main"]);
+
+    // One iteration and no more: were the change merged after all, a tick
+    // without a limit would go on merging for ever instead of failing here.
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["rejected"]);
+    let outcome = bench.outcome(1, "experiment");
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["reason"], "regression", "{outcome}");
+    assert_eq!(
+        outcome["detail"],
+        "size.padding is 3, worse than the 0 it was before by more than 1"
+    );
+
+    // The gates had nothing against the work. The numbers did.
+    let judged = bench.step(1, "experiment.gates");
+    assert_eq!(judged["verdict"], "pass", "{judged}");
+    assert_eq!(judged["base"], seed.as_str());
+    let metric = &judged["metrics"][0];
+    assert_eq!(metric["name"], "size.padding");
+    assert_eq!(
+        (&metric["value"], &metric["baseline"]),
+        (&json!(3.0), &json!(0.0))
+    );
+
+    // Both commits were measured, each in a directory of its own with
+    // what every trial printed and reported, and both are on record.
+    let head = judged["head"].as_str().unwrap();
+    let dirs = measurement_dirs(&bench, 1);
+    assert_eq!(dirs.len(), 2, "{dirs:?}");
+    for commit in [head, seed.as_str()] {
+        let dir = format!("experiment/metrics-{}", &commit[..12]);
+        assert_eq!(
+            bench.run_file(1, &format!("{dir}/size.2.stdout")),
+            "trial 2 of size\n"
+        );
+        let report: Value =
+            serde_json::from_str(&bench.run_file(1, &format!("{dir}/experiments.json"))).unwrap();
+        assert_eq!(report["trials"].as_array().unwrap().len(), 2, "{report}");
+        let record: Value = serde_json::from_slice(
+            &fs::read(bench.state().join(format!("metrics/{commit}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["commit"], commit);
+        assert_eq!(
+            record["metrics"][0]["value"],
+            if commit == head { 3.0 } else { 0.0 }
+        );
+    }
+
+    // The change is closed, and whoever looks at it finds the numbers.
+    let change = bench.change(1);
+    assert_eq!(change["state"], "closed", "{change}");
+    let comments = change["comments"].to_string();
+    assert!(
+        comments.contains(
+            "- [ ] `size.padding`: 3, was 0 (lower is better, may not rise by more than 1)"
+        ),
+        "{comments}"
+    );
+    assert!(bench.on_base("src/task-000001.txt").is_none());
+    assert!(bench.on_base("measured-here").is_none());
+
+    // The builder had been told what the campaign asks of the numbers.
+    let prompt = bench.run_file(1, "build/build.1.prompt.md");
+    assert!(
+        prompt.contains("- `size.padding`: lower is better, may not rise by more than 1."),
+        "{prompt}"
+    );
+    bench.assert_tidy(&["treadmill/i000001"], &[]);
+}
+
+#[test]
+fn a_campaign_that_measures_merges_good_work_and_measures_no_commit_twice() {
+    let bench = Bench::new(&Cast {
+        measures: MEASURES,
+        ..Cast::all("good")
+    });
+    bench.ok(&["tick", "--max-iterations", "3"]);
+    assert_eq!(bench.outcomes(), ["merged"; 3]);
+
+    // The first iteration measures its own commit and the one the campaign
+    // started from. After that, what a change would be merged onto is what
+    // the last merge left, and that was measured on its way in.
+    assert_eq!(measurement_dirs(&bench, 1).len(), 2);
+    assert_eq!(measurement_dirs(&bench, 2).len(), 1);
+    assert_eq!(measurement_dirs(&bench, 3).len(), 1);
+    for iter in 1..=3 {
+        let metric = &bench.step(iter, "experiment.gates")["metrics"][0];
+        assert_eq!(
+            (&metric["value"], &metric["baseline"]),
+            (&json!(0.0), &json!(0.0)),
+            "iteration {iter}"
+        );
+        assert!(metric["problem"].is_null(), "{metric}");
+    }
+
+    // The record of what is on the base branch says which commit the
+    // numbers were taken on: the one the experiment phase judged, before
+    // the report was added to it.
+    let base = bench.git(&bench.remote(), &["rev-parse", "main"]);
+    let record: Value = serde_json::from_slice(
+        &fs::read(bench.state().join(format!("metrics/{base}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["commit"], base.as_str());
+    assert_eq!(
+        record["measured_on"],
+        bench.step(3, "experiment.gates")["head"]
+    );
+    assert_eq!(record["metrics"][0]["value"], 0.0);
+
+    // What the experiment left in the tree is in no commit.
+    assert!(bench.on_base("measured-here").is_none());
+    bench.assert_tidy(&[], &[]);
 }
 
 #[test]
