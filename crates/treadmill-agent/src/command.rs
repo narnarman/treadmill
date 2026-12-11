@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use treadmill_core::{
@@ -220,6 +220,34 @@ impl CommandExecutor {
     }
 }
 
+/// Where `path` really is: symbolic links and `..` are resolved for the
+/// part of it that exists, and the part that does not exist yet is added
+/// as it was written.
+fn resolve_existing(path: &Path) -> io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match existing.canonicalize() {
+            Ok(resolved) => {
+                return Ok(missing
+                    .iter()
+                    .rev()
+                    .fold(resolved, |path, part| path.join(part)));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A name that is not a plain one (`..`) below a directory
+                // that is missing cannot be followed anywhere.
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(error);
+                };
+                missing.push(name.to_owned());
+                existing = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Executor for CommandExecutor {
     fn name(&self) -> &str {
         &self.config.name
@@ -262,7 +290,14 @@ impl Executor for CommandExecutor {
                 workdir.display()
             )));
         }
-        if out_dir.starts_with(&workdir) {
+        // Compared as the places they really are: a symbolic link or a
+        // `..` on the way must not lead the record into the tree unnoticed.
+        let real_workdir = workdir
+            .canonicalize()
+            .map_err(io_error("cannot resolve", &workdir))?;
+        let real_out_dir =
+            resolve_existing(&out_dir).map_err(io_error("cannot resolve", &out_dir))?;
+        if real_out_dir.starts_with(&real_workdir) {
             return Err(invalid(format!(
                 "the output directory {} is inside the working tree {}; the record of a call \
                  must not be part of the change the call makes",

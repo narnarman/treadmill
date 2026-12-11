@@ -324,6 +324,25 @@ fn a_request_that_makes_no_sense_is_refused_before_anything_runs() {
     invalid(&request, "inside the working tree");
     assert!(!inside.exists());
 
+    // The same place by another name: through a symbolic link, and by
+    // stepping out of a neighbour and back in.
+    let link = bench.dir.path().join("link-to-tree");
+    symlink(&bench.tree, &link).unwrap();
+    let through_link = link.join("logs");
+    request.out_dir = &through_link;
+    invalid(&request, "inside the working tree");
+    fs::create_dir(bench.dir.path().join("neighbour")).unwrap();
+    let around = bench
+        .dir
+        .path()
+        .join("neighbour")
+        .join("..")
+        .join("tree")
+        .join("logs");
+    request.out_dir = &around;
+    invalid(&request, "inside the working tree");
+    assert!(!bench.tree.join("logs").exists());
+
     let missing = bench.dir.path().join("no-such-tree");
     let mut request = bench.request("work");
     request.workdir = &missing;
