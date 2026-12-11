@@ -1,0 +1,1475 @@
+//! The campaign state, projected from the ledger.
+//!
+//! [`CampaignState::apply`] folds one event into the state and checks the
+//! transition rules while doing so. The engine applies an event to a copy of
+//! the state before writing it, so a ledger never contains an illegal
+//! transition, and replaying a ledger always succeeds.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::event::{Disposition, Event, HaltReason, IterationOutcome, PhaseOutcome};
+use crate::phase::Phase;
+use crate::time::Timestamp;
+
+/// Longest accepted step key, in bytes.
+pub const MAX_STEP_KEY_LEN: usize = 128;
+
+/// Everything the engine knows about a campaign.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CampaignState {
+    /// Set by the first event; `None` for an empty ledger.
+    pub campaign: Option<CampaignInfo>,
+    /// Whether the campaign may start new work.
+    pub status: CampaignStatus,
+    /// Number the next iteration will get.
+    pub next_iter: u64,
+    /// The open iteration, if any.
+    pub current: Option<IterationState>,
+    /// What the campaign is waiting for, if anything.
+    pub wait: Option<Wait>,
+    /// Failure streak used by the circuit breaker.
+    pub breaker: Breaker,
+    /// Counts of finished iterations by outcome.
+    pub totals: Totals,
+    /// Time of the last applied event.
+    pub last_event_at: Option<Timestamp>,
+}
+
+/// Identity of a campaign.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CampaignInfo {
+    /// Campaign name.
+    pub name: String,
+    /// The one-sentence task.
+    pub mission: String,
+    /// When the campaign was created.
+    pub created_at: Timestamp,
+}
+
+/// Whether the campaign may start new work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CampaignStatus {
+    /// New phases and iterations may start.
+    #[default]
+    Active,
+    /// An operator paused the campaign.
+    Paused {
+        /// The operator's reason.
+        reason: String,
+        /// When the pause began.
+        since: Timestamp,
+    },
+    /// The engine stopped the campaign.
+    Halted {
+        /// Why it stopped.
+        reason: HaltReason,
+        /// When the halt began.
+        since: Timestamp,
+    },
+}
+
+impl CampaignStatus {
+    /// The lowercase name of the status.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused { .. } => "paused",
+            Self::Halted { .. } => "halted",
+        }
+    }
+}
+
+/// A recorded wait.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Wait {
+    /// When the wait ends by itself; `None` waits for an external condition.
+    pub until: Option<Timestamp>,
+    /// What the campaign is waiting for.
+    pub reason: String,
+    /// When the wait began.
+    pub since: Timestamp,
+}
+
+/// Circuit breaker bookkeeping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Breaker {
+    /// Iterations in a row that ended as rejected or abandoned.
+    pub consecutive_failures: u32,
+    /// Set after a human resumes a breaker halt. While set, a single failure
+    /// trips the breaker again. Cleared by the next merge.
+    pub probation: bool,
+}
+
+/// Counts of finished iterations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Totals {
+    /// All finished iterations.
+    pub iterations: u64,
+    /// Iterations that ended as [`IterationOutcome::Merged`].
+    pub merged: u64,
+    /// Iterations that ended as [`IterationOutcome::Rejected`].
+    pub rejected: u64,
+    /// Iterations that ended as [`IterationOutcome::Abandoned`].
+    pub abandoned: u64,
+    /// Iterations that ended as [`IterationOutcome::Escalated`].
+    pub escalated: u64,
+}
+
+/// An iteration that has started and not yet finished.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IterationState {
+    /// Iteration number.
+    pub iter: u64,
+    /// When the iteration started.
+    pub started_at: Timestamp,
+    /// State of each phase, indexed by [`Phase::index`].
+    pub phases: [PhaseState; 4],
+    /// Side-effect steps recorded so far, by key.
+    pub steps: BTreeMap<String, StepState>,
+    /// What happened to the change, once feedback has decided.
+    pub disposition: Option<Disposition>,
+}
+
+impl IterationState {
+    fn new(iter: u64, started_at: Timestamp) -> Self {
+        Self {
+            iter,
+            started_at,
+            phases: [const { PhaseState::Pending }; 4],
+            steps: BTreeMap::new(),
+            disposition: None,
+        }
+    }
+
+    /// State of one phase.
+    #[must_use]
+    pub fn phase(&self, phase: Phase) -> &PhaseState {
+        &self.phases[phase.index()]
+    }
+
+    /// The phase that has a start record but no finish record, if any.
+    #[must_use]
+    pub fn running_phase(&self) -> Option<Phase> {
+        Phase::ALL
+            .into_iter()
+            .find(|phase| matches!(self.phase(*phase), PhaseState::Running { .. }))
+    }
+
+    /// The outcome this iteration should finish with, derived from its record.
+    ///
+    /// The change's disposition decides when there is one. Without one, an
+    /// iteration whose experiment failed is rejected (a change existed and was
+    /// not good enough) and anything else is abandoned (no acceptable change
+    /// was produced).
+    #[must_use]
+    pub fn derive_outcome(&self) -> IterationOutcome {
+        match self.disposition {
+            Some(Disposition::Merged) => IterationOutcome::Merged,
+            Some(Disposition::Escalated) => IterationOutcome::Escalated,
+            Some(Disposition::Closed) => IterationOutcome::Rejected,
+            None => match self.phase(Phase::Experiment) {
+                PhaseState::Finished {
+                    outcome: PhaseOutcome::Failed { .. },
+                    ..
+                } => IterationOutcome::Rejected,
+                _ => IterationOutcome::Abandoned,
+            },
+        }
+    }
+}
+
+/// State of one phase of the open iteration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PhaseState {
+    /// Not started.
+    Pending,
+    /// Started and not finished. If no engine holds the run lock, the attempt
+    /// is dead and the phase must be taken over.
+    Running {
+        /// Current attempt number, starting at 1.
+        attempt: u32,
+        /// When the first attempt started.
+        started_at: Timestamp,
+    },
+    /// Finished, passed or failed.
+    Finished {
+        /// How it ended.
+        outcome: PhaseOutcome,
+        /// How many attempts it took.
+        attempts: u32,
+    },
+    /// Skipped because an earlier phase did not pass.
+    Skipped {
+        /// Why it was skipped.
+        reason: String,
+    },
+}
+
+impl PhaseState {
+    /// Finished or skipped: nothing more will happen in this phase.
+    #[must_use]
+    pub const fn is_settled(&self) -> bool {
+        matches!(self, Self::Finished { .. } | Self::Skipped { .. })
+    }
+
+    /// Finished with [`PhaseOutcome::Passed`].
+    #[must_use]
+    pub const fn has_passed(&self) -> bool {
+        matches!(
+            self,
+            Self::Finished {
+                outcome: PhaseOutcome::Passed,
+                ..
+            }
+        )
+    }
+
+    /// Short name of the state.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running { .. } => "running",
+            Self::Finished {
+                outcome: PhaseOutcome::Passed,
+                ..
+            } => "passed",
+            Self::Finished {
+                outcome: PhaseOutcome::Failed { .. },
+                ..
+            } => "failed",
+            Self::Skipped { .. } => "skipped",
+        }
+    }
+}
+
+/// State of one side-effect step.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StepState {
+    /// The engine announced the step; its effect may or may not be in place.
+    Intent,
+    /// The effect is confirmed.
+    Done {
+        /// What the step produced.
+        result: Value,
+    },
+    /// The step failed and may be retried.
+    Failed {
+        /// What went wrong.
+        error: String,
+    },
+}
+
+/// An event does not follow from the current state.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TransitionError {
+    /// `campaign.created` appeared twice.
+    #[error("the campaign already exists")]
+    AlreadyCreated,
+    /// An event appeared before `campaign.created`.
+    #[error("the campaign has not been created")]
+    NotCreated,
+    /// The campaign status does not allow the event.
+    #[error("the campaign is {actual}, but {event} needs it to be {needed}")]
+    WrongStatus {
+        /// Kind of the offending event.
+        event: &'static str,
+        /// Current status.
+        actual: &'static str,
+        /// Status the event needs.
+        needed: &'static str,
+    },
+    /// An iteration started while another was open.
+    #[error("iteration {open} is still open")]
+    IterationOpen {
+        /// The open iteration.
+        open: u64,
+    },
+    /// An iteration started with the wrong number.
+    #[error("the next iteration is {expected}, not {given}")]
+    WrongIterationNumber {
+        /// The number the next iteration must have.
+        expected: u64,
+        /// The number in the event.
+        given: u64,
+    },
+    /// The event names an iteration that is not the open one.
+    #[error("{event} names iteration {given}, but {open}")]
+    NotTheOpenIteration {
+        /// Kind of the offending event.
+        event: &'static str,
+        /// Iteration named by the event.
+        given: u64,
+        /// Description of what is open instead.
+        open: String,
+    },
+    /// The phase is not in the state the event needs.
+    #[error("phase {phase} is {actual}, but {event} needs it to be {needed}")]
+    WrongPhaseState {
+        /// Kind of the offending event.
+        event: &'static str,
+        /// The phase.
+        phase: Phase,
+        /// Current state of the phase.
+        actual: &'static str,
+        /// State the event needs.
+        needed: &'static str,
+    },
+    /// A phase started before its predecessors allowed it.
+    #[error("phase {phase} cannot start while {blocker} is {blocker_state}")]
+    OutOfOrder {
+        /// The phase that tried to start.
+        phase: Phase,
+        /// The earlier phase that blocks it.
+        blocker: Phase,
+        /// State of the blocking phase.
+        blocker_state: &'static str,
+    },
+    /// The attempt number does not continue the sequence.
+    #[error("phase {phase} expects attempt {expected}, not {given}")]
+    WrongAttempt {
+        /// The phase.
+        phase: Phase,
+        /// The attempt number that would continue the sequence.
+        expected: u32,
+        /// The attempt number in the event.
+        given: u32,
+    },
+    /// A phase was skipped although nothing before it failed, or it is feedback.
+    #[error("phase {phase} cannot be skipped: {why}")]
+    CannotSkip {
+        /// The phase.
+        phase: Phase,
+        /// Which rule forbids it.
+        why: &'static str,
+    },
+    /// The iteration finished with unsettled phases.
+    #[error("iteration {iter} cannot finish while phase {phase} is {actual}")]
+    UnsettledPhase {
+        /// The iteration.
+        iter: u64,
+        /// The first phase that is not settled.
+        phase: Phase,
+        /// Its state.
+        actual: &'static str,
+    },
+    /// The step key is empty, too long, or has characters outside `[a-z0-9._-]`.
+    #[error("invalid step key {key:?}")]
+    InvalidStepKey {
+        /// The offending key.
+        key: String,
+    },
+    /// A step event arrived while no phase was running.
+    #[error("step {key:?} was recorded while no phase is running")]
+    StepOutsidePhase {
+        /// The step key.
+        key: String,
+    },
+    /// The step is not in the state the event needs.
+    #[error("step {key:?} is {actual}, but {event} needs it to be {needed}")]
+    WrongStepState {
+        /// Kind of the offending event.
+        event: &'static str,
+        /// The step key.
+        key: String,
+        /// Current state of the step.
+        actual: &'static str,
+        /// State the event needs.
+        needed: &'static str,
+    },
+    /// The change was disposed of twice.
+    #[error("the change of iteration {iter} was already disposed of")]
+    AlreadyDisposed {
+        /// The iteration.
+        iter: u64,
+    },
+    /// `wait.cleared` appeared without a wait.
+    #[error("there is no wait to clear")]
+    NoWait,
+}
+
+impl CampaignState {
+    /// The state of an empty ledger.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Folds one event into the state.
+    ///
+    /// `at` is the time the event was recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TransitionError`] when the event does not follow from the
+    /// current state. The state is left exactly as it was.
+    pub fn apply(&mut self, at: Timestamp, event: &Event) -> Result<(), TransitionError> {
+        // Every arm validates completely before it mutates, so a rejected
+        // event leaves no trace.
+        match event {
+            Event::CampaignCreated { name, mission } => {
+                if self.campaign.is_some() {
+                    return Err(TransitionError::AlreadyCreated);
+                }
+                self.campaign = Some(CampaignInfo {
+                    name: name.clone(),
+                    mission: mission.clone(),
+                    created_at: at,
+                });
+                self.status = CampaignStatus::Active;
+                self.next_iter = 1;
+            }
+            Event::LedgerRepaired { .. } | Event::LedgerRewound { .. } => {
+                // These say something about the journal file, not about the
+                // campaign. They are legal anywhere, including before creation.
+            }
+            _ if self.campaign.is_none() => return Err(TransitionError::NotCreated),
+
+            Event::CampaignPaused { reason } => {
+                self.require_active(event)?;
+                self.status = CampaignStatus::Paused {
+                    reason: reason.clone(),
+                    since: at,
+                };
+            }
+            Event::CampaignResumed {} => match &self.status {
+                CampaignStatus::Active => {
+                    return Err(TransitionError::WrongStatus {
+                        event: event.kind(),
+                        actual: "active",
+                        needed: "paused or halted",
+                    });
+                }
+                CampaignStatus::Paused { .. } => self.status = CampaignStatus::Active,
+                CampaignStatus::Halted { reason, .. } => {
+                    if matches!(reason, HaltReason::Breaker { .. }) {
+                        self.breaker = Breaker {
+                            consecutive_failures: 0,
+                            probation: true,
+                        };
+                    }
+                    self.status = CampaignStatus::Active;
+                }
+            },
+            Event::CampaignHalted { reason } => {
+                if let CampaignStatus::Halted { .. } = self.status {
+                    return Err(TransitionError::WrongStatus {
+                        event: event.kind(),
+                        actual: "halted",
+                        needed: "active or paused",
+                    });
+                }
+                self.status = CampaignStatus::Halted {
+                    reason: reason.clone(),
+                    since: at,
+                };
+            }
+
+            Event::IterationStarted { iter } => {
+                self.require_active(event)?;
+                if let Some(open) = &self.current {
+                    return Err(TransitionError::IterationOpen { open: open.iter });
+                }
+                if *iter != self.next_iter {
+                    return Err(TransitionError::WrongIterationNumber {
+                        expected: self.next_iter,
+                        given: *iter,
+                    });
+                }
+                self.current = Some(IterationState::new(*iter, at));
+            }
+
+            Event::PhaseStarted {
+                iter,
+                phase,
+                attempt,
+            } => {
+                self.require_active(event)?;
+                let iteration = self.open_iteration(event, *iter)?;
+                require_phase_state(event, *phase, iteration.phase(*phase), "pending", |state| {
+                    matches!(state, PhaseState::Pending)
+                })?;
+                check_predecessors(iteration, *phase)?;
+                if *attempt != 1 {
+                    return Err(TransitionError::WrongAttempt {
+                        phase: *phase,
+                        expected: 1,
+                        given: *attempt,
+                    });
+                }
+                self.set_phase(
+                    *phase,
+                    PhaseState::Running {
+                        attempt: 1,
+                        started_at: at,
+                    },
+                );
+            }
+            Event::PhaseResumed {
+                iter,
+                phase,
+                attempt,
+                ..
+            } => {
+                self.require_active(event)?;
+                let iteration = self.open_iteration(event, *iter)?;
+                let PhaseState::Running {
+                    attempt: previous,
+                    started_at,
+                } = iteration.phase(*phase)
+                else {
+                    return Err(wrong_phase_state(
+                        event,
+                        *phase,
+                        iteration.phase(*phase),
+                        "running",
+                    ));
+                };
+                let expected = previous.saturating_add(1);
+                if *attempt != expected {
+                    return Err(TransitionError::WrongAttempt {
+                        phase: *phase,
+                        expected,
+                        given: *attempt,
+                    });
+                }
+                let started_at = *started_at;
+                self.set_phase(
+                    *phase,
+                    PhaseState::Running {
+                        attempt: *attempt,
+                        started_at,
+                    },
+                );
+            }
+            Event::PhaseFinished {
+                iter,
+                phase,
+                outcome,
+            } => {
+                let iteration = self.open_iteration(event, *iter)?;
+                let PhaseState::Running { attempt, .. } = iteration.phase(*phase) else {
+                    return Err(wrong_phase_state(
+                        event,
+                        *phase,
+                        iteration.phase(*phase),
+                        "running",
+                    ));
+                };
+                let attempts = *attempt;
+                self.set_phase(
+                    *phase,
+                    PhaseState::Finished {
+                        outcome: outcome.clone(),
+                        attempts,
+                    },
+                );
+            }
+            Event::PhaseSkipped {
+                iter,
+                phase,
+                reason,
+            } => {
+                let iteration = self.open_iteration(event, *iter)?;
+                require_phase_state(event, *phase, iteration.phase(*phase), "pending", |state| {
+                    matches!(state, PhaseState::Pending)
+                })?;
+                if *phase == Phase::Feedback {
+                    return Err(TransitionError::CannotSkip {
+                        phase: *phase,
+                        why: "feedback always runs",
+                    });
+                }
+                let earlier = &iteration.phases[..phase.index()];
+                if let Some(position) = earlier.iter().position(|state| !state.is_settled()) {
+                    return Err(TransitionError::OutOfOrder {
+                        phase: *phase,
+                        blocker: Phase::ALL[position],
+                        blocker_state: earlier[position].name(),
+                    });
+                }
+                if earlier.iter().all(PhaseState::has_passed) {
+                    return Err(TransitionError::CannotSkip {
+                        phase: *phase,
+                        why: "no earlier phase failed or was skipped",
+                    });
+                }
+                self.set_phase(
+                    *phase,
+                    PhaseState::Skipped {
+                        reason: reason.clone(),
+                    },
+                );
+            }
+
+            Event::StepIntent { iter, key, .. } => {
+                let iteration = self.open_iteration(event, *iter)?;
+                check_step_key(iteration, key)?;
+                if let Some(StepState::Done { .. }) = iteration.steps.get(key) {
+                    return Err(TransitionError::WrongStepState {
+                        event: event.kind(),
+                        key: key.clone(),
+                        actual: "done",
+                        needed: "absent, intent or failed",
+                    });
+                }
+                self.set_step(key, StepState::Intent);
+            }
+            Event::StepDone { iter, key, result } => {
+                let iteration = self.open_iteration(event, *iter)?;
+                check_step_key(iteration, key)?;
+                require_step_intent(event, iteration, key)?;
+                self.set_step(
+                    key,
+                    StepState::Done {
+                        result: result.clone(),
+                    },
+                );
+            }
+            Event::StepFailed { iter, key, error } => {
+                let iteration = self.open_iteration(event, *iter)?;
+                check_step_key(iteration, key)?;
+                require_step_intent(event, iteration, key)?;
+                self.set_step(
+                    key,
+                    StepState::Failed {
+                        error: error.clone(),
+                    },
+                );
+            }
+
+            Event::ChangeDisposed { iter, disposition } => {
+                let iteration = self.open_iteration(event, *iter)?;
+                let feedback = iteration.phase(Phase::Feedback);
+                if !matches!(feedback, PhaseState::Running { .. }) {
+                    return Err(wrong_phase_state(
+                        event,
+                        Phase::Feedback,
+                        feedback,
+                        "running",
+                    ));
+                }
+                if iteration.disposition.is_some() {
+                    return Err(TransitionError::AlreadyDisposed { iter: *iter });
+                }
+                if let Some(iteration) = &mut self.current {
+                    iteration.disposition = Some(*disposition);
+                }
+            }
+            Event::IterationFinished { iter, outcome } => {
+                let iteration = self.open_iteration(event, *iter)?;
+                if let Some(position) = iteration
+                    .phases
+                    .iter()
+                    .position(|state| !state.is_settled())
+                {
+                    return Err(TransitionError::UnsettledPhase {
+                        iter: *iter,
+                        phase: Phase::ALL[position],
+                        actual: iteration.phases[position].name(),
+                    });
+                }
+                self.current = None;
+                self.next_iter = self.next_iter.saturating_add(1);
+                self.totals.iterations += 1;
+                match outcome {
+                    IterationOutcome::Merged => {
+                        self.totals.merged += 1;
+                        self.breaker = Breaker::default();
+                    }
+                    IterationOutcome::Rejected => {
+                        self.totals.rejected += 1;
+                        self.count_failure();
+                    }
+                    IterationOutcome::Abandoned => {
+                        self.totals.abandoned += 1;
+                        self.count_failure();
+                    }
+                    IterationOutcome::Escalated => self.totals.escalated += 1,
+                }
+            }
+
+            Event::WaitSet { until, reason } => {
+                self.wait = Some(Wait {
+                    until: *until,
+                    reason: reason.clone(),
+                    since: at,
+                });
+            }
+            Event::WaitCleared {} => {
+                if self.wait.is_none() {
+                    return Err(TransitionError::NoWait);
+                }
+                self.wait = None;
+            }
+        }
+        self.last_event_at = Some(at);
+        Ok(())
+    }
+
+    fn require_active(&self, event: &Event) -> Result<(), TransitionError> {
+        match self.status {
+            CampaignStatus::Active => Ok(()),
+            _ => Err(TransitionError::WrongStatus {
+                event: event.kind(),
+                actual: self.status.name(),
+                needed: "active",
+            }),
+        }
+    }
+
+    fn open_iteration(&self, event: &Event, iter: u64) -> Result<&IterationState, TransitionError> {
+        match &self.current {
+            Some(iteration) if iteration.iter == iter => Ok(iteration),
+            other => Err(TransitionError::NotTheOpenIteration {
+                event: event.kind(),
+                given: iter,
+                open: other.as_ref().map_or_else(
+                    || "no iteration is open".to_owned(),
+                    |iteration| format!("iteration {} is open", iteration.iter),
+                ),
+            }),
+        }
+    }
+
+    fn set_phase(&mut self, phase: Phase, state: PhaseState) {
+        if let Some(iteration) = &mut self.current {
+            iteration.phases[phase.index()] = state;
+        }
+    }
+
+    fn set_step(&mut self, key: &str, state: StepState) {
+        if let Some(iteration) = &mut self.current {
+            iteration.steps.insert(key.to_owned(), state);
+        }
+    }
+
+    fn count_failure(&mut self) {
+        self.breaker.consecutive_failures = self.breaker.consecutive_failures.saturating_add(1);
+    }
+}
+
+fn wrong_phase_state(
+    event: &Event,
+    phase: Phase,
+    actual: &PhaseState,
+    needed: &'static str,
+) -> TransitionError {
+    TransitionError::WrongPhaseState {
+        event: event.kind(),
+        phase,
+        actual: actual.name(),
+        needed,
+    }
+}
+
+fn require_phase_state(
+    event: &Event,
+    phase: Phase,
+    actual: &PhaseState,
+    needed: &'static str,
+    accept: impl FnOnce(&PhaseState) -> bool,
+) -> Result<(), TransitionError> {
+    if accept(actual) {
+        Ok(())
+    } else {
+        Err(wrong_phase_state(event, phase, actual, needed))
+    }
+}
+
+/// A work phase needs every earlier phase to have passed. Feedback only needs
+/// them settled, because it also runs after failures.
+fn check_predecessors(iteration: &IterationState, phase: Phase) -> Result<(), TransitionError> {
+    for earlier in &Phase::ALL[..phase.index()] {
+        let state = iteration.phase(*earlier);
+        let ready = if phase == Phase::Feedback {
+            state.is_settled()
+        } else {
+            state.has_passed()
+        };
+        if !ready {
+            return Err(TransitionError::OutOfOrder {
+                phase,
+                blocker: *earlier,
+                blocker_state: state.name(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_step_key(iteration: &IterationState, key: &str) -> Result<(), TransitionError> {
+    let well_formed = !key.is_empty()
+        && key.len() <= MAX_STEP_KEY_LEN
+        && key.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
+        });
+    if !well_formed {
+        return Err(TransitionError::InvalidStepKey {
+            key: key.to_owned(),
+        });
+    }
+    if iteration.running_phase().is_none() {
+        return Err(TransitionError::StepOutsidePhase {
+            key: key.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn require_step_intent(
+    event: &Event,
+    iteration: &IterationState,
+    key: &str,
+) -> Result<(), TransitionError> {
+    let actual = match iteration.steps.get(key) {
+        Some(StepState::Intent) => return Ok(()),
+        Some(StepState::Done { .. }) => "done",
+        Some(StepState::Failed { .. }) => "failed",
+        None => "absent",
+    };
+    Err(TransitionError::WrongStepState {
+        event: event.kind(),
+        key: key.to_owned(),
+        actual,
+        needed: "intent",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::event::FailureKind;
+
+    const T0: Timestamp = Timestamp::UNIX_EPOCH;
+
+    fn created() -> CampaignState {
+        let mut state = CampaignState::new();
+        state
+            .apply(
+                T0,
+                &Event::CampaignCreated {
+                    name: "demo".into(),
+                    mission: "build a thing".into(),
+                },
+            )
+            .unwrap();
+        state
+    }
+
+    fn apply_all(state: &mut CampaignState, events: &[Event]) {
+        for event in events {
+            state
+                .apply(T0, event)
+                .unwrap_or_else(|error| panic!("{event:?} was rejected: {error}"));
+        }
+    }
+
+    fn started(iter: u64, phase: Phase) -> Event {
+        Event::PhaseStarted {
+            iter,
+            phase,
+            attempt: 1,
+        }
+    }
+
+    fn passed(iter: u64, phase: Phase) -> Event {
+        Event::PhaseFinished {
+            iter,
+            phase,
+            outcome: PhaseOutcome::Passed,
+        }
+    }
+
+    fn failed(iter: u64, phase: Phase) -> Event {
+        Event::PhaseFinished {
+            iter,
+            phase,
+            outcome: PhaseOutcome::Failed {
+                reason: FailureKind::GateFailed,
+                detail: String::new(),
+            },
+        }
+    }
+
+    /// Runs one whole iteration that ends with the given disposition.
+    fn full_iteration(iter: u64, disposition: Disposition) -> Vec<Event> {
+        let mut events = vec![Event::IterationStarted { iter }];
+        for phase in Phase::ALL {
+            events.push(started(iter, phase));
+            if phase == Phase::Feedback {
+                events.push(Event::ChangeDisposed { iter, disposition });
+            }
+            events.push(passed(iter, phase));
+        }
+        let outcome = match disposition {
+            Disposition::Merged => IterationOutcome::Merged,
+            Disposition::Closed => IterationOutcome::Rejected,
+            Disposition::Escalated => IterationOutcome::Escalated,
+        };
+        events.push(Event::IterationFinished { iter, outcome });
+        events
+    }
+
+    #[test]
+    fn a_merged_iteration_walks_all_four_phases() {
+        let mut state = created();
+        apply_all(&mut state, &full_iteration(1, Disposition::Merged));
+        assert_eq!(state.current, None);
+        assert_eq!(state.next_iter, 2);
+        assert_eq!(state.totals.iterations, 1);
+        assert_eq!(state.totals.merged, 1);
+        assert_eq!(state.breaker, Breaker::default());
+    }
+
+    #[test]
+    fn nothing_happens_before_creation_except_repair() {
+        let mut state = CampaignState::new();
+        assert_eq!(
+            state.apply(T0, &Event::IterationStarted { iter: 1 }),
+            Err(TransitionError::NotCreated)
+        );
+        state
+            .apply(T0, &Event::LedgerRepaired { dropped_bytes: 3 })
+            .unwrap();
+        state
+            .apply(
+                T0,
+                &Event::LedgerRewound {
+                    known_seq: 5,
+                    known_hash: "00".repeat(32),
+                    head_seq: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.campaign, None);
+        let mut state = created();
+        assert_eq!(
+            state.apply(
+                T0,
+                &Event::CampaignCreated {
+                    name: "again".into(),
+                    mission: String::new(),
+                }
+            ),
+            Err(TransitionError::AlreadyCreated)
+        );
+    }
+
+    #[test]
+    fn phases_cannot_start_out_of_order() {
+        let mut state = created();
+        apply_all(&mut state, &[Event::IterationStarted { iter: 1 }]);
+        assert!(matches!(
+            state.apply(T0, &started(1, Phase::Build)),
+            Err(TransitionError::OutOfOrder {
+                phase: Phase::Build,
+                blocker: Phase::Plan,
+                blocker_state: "pending",
+            })
+        ));
+        apply_all(&mut state, &[started(1, Phase::Plan)]);
+        assert!(matches!(
+            state.apply(T0, &started(1, Phase::Build)),
+            Err(TransitionError::OutOfOrder {
+                blocker_state: "running",
+                ..
+            })
+        ));
+        // A phase cannot start twice either.
+        assert!(matches!(
+            state.apply(T0, &started(1, Phase::Plan)),
+            Err(TransitionError::WrongPhaseState { .. })
+        ));
+    }
+
+    #[test]
+    fn a_failed_phase_blocks_work_phases_but_not_feedback() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[
+                Event::IterationStarted { iter: 1 },
+                started(1, Phase::Plan),
+                passed(1, Phase::Plan),
+                started(1, Phase::Build),
+                failed(1, Phase::Build),
+            ],
+        );
+        assert!(matches!(
+            state.apply(T0, &started(1, Phase::Experiment)),
+            Err(TransitionError::OutOfOrder {
+                blocker: Phase::Build,
+                blocker_state: "failed",
+                ..
+            })
+        ));
+        // Feedback must wait until the experiment is settled, here by a skip.
+        assert!(matches!(
+            state.apply(T0, &started(1, Phase::Feedback)),
+            Err(TransitionError::OutOfOrder {
+                blocker: Phase::Experiment,
+                ..
+            })
+        ));
+        apply_all(
+            &mut state,
+            &[
+                Event::PhaseSkipped {
+                    iter: 1,
+                    phase: Phase::Experiment,
+                    reason: "build failed".into(),
+                },
+                started(1, Phase::Feedback),
+                passed(1, Phase::Feedback),
+                Event::IterationFinished {
+                    iter: 1,
+                    outcome: IterationOutcome::Abandoned,
+                },
+            ],
+        );
+        assert_eq!(state.totals.abandoned, 1);
+        assert_eq!(state.breaker.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn skipping_needs_an_earlier_failure_and_never_applies_to_feedback() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[
+                Event::IterationStarted { iter: 1 },
+                started(1, Phase::Plan),
+                passed(1, Phase::Plan),
+            ],
+        );
+        let skip = |phase| Event::PhaseSkipped {
+            iter: 1,
+            phase,
+            reason: "because".into(),
+        };
+        assert!(matches!(
+            state.apply(T0, &skip(Phase::Build)),
+            Err(TransitionError::CannotSkip { .. })
+        ));
+        assert!(matches!(
+            state.apply(T0, &skip(Phase::Experiment)),
+            Err(TransitionError::OutOfOrder { .. })
+        ));
+        apply_all(
+            &mut state,
+            &[
+                started(1, Phase::Build),
+                failed(1, Phase::Build),
+                skip(Phase::Experiment),
+            ],
+        );
+        assert!(matches!(
+            state.apply(T0, &skip(Phase::Feedback)),
+            Err(TransitionError::CannotSkip {
+                why: "feedback always runs",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn resume_continues_the_attempt_sequence() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+        );
+        let resume = |attempt| Event::PhaseResumed {
+            iter: 1,
+            phase: Phase::Plan,
+            attempt,
+            cause: "crash".into(),
+        };
+        assert!(matches!(
+            state.apply(T0, &resume(3)),
+            Err(TransitionError::WrongAttempt {
+                expected: 2,
+                given: 3,
+                ..
+            })
+        ));
+        apply_all(&mut state, &[resume(2), resume(3), passed(1, Phase::Plan)]);
+        assert_eq!(
+            state.current.as_ref().unwrap().phase(Phase::Plan),
+            &PhaseState::Finished {
+                outcome: PhaseOutcome::Passed,
+                attempts: 3,
+            }
+        );
+        // A finished phase cannot be resumed.
+        assert!(matches!(
+            state.apply(T0, &resume(4)),
+            Err(TransitionError::WrongPhaseState { .. })
+        ));
+    }
+
+    #[test]
+    fn paused_and_halted_campaigns_start_nothing() {
+        let pause = Event::CampaignPaused {
+            reason: "maintenance".into(),
+        };
+        let halt = Event::CampaignHalted {
+            reason: HaltReason::Operator {
+                note: "stop".into(),
+            },
+        };
+        for stop in [pause, halt] {
+            let mut state = created();
+            apply_all(
+                &mut state,
+                &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+            );
+            apply_all(&mut state, std::slice::from_ref(&stop));
+            // The running phase may still record its end...
+            apply_all(&mut state, &[passed(1, Phase::Plan)]);
+            // ...but nothing new starts.
+            assert!(matches!(
+                state.apply(T0, &started(1, Phase::Build)),
+                Err(TransitionError::WrongStatus { .. })
+            ));
+            apply_all(&mut state, &[Event::CampaignResumed {}]);
+            apply_all(&mut state, &[started(1, Phase::Build)]);
+        }
+
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::CampaignPaused {
+                reason: String::new(),
+            }],
+        );
+        assert!(matches!(
+            state.apply(T0, &Event::IterationStarted { iter: 1 }),
+            Err(TransitionError::WrongStatus { .. })
+        ));
+        assert!(matches!(
+            state.apply(
+                T0,
+                &Event::CampaignPaused {
+                    reason: String::new()
+                }
+            ),
+            Err(TransitionError::WrongStatus { .. })
+        ));
+    }
+
+    #[test]
+    fn resuming_an_active_campaign_is_an_error() {
+        let mut state = created();
+        assert!(matches!(
+            state.apply(T0, &Event::CampaignResumed {}),
+            Err(TransitionError::WrongStatus { .. })
+        ));
+    }
+
+    #[test]
+    fn iteration_numbers_are_contiguous_and_exclusive() {
+        let mut state = created();
+        assert_eq!(
+            state.apply(T0, &Event::IterationStarted { iter: 2 }),
+            Err(TransitionError::WrongIterationNumber {
+                expected: 1,
+                given: 2,
+            })
+        );
+        apply_all(&mut state, &[Event::IterationStarted { iter: 1 }]);
+        assert_eq!(
+            state.apply(T0, &Event::IterationStarted { iter: 2 }),
+            Err(TransitionError::IterationOpen { open: 1 })
+        );
+        assert!(matches!(
+            state.apply(T0, &started(2, Phase::Plan)),
+            Err(TransitionError::NotTheOpenIteration { given: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn an_iteration_cannot_finish_with_unsettled_phases() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+        );
+        assert_eq!(
+            state.apply(
+                T0,
+                &Event::IterationFinished {
+                    iter: 1,
+                    outcome: IterationOutcome::Abandoned,
+                }
+            ),
+            Err(TransitionError::UnsettledPhase {
+                iter: 1,
+                phase: Phase::Plan,
+                actual: "running",
+            })
+        );
+    }
+
+    #[test]
+    fn steps_follow_intent_then_done_or_failed() {
+        let mut state = created();
+        apply_all(&mut state, &[Event::IterationStarted { iter: 1 }]);
+        let intent = |key: &str| Event::StepIntent {
+            iter: 1,
+            key: key.into(),
+            detail: Value::Null,
+        };
+        let done = |key: &str| Event::StepDone {
+            iter: 1,
+            key: key.into(),
+            result: json!({"ok": true}),
+        };
+        let step_failed = |key: &str| Event::StepFailed {
+            iter: 1,
+            key: key.into(),
+            error: "nope".into(),
+        };
+
+        assert!(matches!(
+            state.apply(T0, &intent("plan.x")),
+            Err(TransitionError::StepOutsidePhase { .. })
+        ));
+        apply_all(&mut state, &[started(1, Phase::Plan)]);
+        for bad in [
+            "",
+            "Has.Upper",
+            "has space",
+            &"x".repeat(MAX_STEP_KEY_LEN + 1),
+        ] {
+            assert!(matches!(
+                state.apply(T0, &intent(bad)),
+                Err(TransitionError::InvalidStepKey { .. })
+            ));
+        }
+        assert!(matches!(
+            state.apply(T0, &done("plan.x")),
+            Err(TransitionError::WrongStepState {
+                actual: "absent",
+                ..
+            })
+        ));
+        // Intent may repeat (a takeover announces the step again), a failed
+        // step may be retried, and a done step is final.
+        apply_all(
+            &mut state,
+            &[
+                intent("plan.x"),
+                intent("plan.x"),
+                step_failed("plan.x"),
+                intent("plan.x"),
+                done("plan.x"),
+            ],
+        );
+        assert!(matches!(
+            state.apply(T0, &intent("plan.x")),
+            Err(TransitionError::WrongStepState { actual: "done", .. })
+        ));
+        assert!(matches!(
+            state.apply(T0, &done("plan.x")),
+            Err(TransitionError::WrongStepState { actual: "done", .. })
+        ));
+    }
+
+    #[test]
+    fn disposition_is_recorded_once_and_only_during_feedback() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+        );
+        let dispose = Event::ChangeDisposed {
+            iter: 1,
+            disposition: Disposition::Merged,
+        };
+        assert!(matches!(
+            state.apply(T0, &dispose),
+            Err(TransitionError::WrongPhaseState {
+                phase: Phase::Feedback,
+                ..
+            })
+        ));
+        apply_all(
+            &mut state,
+            &[
+                failed(1, Phase::Plan),
+                Event::PhaseSkipped {
+                    iter: 1,
+                    phase: Phase::Build,
+                    reason: "plan failed".into(),
+                },
+                Event::PhaseSkipped {
+                    iter: 1,
+                    phase: Phase::Experiment,
+                    reason: "plan failed".into(),
+                },
+                started(1, Phase::Feedback),
+                dispose.clone(),
+            ],
+        );
+        assert_eq!(
+            state.apply(T0, &dispose),
+            Err(TransitionError::AlreadyDisposed { iter: 1 })
+        );
+    }
+
+    #[test]
+    fn outcome_is_derived_from_the_record() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[
+                Event::IterationStarted { iter: 1 },
+                started(1, Phase::Plan),
+                passed(1, Phase::Plan),
+                started(1, Phase::Build),
+                passed(1, Phase::Build),
+                started(1, Phase::Experiment),
+            ],
+        );
+        let outcome = |state: &CampaignState| state.current.as_ref().unwrap().derive_outcome();
+        assert_eq!(outcome(&state), IterationOutcome::Abandoned);
+        apply_all(&mut state, &[failed(1, Phase::Experiment)]);
+        assert_eq!(outcome(&state), IterationOutcome::Rejected);
+        apply_all(&mut state, &[started(1, Phase::Feedback)]);
+        for (disposition, expected) in [
+            (Disposition::Merged, IterationOutcome::Merged),
+            (Disposition::Closed, IterationOutcome::Rejected),
+            (Disposition::Escalated, IterationOutcome::Escalated),
+        ] {
+            let mut state = state.clone();
+            apply_all(
+                &mut state,
+                &[Event::ChangeDisposed {
+                    iter: 1,
+                    disposition,
+                }],
+            );
+            assert_eq!(outcome(&state), expected);
+        }
+    }
+
+    #[test]
+    fn the_breaker_counts_failures_and_resets_on_merge() {
+        let mut state = created();
+        apply_all(&mut state, &full_iteration(1, Disposition::Closed));
+        apply_all(&mut state, &full_iteration(2, Disposition::Escalated));
+        assert_eq!(
+            state.breaker.consecutive_failures, 1,
+            "escalation is neutral"
+        );
+        apply_all(&mut state, &full_iteration(3, Disposition::Closed));
+        assert_eq!(state.breaker.consecutive_failures, 2);
+        apply_all(&mut state, &full_iteration(4, Disposition::Merged));
+        assert_eq!(state.breaker, Breaker::default());
+    }
+
+    #[test]
+    fn resuming_a_breaker_halt_starts_probation() {
+        let mut state = created();
+        apply_all(&mut state, &full_iteration(1, Disposition::Closed));
+        apply_all(
+            &mut state,
+            &[
+                Event::CampaignHalted {
+                    reason: HaltReason::Breaker {
+                        consecutive_failures: 1,
+                    },
+                },
+                Event::CampaignResumed {},
+            ],
+        );
+        assert_eq!(
+            state.breaker,
+            Breaker {
+                consecutive_failures: 0,
+                probation: true,
+            }
+        );
+        apply_all(&mut state, &full_iteration(2, Disposition::Merged));
+        assert!(!state.breaker.probation);
+
+        // An operator halt does not touch the breaker.
+        apply_all(&mut state, &full_iteration(3, Disposition::Closed));
+        apply_all(
+            &mut state,
+            &[
+                Event::CampaignHalted {
+                    reason: HaltReason::Operator {
+                        note: String::new(),
+                    },
+                },
+                Event::CampaignResumed {},
+            ],
+        );
+        assert_eq!(
+            state.breaker,
+            Breaker {
+                consecutive_failures: 1,
+                probation: false,
+            }
+        );
+    }
+
+    #[test]
+    fn waits_are_set_replaced_and_cleared() {
+        let mut state = created();
+        assert_eq!(
+            state.apply(T0, &Event::WaitCleared {}),
+            Err(TransitionError::NoWait)
+        );
+        let later = Timestamp::from_micros(60_000_000).unwrap();
+        apply_all(
+            &mut state,
+            &[
+                Event::WaitSet {
+                    until: None,
+                    reason: "ci".into(),
+                },
+                Event::WaitSet {
+                    until: Some(later),
+                    reason: "rate_limit".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            state.wait,
+            Some(Wait {
+                until: Some(later),
+                reason: "rate_limit".into(),
+                since: T0,
+            })
+        );
+        apply_all(&mut state, &[Event::WaitCleared {}]);
+        assert_eq!(state.wait, None);
+    }
+
+    #[test]
+    fn the_state_serializes_for_status_output() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+        );
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["status"]["state"], "active");
+        assert_eq!(json["current"]["phases"][0]["state"], "running");
+        assert_eq!(json["current"]["phases"][1]["state"], "pending");
+        assert_eq!(json["next_iter"], 1);
+    }
+}
