@@ -2707,6 +2707,9 @@ fn a_campaign_that_lost_its_state_directory_goes_on_from_the_copy_of_its_journal
         restore.stdout
     );
     assert_eq!(restore.stderr, "");
+    // The request that held the campaign while it was being restored is
+    // gone with the restore.
+    assert!(!bench.state().join("control/request.json").exists());
 
     // The journal is the one that was lost, and two records say what was
     // done with it. The copy has them already.
@@ -2789,7 +2792,10 @@ fn a_journal_is_restored_only_into_an_empty_place_and_only_from_a_copy_of_the_ca
 
     let elsewhere = bench.path("elsewhere");
     let there = [(STATE_DIR, elsewhere.to_str().unwrap())];
-    let nothing_is_there = || !elsewhere.join("ledger").exists();
+    // Neither a journal nor the request that holds a campaign until its
+    // restore has paused it.
+    let nothing_is_there =
+        || !elsewhere.join("ledger").exists() && !elsewhere.join("control/request.json").exists();
 
     // A branch that cannot be one of copies.
     for branch in ["main", "treadmill/i000001", "backup"] {
@@ -2847,6 +2853,59 @@ fn a_journal_is_restored_only_into_an_empty_place_and_only_from_a_copy_of_the_ca
     assert_eq!(run.code, OK, "{}", run.stderr);
     let run = bench.run_with(&there, &["ledger", "restore", "--repo", repo]);
     assert_eq!(run.code, NOT_ALLOWED, "{}", run.stderr);
+}
+
+#[test]
+fn a_restore_that_is_cut_short_leaves_a_campaign_that_starts_nothing_by_itself() {
+    if !can_die() {
+        return;
+    }
+    let bench = Bench::new(&mirrored_cast());
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    let remote = bench.remote();
+    let repo = remote.to_str().unwrap();
+    lose_the_state(&bench);
+
+    // The restore puts the journal in place, writes down where it came
+    // from, and is gone before it has paused the campaign. The campaign in
+    // that journal is active: the engine that wrote the copy was at work.
+    let died = bench.run_with(
+        &[(treadmill_failpoint::VARIABLE, "ledger.record@1")],
+        &["ledger", "restore", "--repo", repo],
+    );
+    assert_eq!(died.code, DIED, "{}\n{}", died.stdout, died.stderr);
+    let records = bench.records();
+    assert_eq!(records.last().unwrap()["kind"], "ledger.restored");
+    assert!(bench.events("campaign.paused").is_empty());
+
+    // The timer of this machine ticks. Nothing starts before a person has
+    // said that the engine that wrote the copy is gone.
+    let tick = bench.ok(&["tick", "--max-iterations", "1"]);
+    assert!(tick.stdout.contains("paused"), "{}", tick.stdout);
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert_eq!(bench.remote_branches(), ["main", MIRROR]);
+    let status = bench.status();
+    assert_eq!(status["state"]["status"]["state"], "paused");
+    assert!(
+        status["state"]["status"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("restored from the copy of the journal"),
+        "{status}"
+    );
+    assert!(status["state"]["current"].is_null());
+    // The pause is on record, and the next tick finds it there.
+    assert_eq!(bench.events("campaign.paused").len(), 1);
+    let tick = bench.ok(&["tick", "--max-iterations", "1"]);
+    assert!(tick.stdout.contains("paused"), "{}", tick.stdout);
+    assert_eq!(bench.outcomes(), ["merged"]);
+
+    // The person says so, and the campaign goes on, the copy with it.
+    bench.ok(&["resume"]);
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged", "merged"]);
+    assert_eq!(records_on(&bench, MIRROR), bench.records());
+    bench.ok(&["ledger", "verify"]);
 }
 
 #[test]

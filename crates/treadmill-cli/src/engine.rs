@@ -1,6 +1,6 @@
 //! The commands that set the engine to work: `attach`, `tick`, `doctor`.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -716,12 +716,42 @@ pub(crate) fn restore(
         &ledger_dir,
         root.join(SCRATCH_DIR),
     );
+    // The journal that is read back is, as a rule, that of an active
+    // campaign: the engine that wrote the copy was at work. Between the
+    // moment it is in place and the record of the pause this command can
+    // die, or lose the terminal it writes to, and a tick of this machine's
+    // timer would find a campaign to work on. So the pause is asked for
+    // before the journal is put in place, the way a busy engine is asked:
+    // a tick honours a request before it does anything else.
+    let hold = StopRequest {
+        action: StopAction::Pause,
+        reason: RESTORED_PAUSE.to_owned(),
+    };
+    let held = Cell::new(false);
     let restored = mirror
         .on(branch, &[])
-        .restore(|staged| acceptable(staged, expected))
-        .map_err(|error| match error {
-            MirrorError::Occupied(_) => occupied(),
-            other => restore_error(&other),
+        .restore(|staged| {
+            acceptable(staged, expected)?;
+            control::write_request(root, &hold, now).map_err(|error| {
+                format!(
+                    "the request that holds the campaign until it is paused could not be left \
+                     in {}: {error}",
+                    control::request_path(root).display()
+                )
+            })?;
+            held.set(true);
+            Ok(())
+        })
+        .map_err(|error| {
+            // Nothing was put in place, so there is nothing to hold. A
+            // request this command did not leave is not its to remove.
+            if held.get() {
+                let _ = control::clear_request(root);
+            }
+            match error {
+                MirrorError::Occupied(_) => occupied(),
+                other => restore_error(&other),
+            }
         })?;
     // The campaign is opened as every command opens it, lock and all.
     drop(lock);
@@ -780,6 +810,13 @@ pub(crate) fn restore(
             },
         )?;
     }
+    // The campaign is at rest on record now, so the request has done what
+    // it was left for. A tick that got in first has honoured and removed
+    // it already.
+    control::clear_request(root).map_err(CliError::io(format!(
+        "cannot remove {}",
+        control::request_path(root).display()
+    )))?;
 
     // The copy moves on with the records just made. An engine that still
     // works from the old state directory finds a copy that is not its
