@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -280,6 +280,105 @@ fn the_file_can_be_asked_for_below_the_trials_directory_and_nowhere_else() {
         only(&report).note.as_deref(),
         Some("the file results/numbers.json is not an ordinary file in the trial's directory")
     );
+}
+
+/// `path` as someone standing in the directory the tests run in would write
+/// it: up to what the two have in common, and down from there.
+fn seen_from_here(path: &Path) -> PathBuf {
+    let here = std::env::current_dir().unwrap();
+    let shared = here
+        .components()
+        .zip(path.components())
+        .take_while(|(ours, theirs)| ours == theirs)
+        .count();
+    let mut relative = PathBuf::new();
+    for _ in here.components().skip(shared) {
+        relative.push("..");
+    }
+    for part in path.components().skip(shared) {
+        relative.push(part);
+    }
+    relative
+}
+
+#[test]
+fn a_directory_that_was_replaced_by_a_link_is_not_the_trials_own() {
+    let dirs = Dirs::new();
+    // Numbers that were lying about before any trial ran, laid out the way
+    // the engine lays out its own directories.
+    let planted = dirs.work.path().join("planted");
+    fs::create_dir_all(planted.join("1")).unwrap();
+    fs::write(planted.join("1/metrics.json"), "{\"rate\": 1}").unwrap();
+    let nothing = |run: &str| {
+        let report = dirs.go(&[experiment("play", run, 1)]);
+        let trial = only(&report);
+        assert_eq!(trial.values, None, "{run}");
+        assert_eq!(
+            trial.note.as_deref(),
+            Some("the file metrics.json is not an ordinary file in the trial's directory"),
+            "{run}"
+        );
+    };
+
+    // The trial's directory itself, swapped for a link to one that holds a
+    // file already.
+    nothing("rmdir \"$TREADMILL_OUT\" && ln -s \"$PWD/planted/1\" \"$TREADMILL_OUT\"");
+    // The run after it gets a directory of its own again, and the link is
+    // gone without anything it pointed at having been touched.
+    let report = dirs.go(&[experiment("play", &reports("{\"rate\": 0.5}"), 1)]);
+    assert_eq!(only(&report).values, Some(numbers(&[("rate", 0.5)])));
+    assert!(
+        fs::symlink_metadata(dirs.out.path().join("play/1"))
+            .unwrap()
+            .is_dir()
+    );
+    assert_eq!(text(&planted.join("1/metrics.json")), "{\"rate\": 1}");
+
+    // The directory above it, the experiment's, swapped the same way.
+    nothing(
+        "above=$(dirname \"$TREADMILL_OUT\"); \
+         rmdir \"$TREADMILL_OUT\" \"$above\" && ln -s \"$PWD/planted\" \"$above\"",
+    );
+    let report = dirs.go(&[experiment("play", &reports("{\"rate\": 0.5}"), 1)]);
+    assert_eq!(only(&report).values, Some(numbers(&[("rate", 0.5)])));
+    assert!(
+        fs::symlink_metadata(dirs.out.path().join("play"))
+            .unwrap()
+            .is_dir()
+    );
+    assert_eq!(text(&planted.join("1/metrics.json")), "{\"rate\": 1}");
+}
+
+#[test]
+fn an_output_directory_named_from_where_the_caller_stands_is_found_by_the_trial() {
+    // The tree and the output are in different places, and the output is
+    // named relative to this process's directory, not to the tree.
+    let work = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let named = seen_from_here(out.path());
+    assert!(named.is_relative(), "{named:?}");
+    assert!(named.is_dir(), "{named:?}");
+
+    let experiments = [experiment(
+        "play",
+        "printf '%s' \"$TREADMILL_OUT\" > \"$TREADMILL_OUT/where\"; \
+         printf '{\"rate\": 0.5}' > \"$TREADMILL_OUT/metrics.json\"",
+        1,
+    )];
+    let mut run = ExperimentRun::new(&experiments, work.path(), &named);
+    run.term_grace = Duration::from_secs(2);
+    let report = run_experiments(&run, &Cancel::new()).unwrap();
+
+    assert_eq!(
+        only(&report).values,
+        Some(numbers(&[("rate", 0.5)])),
+        "{report:?}"
+    );
+    // The trial was given a path that means the same wherever it stands.
+    let told = text(&out.path().join("play/1/where"));
+    assert!(Path::new(&told).is_absolute(), "{told}");
+    // Nothing was made in the tree to hold what the trial wrote.
+    assert_eq!(fs::read_dir(work.path()).unwrap().count(), 0);
 }
 
 #[test]

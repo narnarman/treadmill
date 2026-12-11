@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -178,7 +178,13 @@ pub fn run_experiments(
             source,
         })
     };
-    out_dir(run.out_dir)?;
+    // The trials are told where to write, and they stand in the tree, not
+    // where this process stands: the path has to mean the same from both.
+    let out_root = std::path::absolute(run.out_dir).map_err(|source| GateError::OutDir {
+        path: run.out_dir.to_owned(),
+        source,
+    })?;
+    out_dir(&out_root)?;
 
     let started = Instant::now();
     let mut trials = Vec::new();
@@ -217,19 +223,16 @@ pub fn run_experiments(
             };
 
             // The trial's own directory, empty: whatever an earlier run of
-            // the same trial left there is not this trial's answer.
-            let trial_dir = run.out_dir.join(&experiment.name).join(number.to_string());
-            if trial_dir.exists() {
-                fs::remove_dir_all(&trial_dir).map_err(|source| GateError::OutDir {
-                    path: trial_dir.clone(),
-                    source,
-                })?;
-            }
+            // the same trial left there is not this trial's answer. That
+            // may be a link where a directory was, on either level; a link
+            // is taken away and never gone through.
+            let experiment_dir = out_root.join(&experiment.name);
+            let trial_dir = experiment_dir.join(number.to_string());
+            make_room(&experiment_dir, true)?;
+            make_room(&trial_dir, false)?;
             out_dir(&trial_dir)?;
-            let file = |stream: &str| {
-                run.out_dir
-                    .join(format!("{}.{number}.{stream}", experiment.name))
-            };
+            let file =
+                |stream: &str| out_root.join(format!("{}.{number}.{stream}", experiment.name));
             let spec = Spec {
                 program: "/bin/sh".into(),
                 args: vec!["-c".into(), OsString::from(&experiment.run)],
@@ -272,8 +275,12 @@ pub fn run_experiments(
                 _ => None,
             };
             let answer = match outcome.end {
-                End::Exited { code: 0 } => read_metrics(&trial_dir, &experiment.metrics_file)
-                    .map_err(|problem| format!("the file {} {problem}", experiment.metrics_file)),
+                End::Exited { code: 0 } => {
+                    let below = [experiment.name.as_str(), &number.to_string()];
+                    read_metrics(&out_root, &below, &experiment.metrics_file).map_err(|problem| {
+                        format!("the file {} {problem}", experiment.metrics_file)
+                    })
+                }
                 End::Exited { code } => Err(format!("the command exited with code {code}")),
                 End::Signaled { signal } => {
                     Err(format!("the command was killed by signal {signal}"))
@@ -315,14 +322,42 @@ pub fn run_experiments(
     })
 }
 
-/// Reads a trial's metrics file from the trial's own directory.
+/// Makes room for a directory of the engine's own at `path`.
+///
+/// What is there may be anything: a trial can put a link where its
+/// directory was. A link or a file is removed itself, and what a link
+/// points at is left alone. A directory stays when `keep` is set, and goes
+/// with everything in it otherwise.
+fn make_room(path: &Path, keep: bool) -> Result<(), GateError> {
+    let made = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(found) if found.is_dir() && keep => Ok(()),
+        Ok(found) if found.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+    };
+    made.map_err(|source| GateError::OutDir {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Reads a trial's metrics file from the trial's own directory, which is
+/// `below` the output directory `out_root`.
 ///
 /// The file has to be an ordinary file there. A symbolic link, anywhere on
-/// the way, is not followed: what counts is what the trial wrote, not what
-/// it pointed at.
-fn read_metrics(trial_dir: &Path, file: &str) -> Result<BTreeMap<String, f64>, String> {
-    let mut path: PathBuf = trial_dir.to_owned();
-    let parts: Vec<&str> = file.split('/').collect();
+/// the way from the output directory down, is not followed: what counts is
+/// what the trial wrote, not what it pointed at. That includes the trial's
+/// directory itself and the experiment's above it, which the trial can
+/// replace as well as fill. The output directory and what is above it are
+/// the caller's choice and are taken as they are.
+fn read_metrics(
+    out_root: &Path,
+    below: &[&str],
+    file: &str,
+) -> Result<BTreeMap<String, f64>, String> {
+    let mut path: PathBuf = out_root.to_owned();
+    let parts: Vec<&str> = below.iter().copied().chain(file.split('/')).collect();
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
         let last = index + 1 == parts.len();
