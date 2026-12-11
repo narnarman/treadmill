@@ -15,6 +15,7 @@
 //! not the text, so that findings can be logged, recorded and shown.
 
 use serde::Serialize;
+use serde_json::Value;
 
 /// Most findings reported for one file. A file with more than a handful is
 /// not going to be pushed anyway.
@@ -285,6 +286,60 @@ pub fn scan_secrets(content: &[u8], known: &[&[u8]]) -> Vec<SecretFinding> {
     findings
 }
 
+/// What a text that held a credential is replaced with before it is
+/// recorded.
+pub const REMOVED_SECRET: &str = "[removed: this text held something shaped like a credential]";
+
+/// Replaces every text in `value` in which [`scan_secrets`] finds
+/// something with [`REMOVED_SECRET`], and returns how many were replaced.
+/// The names of fields are left alone: the engine chooses those.
+///
+/// The whole text goes, not the part that matched: a finding says where a
+/// credential begins and not where it ends, and half a credential is too
+/// much to keep.
+pub fn scrub_secrets(value: &mut Value, known: &[&[u8]]) -> usize {
+    match value {
+        Value::String(text) => {
+            if scan_secrets(text.as_bytes(), known).is_empty() {
+                0
+            } else {
+                REMOVED_SECRET.clone_into(text);
+                1
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|item| scrub_secrets(item, known))
+            .sum(),
+        Value::Object(fields) => fields
+            .values_mut()
+            .map(|field| scrub_secrets(field, known))
+            .sum(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
+}
+
+/// Whether the address of a remote carries a credential of its own: a user
+/// name in an `http` or `https` address, where a token is given that way
+/// as often as a name, or a password in any address with a scheme.
+///
+/// Such an address is written down wherever the repository is named, the
+/// journal included, so the engine does not take one. `ssh://git@host/x`
+/// and `git@host:x` name a user and no secret, and are fine.
+#[must_use]
+pub fn address_holds_credential(address: &str) -> bool {
+    let Some((scheme, rest)) = address.trim().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((user, _host)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || user.contains(':')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +505,64 @@ mod tests {
         assert!(scan_secrets(&[], &[]).is_empty());
         assert!(scan_secrets(b"-----BEGIN ", &[]).is_empty());
         assert!(scan_secrets(b"sk-", &[]).is_empty());
+    }
+
+    #[test]
+    fn a_text_with_a_credential_is_replaced_whole_and_everything_else_stays() {
+        let secret = token("ghp_", 'a', 36);
+        let known = "a-value-the-engine-was-trusted-with";
+        let mut value = serde_json::json!({
+            "status": "failed",
+            "reason": format!("the agent said: bad token {secret}, try again"),
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "count": 3,
+            "nested": {"lines": ["fine", format!("export KEY={known}"), "fine too"]},
+        });
+        let replaced = scrub_secrets(&mut value, &[known.as_bytes()]);
+        assert_eq!(replaced, 2);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "status": "failed",
+                "reason": REMOVED_SECRET,
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "count": 3,
+                "nested": {"lines": ["fine", REMOVED_SECRET, "fine too"]},
+            })
+        );
+        // What it is replaced with is not itself a finding.
+        assert_eq!(scrub_secrets(&mut value, &[known.as_bytes()]), 0);
+        assert!(!value.to_string().contains(&secret));
+    }
+
+    #[test]
+    fn an_address_with_a_credential_in_it_is_told_from_one_that_names_a_user() {
+        // Put together here, so that no line of this file is an address
+        // with a password in it.
+        let with =
+            |scheme: &str, user: &str| format!("{scheme}://{user}@example.com/owner/name.git");
+        for bad in [
+            with("https", "user:word"),
+            with("https", "token-as-the-user-name"),
+            with("http", "user"),
+            with("HTTPS", "user"),
+            with("ssh", "git:word"),
+            with("ftp", "a:b"),
+        ] {
+            assert!(address_holds_credential(&bad), "{bad}");
+        }
+        for good in [
+            "https://example.com/owner/name.git".to_owned(),
+            "https://example.com/owner/n@me.git".to_owned(),
+            "https://example.com/owner/name.git?ref=a@b".to_owned(),
+            with("ssh", "git"),
+            "git@example.com:owner/name.git".to_owned(),
+            "/srv/git/name.git".to_owned(),
+            "../name.git".to_owned(),
+            "file:///srv/git/name.git".to_owned(),
+            String::new(),
+        ] {
+            assert!(!address_holds_credential(&good), "{good}");
+        }
     }
 }

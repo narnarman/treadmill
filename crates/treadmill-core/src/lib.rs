@@ -59,11 +59,12 @@ pub use budget::{
 };
 pub use config::{
     AGENT_PHASES, CONFIG_VERSION, CampaignConfig, Config, ConfigError, DEFAULT_AGENT_ATTEMPTS,
-    DEFAULT_FORGE_TOKEN_ENV, DEFAULT_GITHUB_API_URL, ExecutorConfig, ForgeConfig, ForgeKind,
-    GateConfig, GithubConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_GATE_RETRIES,
-    MAX_LIMIT_PATTERN_LEN, MAX_LIMIT_PATTERNS, MAX_NAME_LEN, MAX_PROTECTED_PATTERNS,
-    PROMPT_FILE_PLACEHOLDER, PhaseExecutors, Problem, PromptVia, SandboxConfig, SandboxKind, Stage,
-    UsageParser, is_valid_campaign_name, is_valid_gate_name, parse_duration, parse_size,
+    DEFAULT_FORGE_TOKEN_ENV, DEFAULT_GITHUB_API_URL, DEFAULT_MIRROR_BRANCH, ENGINE_BRANCH_PREFIX,
+    ExecutorConfig, ForgeConfig, ForgeKind, GateConfig, GithubConfig,
+    LAST_MESSAGE_FILE_PLACEHOLDER, LedgerConfig, MAX_GATE_RETRIES, MAX_LIMIT_PATTERN_LEN,
+    MAX_LIMIT_PATTERNS, MAX_NAME_LEN, MAX_PROTECTED_PATTERNS, PROMPT_FILE_PLACEHOLDER,
+    PhaseExecutors, Problem, PromptVia, SandboxConfig, SandboxKind, Stage, UsageParser,
+    is_valid_campaign_name, is_valid_gate_name, is_valid_mirror_branch, parse_duration, parse_size,
     preset_names, preset_text,
 };
 pub use decide::{Action, IdleReason, Policy, decide, rest};
@@ -95,7 +96,8 @@ pub use progress::{
     Attempt, FailedGate, NoProgressPolicy, Stall, Tracker, detect_stall, failure_fingerprint,
 };
 pub use secrets::{
-    KNOWN_SECRET_RULE, MAX_FINDINGS, MIN_KNOWN_SECRET_LEN, SecretFinding, scan_secrets,
+    KNOWN_SECRET_RULE, MAX_FINDINGS, MIN_KNOWN_SECRET_LEN, REMOVED_SECRET, SecretFinding,
+    address_holds_credential, scan_secrets, scrub_secrets,
 };
 pub use state::{
     Breaker, CampaignInfo, CampaignState, CampaignStatus, IterationState, MAX_STEP_KEY_LEN,
