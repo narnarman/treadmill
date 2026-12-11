@@ -35,6 +35,10 @@ pub(crate) struct State {
     pub(crate) checks: VecDeque<&'static str>,
     /// Every request, as method and path.
     pub(crate) requests: Vec<String>,
+    /// A file somebody pushes to the base branch in the moment before the
+    /// next merge, as path and content. GitHub does not turn that merge
+    /// down: it joins the change with the base branch it finds.
+    pub(crate) race: Option<(String, String)>,
 }
 
 /// The server. It runs until the test process ends.
@@ -100,6 +104,9 @@ impl Server {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // The server has no working tree. Where it needs an index, to
+            // put a tree together, it uses this file.
+            .env("GIT_INDEX_FILE", self.home.join("hub-index"))
             .args([
                 "-c",
                 "user.name=GitHub",
@@ -115,6 +122,24 @@ impl Server {
             .status
             .success()
             .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// The tree `tree` with one file more in it.
+    fn tree_with(&self, tree: &str, path: &str, content: &str) -> String {
+        let file = self.home.join("hub-file");
+        std::fs::write(&file, content).unwrap();
+        let blob = self
+            .git(&["hash-object", "-w", file.to_str().unwrap()])
+            .unwrap();
+        self.git(&["read-tree", tree]).unwrap();
+        self.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{path}"),
+        ])
+        .unwrap();
+        self.git(&["write-tree"]).unwrap()
     }
 
     fn branch(&self, name: &str) -> Option<String> {
@@ -304,10 +329,30 @@ impl Server {
                     body["commit_title"].as_str().unwrap(),
                     body["commit_message"].as_str().unwrap()
                 );
+                let mut tree = format!("{sha}^{{tree}}");
+                if let Some((path, content)) = state.race.take() {
+                    // Somebody's push arrives first. What is merged is the
+                    // change joined with it: here, both the files of the
+                    // change and the file that was pushed.
+                    let base_ref = format!("refs/heads/{base}");
+                    let theirs = self.tree_with(&format!("{base_ref}^{{tree}}"), &path, &content);
+                    let pushed = self
+                        .git(&[
+                            "commit-tree",
+                            &theirs,
+                            "-p",
+                            &base_ref,
+                            "-m",
+                            "Pushed at the wrong moment",
+                        ])
+                        .unwrap();
+                    self.git(&["update-ref", &base_ref, &pushed]).unwrap();
+                    tree = self.tree_with(&tree, &path, &content);
+                }
                 let commit = self
                     .git(&[
                         "commit-tree",
-                        &format!("{sha}^{{tree}}"),
+                        &tree,
                         "-p",
                         &format!("refs/heads/{base}"),
                         "-m",
