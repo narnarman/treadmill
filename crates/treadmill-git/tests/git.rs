@@ -165,6 +165,102 @@ fn write(tree: &Path, file: &str, content: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Preparing a tree for judging, and looking at somebody else's repository.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_restored_tree_holds_its_commit_and_keeps_what_is_ignored() {
+    let fixture = Fixture::new();
+    let (tree, _) = fixture.worktree();
+    write(&tree, "src/lib.rs", "pub fn one() {}\n");
+    let commit = fixture.git.commit_all(&tree, "Add one").unwrap().commit;
+
+    // What a gate may leave behind: a changed file, a new file, a deleted
+    // file, a repository of its own, and a build cache.
+    write(&tree, "src/lib.rs", "pub fn two() {}\n");
+    write(&tree, "coverage.xml", "<coverage/>\n");
+    fs::remove_file(tree.join("README.md")).unwrap();
+    fixture.raw(&tree, &["init", "--quiet", "nested"]);
+    write(&tree, "nested/file.txt", "x\n");
+    write(&tree, "target/cache.bin", "kept\n");
+    write(&tree, "run.log", "kept\n");
+
+    fixture.git.restore_worktree(&tree).unwrap();
+    assert_eq!(fixture.git.head(&tree).unwrap(), commit);
+    assert_eq!(
+        fs::read_to_string(tree.join("src/lib.rs")).unwrap(),
+        "pub fn one() {}\n"
+    );
+    assert!(tree.join("README.md").is_file());
+    assert!(!tree.join("coverage.xml").exists());
+    assert!(!tree.join("nested").exists());
+    assert!(tree.join("target/cache.bin").is_file());
+    assert!(tree.join("run.log").is_file());
+    assert_eq!(
+        fixture.git.stage_all(&tree).unwrap(),
+        fixture.git.tree_of(&tree, &commit).unwrap()
+    );
+
+    // Nothing to do the second time.
+    fixture.git.restore_worktree(&tree).unwrap();
+    assert_eq!(fixture.git.head(&tree).unwrap(), commit);
+}
+
+#[test]
+fn a_remote_directory_is_described_without_being_touched() {
+    let fixture = Fixture::new();
+
+    let bare = fixture
+        .git
+        .inspect_remote_directory(&fixture.origin())
+        .unwrap()
+        .unwrap();
+    assert!(bare.bare);
+    assert_eq!(bare.checked_out, None);
+    assert!(!bare.refuses_push_to("main"));
+
+    // An ordinary clone has `main` checked out: git refuses a push to it.
+    let seed = fixture
+        .git
+        .inspect_remote_directory(&fixture.seed())
+        .unwrap()
+        .unwrap();
+    assert!(!seed.bare);
+    assert_eq!(seed.checked_out.as_deref(), Some("main"));
+    assert_eq!(seed.deny_current_branch, None);
+    assert!(seed.refuses_push_to("main"));
+    assert!(!seed.refuses_push_to("other"));
+
+    fixture.raw(
+        &fixture.seed(),
+        &["config", "receive.denyCurrentBranch", "updateInstead"],
+    );
+    let seed = fixture
+        .git
+        .inspect_remote_directory(&fixture.seed())
+        .unwrap()
+        .unwrap();
+    assert_eq!(seed.deny_current_branch.as_deref(), Some("updateInstead"));
+    assert!(!seed.refuses_push_to("main"));
+
+    // Not a repository, and not there at all.
+    assert_eq!(
+        fixture
+            .git
+            .inspect_remote_directory(&fixture.dir.path().join("home"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fixture
+            .git
+            .inspect_remote_directory(&fixture.dir.path().join("missing"))
+            .unwrap(),
+        None
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The program itself.
 // ---------------------------------------------------------------------------
 

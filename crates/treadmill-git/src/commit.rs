@@ -105,6 +105,38 @@ impl Git {
         })
     }
 
+    /// Makes the working tree hold exactly what its last commit holds:
+    /// changed files are put back, and files git does not track are removed.
+    /// Files that `.gitignore` excludes stay, so build caches survive.
+    ///
+    /// This is how a tree is prepared for judging a commit: commands that
+    /// ran earlier may have left files behind, and what is judged must be
+    /// what is merged.
+    ///
+    /// Safe to repeat.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the working tree has no commit yet or git
+    /// fails.
+    pub fn restore_worktree(&self, worktree: &Path) -> Result<(), Error> {
+        if self.merge_in_progress(worktree)? {
+            self.run_ok(worktree, &["merge", "--abort"], Reach::Local)?;
+        }
+        self.run_ok(
+            worktree,
+            &["reset", "--quiet", "--hard", "HEAD"],
+            Reach::Local,
+        )?;
+        // Twice --force: a repository somebody made inside the tree goes too.
+        self.run_ok(
+            worktree,
+            &["clean", "--quiet", "--force", "--force", "-d"],
+            Reach::Local,
+        )?;
+        Ok(())
+    }
+
     /// Whether a merge was started in the working tree and not finished.
     fn merge_in_progress(&self, worktree: &Path) -> Result<bool, Error> {
         let output = self.run(

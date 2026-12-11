@@ -57,7 +57,70 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
     }
 }
 
+/// What a repository in a directory of this machine looks like from
+/// outside, as far as it matters to somebody who pushes to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteLayout {
+    /// True when the repository has no working tree of its own.
+    pub bare: bool,
+    /// The branch its working tree is on, when it has one and is on a
+    /// branch.
+    pub checked_out: Option<String>,
+    /// Its `receive.denyCurrentBranch` setting, when it has one. Without it
+    /// git refuses a push to the checked-out branch.
+    pub deny_current_branch: Option<String>,
+}
+
+impl RemoteLayout {
+    /// Whether a push to `branch` is refused because the branch is checked
+    /// out there and nothing says the push may update it.
+    #[must_use]
+    pub fn refuses_push_to(&self, branch: &str) -> bool {
+        !self.bare
+            && self.checked_out.as_deref() == Some(branch)
+            && !matches!(
+                self.deny_current_branch.as_deref(),
+                Some("ignore" | "warn" | "updateInstead" | "false")
+            )
+    }
+}
+
 impl Git {
+    /// Looks at the repository in `dir`, which somebody else owns: nothing
+    /// is changed. Returns `None` when `dir` is not a repository.
+    ///
+    /// This serves one question of the health check: will a merge, which is
+    /// a push to the base branch, be accepted there?
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git cannot be run.
+    pub fn inspect_remote_directory(&self, dir: &Path) -> Result<Option<RemoteLayout>, Error> {
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let bare = self.run(dir, &["rev-parse", "--is-bare-repository"], Reach::Local)?;
+        if bare.code != 0 {
+            return Ok(None);
+        }
+        let bare = bare.text() == "true";
+        let head = self.run(
+            dir,
+            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            Reach::Local,
+        )?;
+        let setting = self.run(
+            dir,
+            &["config", "--get", "receive.denyCurrentBranch"],
+            Reach::Local,
+        )?;
+        Ok(Some(RemoteLayout {
+            bare,
+            checked_out: (!bare && head.code == 0).then(|| head.text()),
+            deny_current_branch: (setting.code == 0).then(|| setting.text()),
+        }))
+    }
+
     pub(crate) fn check_owned(&self, branch: &str) -> Result<(), Error> {
         check_branch(branch)?;
         if self.owns(branch) {
