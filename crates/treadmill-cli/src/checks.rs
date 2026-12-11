@@ -284,6 +284,18 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
         )?;
     }
 
+    let merge = &config.merge;
+    row(
+        "merge",
+        format!(
+            "mode {}; left to a person above {} lines or {} files; dependency files: {}",
+            merge.mode.as_str(),
+            merge.max_changed_lines,
+            merge.max_changed_files,
+            merge.dependencies.as_str()
+        ),
+    )?;
+
     // Acceptable, and worth a second look.
     for executor in &config.executors {
         let used = config.phases.as_ref().is_some_and(|phases| {
