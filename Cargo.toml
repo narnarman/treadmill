@@ -12,8 +12,11 @@ repository = "https://github.com/narnarman/treadmill"
 publish = false
 
 [workspace.dependencies]
+treadmill-agent = { path = "crates/treadmill-agent" }
 treadmill-core = { path = "crates/treadmill-core" }
 treadmill-engine = { path = "crates/treadmill-engine" }
+treadmill-failpoint = { path = "crates/treadmill-failpoint" }
+treadmill-forge = { path = "crates/treadmill-forge" }
 treadmill-git = { path = "crates/treadmill-git" }
 treadmill-ledger = { path = "crates/treadmill-ledger" }
 treadmill-proc = { path = "crates/treadmill-proc" }

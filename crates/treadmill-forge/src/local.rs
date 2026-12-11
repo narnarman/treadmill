@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use treadmill_failpoint::failpoint;
 use treadmill_git::{Error as GitError, Git, MAX_BRANCH_LEN, Oid, is_valid_branch_name};
 use treadmill_ledger::write_atomic;
 
@@ -48,6 +49,12 @@ const PIN_PREFIX: &str = "merge/";
 
 /// Longest comment marker, in bytes.
 const MAX_MARKER_LEN: usize = 200;
+
+/// The places inside a merge where a debug build can be made to die (see
+/// the `treadmill-failpoint` crate): after the merge commit is pinned and
+/// before it is pushed, and after the push and before the record says
+/// "merged".
+pub const MERGE_FAILPOINTS: [&str; 2] = ["forge.merge.pinned", "forge.merge.pushed"];
 
 const HEAD_GONE: &str = "the head branch is gone from the remote";
 const HEAD_EMPTY: &str = "the head branch no longer has commits of its own";
@@ -518,8 +525,9 @@ impl Forge for LocalForge {
         let commit = git.squash(repo, &base, &request.expected_head, &request.message)?;
         let key = pin_key(&record.head);
         git.pin(repo, &key, &commit)?;
+        failpoint(MERGE_FAILPOINTS[0]);
         match git.advance_remote_branch(repo, remote, &record.base, &commit) {
-            Ok(_) => {}
+            Ok(_) => failpoint(MERGE_FAILPOINTS[1]),
             Err(GitError::NonFastForward { .. }) => {
                 // Somebody pushed to the base branch in the meantime.
                 git.unpin(repo, &key)?;

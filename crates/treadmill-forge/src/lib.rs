@@ -39,7 +39,7 @@ mod local;
 use std::fmt;
 
 pub use error::ForgeError;
-pub use local::LocalForge;
+pub use local::{LocalForge, MERGE_FAILPOINTS};
 pub use treadmill_git::Oid;
 
 /// Names a change at its forge. What the text is belongs to the forge: a

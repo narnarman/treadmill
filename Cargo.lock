@@ -701,9 +701,18 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "treadmill-agent",
  "treadmill-core",
+ "treadmill-failpoint",
+ "treadmill-forge",
+ "treadmill-git",
+ "treadmill-ledger",
  "treadmill-proc",
 ]
+
+[[package]]
+name = "treadmill-failpoint"
+version = "0.0.0"
 
 [[package]]
 name = "treadmill-forge"
@@ -713,6 +722,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "treadmill-failpoint",
  "treadmill-git",
  "treadmill-ledger",
  "treadmill-proc",
