@@ -185,6 +185,37 @@ impl Git {
         Ok(())
     }
 
+    /// Makes the working tree hold exactly the content `tree`, an id that
+    /// [`stage_all`](Self::stage_all) returned earlier: files changed since
+    /// are put back, files that the snapshot lacks are removed. Files that
+    /// `.gitignore` excludes stay. The branch and its commits are not
+    /// touched.
+    ///
+    /// This is how the work of an agent is set apart from what a gate did to
+    /// the tree afterwards: the look at the tree is taken first, and the
+    /// tree is put back to it before and after the gates run.
+    ///
+    /// Safe to repeat.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the repository does not have the tree or git
+    /// fails.
+    pub fn restore_snapshot(&self, worktree: &Path, tree: &Oid) -> Result<(), Error> {
+        // Like `reset --hard`, for a tree and without moving the branch.
+        self.run_ok(
+            worktree,
+            &["read-tree", "--reset", "-u", tree.as_str()],
+            Reach::Local,
+        )?;
+        self.run_ok(
+            worktree,
+            &["clean", "--quiet", "--force", "--force", "-d"],
+            Reach::Local,
+        )?;
+        Ok(())
+    }
+
     /// Whether a merge was started in the working tree and not finished.
     fn merge_in_progress(&self, worktree: &Path) -> Result<bool, Error> {
         let output = self.run(

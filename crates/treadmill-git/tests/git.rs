@@ -207,6 +207,49 @@ fn a_restored_tree_holds_its_commit_and_keeps_what_is_ignored() {
 }
 
 #[test]
+fn a_tree_is_put_back_to_a_snapshot_without_moving_the_branch() {
+    let fixture = Fixture::new();
+    let (tree, base) = fixture.worktree();
+    write(&tree, ".gitignore", "cache/\n");
+    write(&tree, "src/lib.rs", "pub fn one() {}\n");
+    write(&tree, "notes.txt", "written by the agent, not committed\n");
+    fs::remove_file(tree.join("README.md")).unwrap();
+    let snapshot = fixture.git.stage_all(&tree).unwrap();
+
+    // A gate runs: it changes a file, deletes one, brings one back, and
+    // leaves files of its own, one of them where git is told not to look.
+    write(
+        &tree,
+        "src/lib.rs",
+        "pub fn one() {} // touched by a gate\n",
+    );
+    fs::remove_file(tree.join("notes.txt")).unwrap();
+    write(&tree, "README.md", "back again\n");
+    write(&tree, "coverage/report.xml", "<coverage/>\n");
+    write(&tree, "cache/objects.bin", "kept between runs\n");
+
+    fixture.git.restore_snapshot(&tree, &snapshot).unwrap();
+    assert_eq!(
+        fs::read_to_string(tree.join("src/lib.rs")).unwrap(),
+        "pub fn one() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tree.join("notes.txt")).unwrap(),
+        "written by the agent, not committed\n"
+    );
+    assert!(!tree.join("README.md").exists());
+    assert!(!tree.join("coverage").exists());
+    assert!(tree.join("cache/objects.bin").exists());
+    assert_eq!(fixture.git.stage_all(&tree).unwrap(), snapshot);
+    // The branch is where it was: nothing was committed.
+    assert_eq!(fixture.git.head(&tree).unwrap(), base);
+
+    // Again: nothing to do, and no complaint.
+    fixture.git.restore_snapshot(&tree, &snapshot).unwrap();
+    assert_eq!(fixture.git.stage_all(&tree).unwrap(), snapshot);
+}
+
+#[test]
 fn a_snapshot_is_committed_without_what_was_written_after_it() {
     let fixture = Fixture::new();
     let (tree, base) = fixture.worktree();
