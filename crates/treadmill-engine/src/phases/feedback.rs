@@ -25,7 +25,7 @@
 //! ```text
 //! feedback.close       an open change is closed
 //! feedback.keep        work that never reached a commit is committed to the
-//!                      local branch
+//!                      local branch; with no work at all the branch goes
 //! ```
 //!
 //! Both ways end with `change.disposed` (when there was a change) and
@@ -96,6 +96,11 @@ impl Run<'_> {
             self.done(key)
                 .is_some_and(|scan| findings_text(scan).is_some())
         });
+        // A branch that never got a commit has nothing on it to look at.
+        let bare = self.done("build.commit").is_none()
+            && self
+                .done("feedback.keep")
+                .is_none_or(|keep| keep["kept"] != true);
         self.step(
             iter,
             "feedback.cleanup",
@@ -106,7 +111,7 @@ impl Run<'_> {
                 let (remote, local) = match disposition {
                     Some(Disposition::Merged) => (true, true),
                     // The work was not taken; somebody may want to look.
-                    Some(Disposition::Closed) | None => (true, secret),
+                    Some(Disposition::Closed) | None => (true, secret || bare),
                     // A person decides, and needs both.
                     Some(Disposition::Escalated) => (false, false),
                 };
@@ -637,7 +642,9 @@ impl Run<'_> {
                 }
                 workspace.ensure_tree(iter, &base)?;
                 let commit = workspace.commit(iter, &message)?;
-                Ok(json!({"kept": true, "commit": commit.as_str()}))
+                // With nothing in the tree the branch is still where it
+                // started, and there is nothing on it to keep.
+                Ok(json!({"kept": commit != base, "commit": commit.as_str()}))
             })?;
         }
         Ok(disposition)
@@ -703,7 +710,10 @@ impl Run<'_> {
         for phase in Phase::ALL {
             let state = match iteration.phase(phase) {
                 PhaseState::Pending => "pending".to_owned(),
-                PhaseState::Running { .. } => "running".to_owned(),
+                // Only the phase that writes this can still be running.
+                PhaseState::Running { attempt, .. } => {
+                    format!("wrote this report (attempt {attempt})")
+                }
                 PhaseState::Skipped { reason } => format!("skipped ({reason})"),
                 PhaseState::Finished {
                     outcome: PhaseOutcome::Passed,
@@ -712,9 +722,13 @@ impl Run<'_> {
                 PhaseState::Finished {
                     outcome: PhaseOutcome::Failed { reason, detail },
                     ..
-                } => format!("failed: {} {detail}", snake(reason)),
+                } if detail.is_empty() => format!("failed: {}", snake(reason)),
+                PhaseState::Finished {
+                    outcome: PhaseOutcome::Failed { reason, detail },
+                    ..
+                } => format!("failed: {} ({detail})", snake(reason)),
             };
-            report.push_str(&format!("- {phase}: {}\n", state.trim_end()));
+            report.push_str(&format!("- {phase}: {state}\n"));
         }
         for key in ["experiment.gates", "feedback.gates.1"] {
             if let Some(judged) = self.done(key) {

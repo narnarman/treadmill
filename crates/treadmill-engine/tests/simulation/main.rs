@@ -521,6 +521,9 @@ fn a_second_attempt_can_finish_what_the_first_left_half_done() {
     let run = around(Act::BuildFixedOnSecondTry);
     assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
     assert_eq!(run.calls(2, Phase::Build), 2);
+    // What the gates left behind after the first attempt is not part of
+    // what the second attempt built.
+    assert!(!base_has(&run, "build.log"));
 }
 
 #[test]

@@ -419,7 +419,8 @@ impl fmt::Display for Concern {
                 count,
                 limit,
             } => {
-                write!(f, "it deletes {count} test files, where {limit} may go: ")?;
+                let files = if *count == 1 { "file" } else { "files" };
+                write!(f, "it deletes {count} test {files}, where {limit} may go: ")?;
                 listed(paths, count.saturating_sub(paths.len() as u64), f)
             }
             Self::TooManyLines { lines, limit } => {

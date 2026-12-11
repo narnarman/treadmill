@@ -34,10 +34,11 @@ use std::time::Duration;
 
 use serde::Serialize;
 use treadmill_core::{
-    Action, CampaignStatus, Config, Event, IdleReason, Phase, Timestamp, WAIT_ERROR, WAIT_REVIEW,
-    decide, rest,
+    Action, CampaignState, CampaignStatus, Config, Event, IdleReason, Phase, StepState, Timestamp,
+    WAIT_ERROR, WAIT_REVIEW, decide, rest,
 };
 use treadmill_forge::{ChangeState, Forge};
+use treadmill_git::Oid;
 use treadmill_proc::Cancel;
 
 use crate::error::EngineError;
@@ -394,90 +395,121 @@ impl Run<'_> {
         }
     }
 
-    /// Reads the configuration and what belongs to it from the base branch.
-    ///
-    /// An iteration keeps the configuration it started with: once its
-    /// working tree exists, the commit that tree started from is the one
-    /// that is read, whatever has been merged since.
     fn load(&self) -> Result<Loaded, EngineError> {
-        let config_error = |text: String| EngineError::Config(text);
-        let Some(info) = &self.state().campaign else {
-            return Err(config_error("there is no campaign".to_owned()));
-        };
-        let source = info.source.as_ref().ok_or(EngineError::NotAttached)?;
-        let workspace = self.world.workspace;
+        load(self.state(), self.world.host, self.world.workspace)
+    }
+}
 
-        let base = match self.done_oid("plan.tree", "base") {
-            Some(pinned) => pinned,
-            None => workspace.fetch_base()?.ok_or_else(|| {
-                config_error(format!(
-                    "the repository {} has no branch {:?}",
-                    source.repo, source.base
-                ))
-            })?,
-        };
-        let at = format!(
-            "{CONFIG_FILE} at commit {} of {}",
-            base.short(12),
-            source.base
+/// Reads the configuration a tick would work with right now, and the commit
+/// of the base branch it comes from, without doing anything else. This is
+/// what `treadmill doctor` shows.
+///
+/// # Errors
+///
+/// Returns what a tick would fail with: the campaign has no repository,
+/// the remote cannot be reached, or the configuration cannot be used.
+pub fn read_configuration(
+    state: &CampaignState,
+    host: &dyn Host,
+    workspace: &dyn Workspace,
+) -> Result<(Oid, Config), EngineError> {
+    load(state, host, workspace).map(|loaded| (loaded.base, loaded.config))
+}
+
+/// Reads the configuration and what belongs to it from the base branch.
+///
+/// An iteration keeps the configuration it started with: once its working
+/// tree exists, the commit that tree started from is the one that is read,
+/// whatever has been merged since.
+fn load(
+    state: &CampaignState,
+    host: &dyn Host,
+    workspace: &dyn Workspace,
+) -> Result<Loaded, EngineError> {
+    let config_error = |text: String| EngineError::Config(text);
+    let Some(info) = &state.campaign else {
+        return Err(config_error("there is no campaign".to_owned()));
+    };
+    let source = info.source.as_ref().ok_or(EngineError::NotAttached)?;
+
+    let pinned =
+        state
+            .current
+            .as_ref()
+            .and_then(|iteration| match iteration.steps.get("plan.tree") {
+                Some(StepState::Done { result }) => result.get("base")?.as_str()?.parse().ok(),
+                _ => None,
+            });
+    let base: Oid = match pinned {
+        Some(pinned) => pinned,
+        None => workspace.fetch_base()?.ok_or_else(|| {
+            config_error(format!(
+                "the repository {} has no branch {:?}",
+                source.repo, source.base
+            ))
+        })?,
+    };
+    let at = format!(
+        "{CONFIG_FILE} at commit {} of {}",
+        base.short(12),
+        source.base
+    );
+
+    let bytes = workspace
+        .file_at(&base, CONFIG_FILE)?
+        .ok_or_else(|| config_error(format!("there is no {at}")))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| config_error(format!("{at} is not UTF-8 text")))?;
+    let config =
+        Config::from_toml_str(&text).map_err(|error| config_error(format!("{at}:\n{error}")))?;
+
+    let mut problems = Vec::new();
+    if config.campaign.name != info.name {
+        problems.push(format!(
+            "campaign.name: the file is for the campaign {:?}, and this is {:?}",
+            config.campaign.name, info.name
+        ));
+    }
+    if config.campaign.base_branch != source.base {
+        problems.push(format!(
+            "campaign.base_branch: the file says {:?}, and the campaign is attached to {:?}",
+            config.campaign.base_branch, source.base
+        ));
+    }
+    if config.phases.is_none() {
+        problems.push(
+            "executor: no executor is defined, so nothing can plan or build; add an \
+             [executor.<name>] table"
+                .to_owned(),
+        );
+    }
+    if !problems.is_empty() {
+        return Err(config_error(format!("{at}:\n{}", problems.join("\n"))));
+    }
+
+    let prompts = Prompts::load(|path| {
+        workspace
+            .file_at(&base, path)
+            .map_err(|error| error.message)
+    })
+    .map_err(|error| config_error(format!("at commit {}: {error}", base.short(12))))?;
+
+    let mission = workspace
+        .file_at(&base, &config.campaign.mission_file)?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .map_or_else(
+            || info.mission.clone(),
+            |text| clip(&text, MAX_MISSION_BYTES),
         );
 
-        let bytes = workspace
-            .file_at(&base, CONFIG_FILE)?
-            .ok_or_else(|| config_error(format!("there is no {at}")))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| config_error(format!("{at} is not UTF-8 text")))?;
-        let config = Config::from_toml_str(&text)
-            .map_err(|error| config_error(format!("{at}:\n{error}")))?;
-
-        let mut problems = Vec::new();
-        if config.campaign.name != info.name {
-            problems.push(format!(
-                "campaign.name: the file is for the campaign {:?}, and this is {:?}",
-                config.campaign.name, info.name
-            ));
-        }
-        if config.campaign.base_branch != source.base {
-            problems.push(format!(
-                "campaign.base_branch: the file says {:?}, and the campaign is attached to {:?}",
-                config.campaign.base_branch, source.base
-            ));
-        }
-        if config.phases.is_none() {
-            problems.push(
-                "executor: no executor is defined, so nothing can plan or build; add an \
-                 [executor.<name>] table"
-                    .to_owned(),
-            );
-        }
-        if !problems.is_empty() {
-            return Err(config_error(format!("{at}:\n{}", problems.join("\n"))));
-        }
-
-        let prompts = Prompts::load(|path| {
-            workspace
-                .file_at(&base, path)
-                .map_err(|error| error.message)
-        })
-        .map_err(|error| config_error(format!("at commit {}: {error}", base.short(12))))?;
-
-        let mission = workspace
-            .file_at(&base, &config.campaign.mission_file)?
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty())
-            .map_or_else(
-                || info.mission.clone(),
-                |text| clip(&text, MAX_MISSION_BYTES),
-            );
-
-        Ok(Loaded {
-            secrets: known_secrets(&config, self.world.host),
-            campaign: info.name.clone(),
-            base,
-            config,
-            prompts,
-            mission,
-        })
-    }
+    Ok(Loaded {
+        secrets: known_secrets(&config, host),
+        campaign: info.name.clone(),
+        base,
+        config,
+        prompts,
+        mission,
+    })
 }

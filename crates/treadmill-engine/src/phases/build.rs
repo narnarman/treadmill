@@ -47,6 +47,14 @@ fn commit_message(iter: u64, campaign: &str, accepted: &Accepted) -> String {
     )
 }
 
+/// `1 attempt`, `3 attempts`.
+fn counted(attempts: u32) -> String {
+    format!(
+        "{attempts} {}",
+        if attempts == 1 { "attempt" } else { "attempts" }
+    )
+}
+
 fn tree_fingerprint(tree: &str) -> Fingerprint {
     Fingerprint::of(&["tree", tree])
 }
@@ -224,7 +232,7 @@ impl Run<'_> {
             if let Some(stall) = stall {
                 return Err(Flow::failed(
                     FailureKind::NoProgress,
-                    format!("after {attempt} attempts: {stall}"),
+                    format!("after {}: {stall}", counted(attempt)),
                 ));
             }
             last = Some(check);
@@ -233,16 +241,27 @@ impl Run<'_> {
         let empty = last
             .as_ref()
             .is_some_and(|check| check["verdict"].as_str() == Some("empty"));
+        // A builder that was cut short explains an attempt that got
+        // nowhere better than the gates do.
+        let ended = self
+            .done_text(&format!("build.agent.{attempts}"), "status")
+            .filter(|status| *status != "completed")
+            .map(|status| format!("; the last call of the builder ended as {status}"))
+            .unwrap_or_default();
         Err(if empty {
             Flow::failed(
                 FailureKind::NoProgress,
-                format!("{attempts} attempts, and the last one changed nothing"),
+                format!(
+                    "{}, and the last one changed nothing{ended}",
+                    counted(attempts)
+                ),
             )
         } else {
             Flow::failed(
                 FailureKind::GateFailed,
                 format!(
-                    "the build gates did not pass in {attempts} attempts; last: {}",
+                    "the build gates did not pass in {}; last: {}{ended}",
+                    counted(attempts),
                     last.as_ref()
                         .and_then(|check| check["gates"].as_str())
                         .unwrap_or("nothing on record")
