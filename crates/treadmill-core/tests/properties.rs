@@ -7,8 +7,9 @@ use std::time::Duration;
 use proptest::prelude::*;
 use serde_json::Value;
 use treadmill_core::{
-    Action, CampaignState, CampaignStatus, Disposition, Event, FailureKind, HaltReason, IdleReason,
-    IterationOutcome, Phase, PhaseOutcome, PhaseState, Policy, StepState, Timestamp, decide,
+    Action, Backoff, CampaignState, CampaignStatus, Disposition, Event, FailureKind, HaltReason,
+    IdleReason, IterationOutcome, Phase, PhaseOutcome, PhaseState, Policy, StepState, Timestamp,
+    Usage, decide,
 };
 
 const T0: Timestamp = Timestamp::UNIX_EPOCH;
@@ -42,9 +43,39 @@ fn check_invariants(state: &CampaignState) -> Result<(), TestCaseError> {
     // Iteration numbers are contiguous: every finished one bumped the counter.
     prop_assert_eq!(state.next_iter, totals.iterations + 1);
 
+    // The budget books agree with each other. Every started iteration was
+    // counted once; the window is in time order and never holds more than
+    // the total; an iteration never spent more than the campaign, nor a
+    // phase more than its iteration.
+    let spent = &state.budget;
+    prop_assert_eq!(
+        spent.total.iterations,
+        totals.iterations + u64::from(state.current.is_some())
+    );
+    prop_assert!(
+        spent
+            .window
+            .iter()
+            .zip(spent.window.iter().skip(1))
+            .all(|(earlier, later)| earlier.at <= later.at)
+    );
+    let windowed = spent
+        .window
+        .iter()
+        .fold(Usage::ZERO, |sum, entry| sum.saturating_add(entry.usage));
+    prop_assert!(windowed.cost_micros <= spent.total.cost_micros);
+    prop_assert!(windowed.iterations <= spent.total.iterations);
+
     let Some(iteration) = &state.current else {
         return Ok(());
     };
+    prop_assert!(iteration.usage.cost_micros <= spent.total.cost_micros);
+    let by_phase: u64 = iteration
+        .phase_usage
+        .iter()
+        .map(|usage| usage.cost_micros)
+        .sum();
+    prop_assert!(by_phase <= iteration.usage.cost_micros);
     // I5: the open iteration is the next one.
     prop_assert_eq!(iteration.iter, state.next_iter);
 
@@ -156,6 +187,18 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
             Action::Wait { until: None, .. } => {
                 // The external condition is met.
                 record(&mut state, now, Event::WaitCleared {})?;
+            }
+            Action::StartWait { until, .. } => {
+                // The pause after a failed iteration: it lies in the future
+                // and only ever comes between iterations.
+                prop_assert!(*until > now);
+                prop_assert!(state.current.is_none());
+                prop_assert!(state.breaker.backoff_due);
+            }
+            Action::Pause { .. } => {
+                return Err(TestCaseError::fail(
+                    "a campaign without budgets was paused by the engine",
+                ));
             }
             Action::Halt {
                 reason:
@@ -409,6 +452,29 @@ fn any_event() -> impl Strategy<Value = Event> {
             reason: "w".into(),
         }),
         Just(Event::WaitCleared {}),
+        (
+            prop::option::of(0_u64..4),
+            prop::option::of(any_phase()),
+            0_u64..3,
+            0_u64..2,
+        )
+            .prop_map(
+                |(iter, phase, cost_micros, iterations)| Event::BudgetCharged {
+                    iter,
+                    phase,
+                    usage: Usage {
+                        cost_micros,
+                        iterations,
+                        ..Usage::ZERO
+                    },
+                    estimated: false,
+                    source: "s".into(),
+                }
+            ),
+        Just(Event::WaitSet {
+            until: Some(Timestamp::UNIX_EPOCH),
+            reason: treadmill_core::WAIT_BACKOFF.into(),
+        }),
         Just(Event::LedgerRepaired { dropped_bytes: 1 }),
         Just(Event::LedgerRewound {
             known_seq: 9,
@@ -428,8 +494,16 @@ proptest! {
         choices in prop::collection::vec(any::<u8>(), 0..600),
         breaker_threshold in 0_u32..5,
         max_phase_attempts in 1_u32..5,
+        with_backoff in any::<bool>(),
     ) {
-        simulate(&choices, Policy { breaker_threshold, max_phase_attempts })?;
+        let policy = Policy {
+            breaker_threshold,
+            max_phase_attempts,
+            // Half the runs pause after a failed iteration, half do not.
+            backoff: if with_backoff { Policy::default().backoff } else { Backoff::DISABLED },
+            ..Policy::default()
+        };
+        simulate(&choices, policy)?;
     }
 
     /// With nothing going wrong for long enough, iterations do finish.

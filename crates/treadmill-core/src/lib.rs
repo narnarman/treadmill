@@ -30,19 +30,43 @@
 //! # Ok::<(), treadmill_core::TransitionError>(())
 //! ```
 
+mod backoff;
+mod budget;
+mod config;
 mod decide;
 mod event;
+mod fingerprint;
+mod normalize;
 mod phase;
+mod progress;
 mod state;
 mod time;
+mod verdict;
 
+pub use backoff::Backoff;
+pub use budget::{
+    BudgetPolicy, BudgetState, DAILY_WINDOW, Dimension, Exhausted, Limits, Scope, Usage,
+    WindowEntry,
+};
+pub use config::{
+    CONFIG_VERSION, CampaignConfig, Config, ConfigError, GateConfig, MAX_GATE_RETRIES,
+    MAX_NAME_LEN, Problem, SandboxConfig, SandboxKind, Stage, is_valid_campaign_name,
+    is_valid_gate_name, parse_duration, parse_size,
+};
 pub use decide::{Action, IdleReason, Policy, decide};
 pub use event::{
     Disposition, Event, EventCodecError, FailureKind, HaltReason, IterationOutcome, PhaseOutcome,
+    WAIT_BACKOFF, WAIT_DAILY_BUDGET,
 };
+pub use fingerprint::{Fingerprint, ParseFingerprintError};
+pub use normalize::{normalize_output, strip_control_sequences};
 pub use phase::Phase;
+pub use progress::{
+    Attempt, FailedGate, NoProgressPolicy, Stall, Tracker, detect_stall, failure_fingerprint,
+};
 pub use state::{
     Breaker, CampaignInfo, CampaignState, CampaignStatus, IterationState, MAX_STEP_KEY_LEN,
     PhaseState, StepState, Totals, TransitionError, Wait,
 };
 pub use time::{ParseTimestampError, Timestamp, TimestampRangeError};
+pub use verdict::{GateOutcome, GateStatus, Verdict, gate_verdict};

@@ -13,15 +13,25 @@ publish = false
 
 [workspace.dependencies]
 treadmill-core = { path = "crates/treadmill-core" }
+treadmill-engine = { path = "crates/treadmill-engine" }
 treadmill-ledger = { path = "crates/treadmill-ledger" }
+treadmill-proc = { path = "crates/treadmill-proc" }
 
 clap = { version = "4.5", features = ["derive", "env"] }
 serde = { version = "1.0.200", features = ["derive"] }
 # float_roundtrip: a number read back from the journal must equal the number
 # that was written, or a replayed state could differ from the live one.
 serde_json = { version = "1.0.120", features = ["float_roundtrip"] }
+# Safe wrappers for the system calls the process supervisor needs: signalling
+# a process group, waiting without reaping, polling a pipe.
+rustix = { version = "1.1", features = ["event", "process"] }
 sha2 = "0.11"
+# Turns SIGINT and SIGTERM into a flag, so that an interrupted command can
+# end its child processes instead of orphaning them.
+signal-hook = { version = "0.4", default-features = false }
 thiserror = "2"
+# Parsing only: the engine reads treadmill.toml and never writes it.
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
 
 proptest = "1.5"
 tempfile = "3.10"

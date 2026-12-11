@@ -3,10 +3,9 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::error::CliError;
+use treadmill_core::{MAX_NAME_LEN, is_valid_campaign_name};
 
-/// Longest accepted campaign name.
-const MAX_NAME_LEN: usize = 63;
+use crate::error::CliError;
 
 /// The environment variables that locate state, captured once so the lookup
 /// is a pure function.
@@ -31,18 +30,10 @@ impl Env {
     }
 }
 
-/// Checks a campaign name: `[a-z0-9][a-z0-9-]{0,62}`.
-///
-/// The name becomes a directory name and, later, part of branch names and
-/// unit names, so it is kept to what is safe everywhere.
+/// Checks a campaign name against the rule the configuration uses too
+/// ([`is_valid_campaign_name`]).
 pub(crate) fn validate_campaign_name(name: &str) -> Result<(), CliError> {
-    let mut bytes = name.bytes();
-    let first_ok = bytes
-        .next()
-        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-    let rest_ok =
-        bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-    if first_ok && rest_ok && name.len() <= MAX_NAME_LEN {
+    if is_valid_campaign_name(name) {
         Ok(())
     } else {
         Err(CliError::Usage(format!(

@@ -1,0 +1,50 @@
+# 이 저장소 자신의 게이트다. CI(.github/workflows/ci.yml)가 보는 것과 같은 항목을
+# `treadmill gate run`으로 로컬에서 돌려 볼 수 있다.
+#
+#   cargo build --release
+#   ./target/release/treadmill config check
+#   ./target/release/treadmill gate run --stage build     # 빠른 것만
+#   ./target/release/treadmill gate run                   # 전부
+#
+# 받는 키와 규칙: docs/plan/12-config-reference.md
+
+version = 1
+
+[campaign]
+name = "treadmill"
+
+[loop.no_progress]
+unchanged_tree = 2
+same_failure = 3
+oscillation = true
+
+# 게이트는 선언한 순서대로 돈다. 필수 게이트가 실패하면 뒤의 것은 돌리지 않는다.
+
+[[gate]]
+name = "fmt"
+run = "cargo fmt --all --check"
+timeout = "2m"
+
+[[gate]]
+name = "clippy"
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+timeout = "15m"
+idle_timeout = "10m"
+
+[[gate]]
+name = "test"
+run = "cargo test --workspace --locked"
+timeout = "20m"
+idle_timeout = "10m"
+
+[[gate]]
+name = "doc"
+run = "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --document-private-items --locked"
+stage = "experiment"
+timeout = "10m"
+
+# 게이트의 환경은 비운 채 시작한다. PATH와 HOME 같은 기본 변수만 넘어간다.
+# rustup과 cargo의 위치를 환경 변수로 옮겨 둔 경우에 필요한 이름을 더한다.
+[sandbox]
+kind = "none"
+env_allow = ["CARGO_HOME", "RUSTUP_HOME"]

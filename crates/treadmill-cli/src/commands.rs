@@ -11,7 +11,8 @@ use treadmill_core::{
 use treadmill_ledger::{Error as LedgerError, Head, RunLock, ScanReport, scan_anchored};
 
 use crate::campaign::{AnchorPolicy, Campaign, Layout, OpenNotes, read_anchor, replay_read_only};
-use crate::cli::{Cli, Command, LedgerCommand};
+use crate::checks;
+use crate::cli::{Cli, Command, ConfigCommand, GateCommand, LedgerCommand};
 use crate::error::CliError;
 use crate::paths::{Env, resolve_state_dir, validate_campaign_name};
 
@@ -26,16 +27,16 @@ pub(crate) struct Io<'a> {
 }
 
 impl Io<'_> {
-    fn say(&mut self, text: std::fmt::Arguments<'_>) -> Result<(), CliError> {
+    pub(crate) fn say(&mut self, text: std::fmt::Arguments<'_>) -> Result<(), CliError> {
         writeln!(self.out, "{text}").map_err(CliError::Output)
     }
 
-    fn note(&mut self, text: std::fmt::Arguments<'_>) {
+    pub(crate) fn note(&mut self, text: std::fmt::Arguments<'_>) {
         // A failure to print a notice must not fail the command.
         let _ = writeln!(self.err, "treadmill: {text}");
     }
 
-    fn json(&mut self, value: &impl Serialize) -> Result<(), CliError> {
+    pub(crate) fn json(&mut self, value: &impl Serialize) -> Result<(), CliError> {
         let text = serde_json::to_string_pretty(value)
             .map_err(|error| CliError::Internal(error.to_string()))?;
         self.say(format_args!("{text}"))
@@ -49,17 +50,26 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         .campaign
         .as_deref()
         .filter(|name| !name.is_empty());
-    let root = resolve_state_dir(cli.location.state_dir.as_deref(), campaign, env)?;
-    let layout = Layout::new(root);
+    // Only the commands that work on a campaign need its state directory;
+    // the others must not fail for lack of one.
+    let layout =
+        || resolve_state_dir(cli.location.state_dir.as_deref(), campaign, env).map(Layout::new);
 
     match &cli.command {
-        Command::Init { mission } => init(&layout, campaign, mission, now, io),
-        Command::Status { json } => status(&layout, campaign, *json, now, io),
-        Command::Pause { reason } => pause(&layout, campaign, reason, now, io),
-        Command::Resume => resume(&layout, campaign, now, io),
+        Command::Init { mission } => init(&layout()?, campaign, mission, now, io),
+        Command::Status { json } => status(&layout()?, campaign, *json, now, io),
+        Command::Pause { reason } => pause(&layout()?, campaign, reason, now, io),
+        Command::Resume => resume(&layout()?, campaign, now, io),
         Command::Ledger { command } => match command {
-            LedgerCommand::Verify { json } => verify(&layout, *json, io),
-            LedgerCommand::AcceptLoss { confirm } => accept_loss(&layout, *confirm, now, io),
+            LedgerCommand::Verify { json } => verify(&layout()?, *json, io),
+            LedgerCommand::AcceptLoss { confirm } => accept_loss(&layout()?, *confirm, now, io),
+        },
+        Command::Config {
+            command: ConfigCommand::Check { file },
+        } => checks::config_check(&file.config, io),
+        Command::Gate { command } => match command {
+            GateCommand::List { file, json } => checks::gate_list(&file.config, *json, io),
+            GateCommand::Run(args) => checks::gate_run(args, now, io),
         },
     }
 }
@@ -415,6 +425,8 @@ fn describe_next(action: &Action) -> String {
             reason,
         } => format!("wait for {reason}"),
         Action::ClearWait => "end the wait: its deadline has passed".to_owned(),
+        Action::StartWait { until, reason } => format!("wait until {until} ({reason})"),
+        Action::Pause { reason } => format!("pause the campaign: {reason}"),
         Action::Halt { reason } => format!("halt ({})", describe_halt(reason)),
         Action::StartIteration { iter } => format!("start iteration {iter}"),
         Action::StartPhase { iter, phase } => format!("start {phase} of iteration {iter}"),

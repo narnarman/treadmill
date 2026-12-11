@@ -166,14 +166,17 @@ for record in journal:  state.apply(record.ts, decode(record))
 | `step.failed` | `iter`, `key`, `error` | 스텝 실패. |
 | `change.disposed` | `iter`, `disposition` | 변경의 처분: 병합, 닫음, 사람에게 넘김. |
 | `iteration.finished` | `iter`, `outcome` | 이터레이션 끝. |
-| `wait.set` | `until`, `reason` | 대기 시작. |
+| `wait.set` | `until`, `reason` | 대기 시작. 엔진이 스스로 거는 사유는 `backoff`(실패 뒤 간격)와 `budget.daily`(하루 예산이 풀릴 때까지)다. |
 | `wait.cleared` | | 대기 해제. |
+| `budget.charged` | `usage`, `source`, 선택: `iter`, `phase`, `estimated` | 사용량 차감(M1). `usage`는 벽시계 밀리초, 입력·출력 토큰, 비용(백만분의 일 달러), 에이전트 실행 횟수다. |
 | `ledger.repaired` | `dropped_bytes` | 찢긴 꼬리를 잘라냄. |
 | `ledger.rewound` | `known_seq`, `known_hash`, `head_seq` | 확인된 레코드가 사라진 저널을 운영자가 받아들임. |
 
 `ledger.*` 이벤트는 캠페인이 아니라 저널 파일에 관한 사실이다. 어떤 상태에서도, 캠페인 생성 전에도 기록할 수 있고 상태를 바꾸지 않는다.
 
-M1 이후에 추가될 것: `exec.started`, `exec.finished`(사용량 포함), `gate.result`, `experiment.result`, `verdict.recorded`, `budget.charged`, `plan.accepted`.
+`budget.charged`의 규칙은 다음과 같다. `phase`를 적으려면 `iter`가 있어야 하고, `iter`는 열려 있는 이터레이션이어야 하며, `phase`는 실행 중인 단계여야 한다. 끝난 단계에 뒤늦게 비용을 얹을 수 없다. 이터레이션 수는 이 이벤트로 차감하지 않는다. `iteration.started`가 스스로 센다. `iter` 없이 차감하면 하루와 누적 범위에만 들어간다. 캠페인이 일시정지나 정지 상태여도 차감은 기록할 수 있다. 이미 쓴 돈은 상태와 상관없이 사실이기 때문이다.
+
+M2 이후에 추가될 것: `exec.started`, `exec.finished`(사용량 포함), `gate.result`, `experiment.result`, `verdict.recorded`, `plan.accepted`.
 
 ## 7. 이어받기
 
@@ -250,6 +253,8 @@ ensure_change(head, base):
 
 - 대상은 상태 디렉터리의 `lock` 파일이다. `flock(LOCK_EX | LOCK_NB)`로 잡는다.
 - 파일 내용(PID)은 `status` 출력을 위한 정보일 뿐 판단에 쓰지 않는다. 락 파일은 지우지 않는다. 지우면 두 프로세스가 같은 이름의 서로 다른 파일을 잠글 수 있다.
+- 락 파일은 close-on-exec로 연다. `flock`은 프로세스가 아니라 열린 파일에 걸리고 자식 프로세스는 부모의 열린 파일을 물려받으므로, 이 표시가 없으면 엔진이 띄운 게이트나 에이전트가 락을 함께 쥐게 된다. 표시가 있으면 자식이 자기 프로그램을 시작하는 순간 사본이 닫힌다. 엔진보다 오래 사는 자식이 있어도 다음 엔진은 락을 잡을 수 있다(`crates/treadmill-ledger/tests/lock.rs`).
+- fork와 exec 사이의 짧은 순간에는 자식이 사본을 쥔다. 그래서 여러 스레드가 프로세스를 띄우는 중인 프로세스에서는 락을 놓은 직후에도 한순간 더 잡혀 있을 수 있다. 엔진은 락을 프로세스가 사는 동안 쥐고 종료로 놓으므로 영향이 없다. 테스트에서 "엔진이 도는 중"을 흉내 낼 때는 같은 이유로 락을 별도 프로세스가 쥐게 한다.
 - 읽기 전용 명령(`status`, `ledger verify`)은 락을 쥐지 않고 읽는다. 추가 전용 파일이므로 읽는 쪽은 마지막 줄이 쓰이는 중일 수 있다는 것만 감안한다. 그 모습은 찢긴 꼬리와 같고, 읽기 전용 명령은 꼬리를 보고만 하고 자르지 않는다.
 - `status`는 엔진이 도는지 알려 주려고 락을 한순간 잡았다 놓는다. 그 순간에 시작한 틱은 락을 못 잡고 다음 틱으로 넘어간다. M4에서 생존 신호 파일이 이 탐침을 대신한다.
 
