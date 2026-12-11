@@ -223,7 +223,7 @@ api_key_env = ""                 # 로컬은 비움
 
 **단계별 틀(M2 3부).** 틀은 셋이다. `plan.md`, `build.md`, `feedback.md`. 실험 단계는 에이전트를 부르지 않으므로 틀이 없다. 원본은 `crates/treadmill-engine/prompts/`에 있고 바이너리에 들어간다. 대상 레포의 base 브랜치에 `.treadmill/prompts/<같은 이름>`이 있으면 그것을 쓴다. 워크트리의 것은 읽지 않는다. 에이전트가 이터레이션 안에서 자기 지시를 고쳐 쓸 수 없고, 병합된 변경으로만 바뀐다. 재정의한 틀은 64KiB까지이고, 문법 오류가 있으면 그 이터레이션은 시작하지 못하고 틱이 설정 오류로 끝난다.
 
-틀이 쓸 수 있는 값은 14개다.
+틀이 쓸 수 있는 값은 15개다.
 
 | 값 | 내용 |
 |---|---|
@@ -231,6 +231,7 @@ api_key_env = ""                 # 로컬은 비움
 | `campaign`, `iteration`, `attempt` | 캠페인 이름, 이터레이션 번호, 이 단계에서 몇 번째 호출인지 |
 | `iteration_dir`, `plan_file`, `plan_doc`, `report_file`, `backlog_dir` | 산출물을 쓸 경로 |
 | `gates` | 게이트의 이름, 단계, 필수 여부, 명령 |
+| `merge_rules` | 게이트를 통과한 변경이 어떻게 되는지(PLAN, BUILD). 병합 모드, 크기 상한, 테스트 삭제, 보호 경로, 의존성 정책을 한 줄씩. 캠페인이 더한 패턴은 여덟 개까지 적는다([05](05-git-forge-merge.md) 5.2절) |
 | `history` | 최근 여덟 이터레이션이 어떻게 끝났는지, 한 줄씩(PLAN) |
 | `plan` | 받아들인 `plan.json`의 전문(BUILD, FEEDBACK) |
 | `experiment` | 실험 결과 요약(FEEDBACK) |

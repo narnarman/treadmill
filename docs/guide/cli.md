@@ -129,7 +129,7 @@ a tick can run; look at the 1 warning
 | `config` | base 브랜치의 `treadmill.toml`을 읽을 수 있고 규칙에 맞는지 |
 | `executor` | 실행기마다 그 프로그램이 `PATH`에 있고 실행할 수 있는지 |
 | `gates` | 필수 게이트가 있는지 |
-| `merge` | 병합 모드가 무엇이고 그것이 무엇을 뜻하는지 |
+| `merge` | 병합 모드가 무엇이고 그것이 무엇을 뜻하는지. 의존성 파일을 건드린 변경이 어떻게 되는지(`auto` 모드이거나 `deny`일 때 한 줄 더) |
 | `forge` | 설정이 고른 포지를 여기서 쓸 수 있는지. `github`이면 curl이 있는지, 토큰 변수가 있는지, GitHub가 그 토큰을 받는지, 레포에 쓸 수 있는지, 레포가 squash 병합을 허용하는지 |
 | `git access` | (`github`, https 원격) git이 받아 오고 푸시할 때 토큰을 내는지, 이 기계의 git 설정에 맡기는지 |
 | `checks` | (`github`, `auto` 모드) 병합 전에 GitHub의 체크를 기다리는지, 얼마나 기다리는지 |
@@ -266,6 +266,7 @@ no progress unchanged tree: 2 in a row, same failure: 3 in a row, oscillation: o
 executors   cloud: preset claude-code v1, runs `claude -p --output-format stream-json --verbose --permission-mode acceptEdits`, prompt by stdin, usage from claude-json, at most 45m and 15m of silence, also sees ANTHROPIC_API_KEY
             local: runs `./agent.sh {prompt_file}`, prompt by file, usage from nothing (time only), at most 20m
 phases      plan: cloud, build: local, feedback: cloud
+merge       mode review; left to a person above 800 lines or 40 files; dependency files: review
 ```
 
 `executors` 줄은 프리셋과 설정을 합친 **최종 명령줄**이다. 에이전트로 무엇이 실행되는지는 이 줄을 보면 된다. 실행기가 없으면 `executors   none`이고, 그 설정으로는 게이트만 돌릴 수 있다.
@@ -343,7 +344,7 @@ output   /tmp/treadmill-gates-4242-1796950000000000
 
 ## 사람에게 넘어온 변경
 
-엔진이 병합하지 않고 사람에게 넘기는 경우가 있다. 병합 모드가 `review`일 때(기본값)는 통과한 변경 전부가 그렇고, `auto`일 때는 정책에 걸린 변경만 그렇다. 보호 경로를 건드렸거나, 테스트 파일을 지웠거나, 변경이 상한보다 크거나, base가 거듭 움직여 세 번을 따라가도 병합하지 못한 경우다. 이터레이션은 `escalated`로 끝나고, 틱은 이렇게 알린다.
+엔진이 병합하지 않고 사람에게 넘기는 경우가 있다. 병합 모드가 `review`일 때(기본값)는 통과한 변경 전부가 그렇고, `auto`일 때는 정책에 걸린 변경만 그렇다. 보호 경로를 건드렸거나, 의존성 파일을 건드렸거나, 테스트 파일을 지웠거나, 변경이 상한보다 크거나, base가 거듭 움직여 세 번을 따라가도 병합하지 못한 경우다. 이터레이션은 `escalated`로 끝나고, 틱은 이렇게 알린다.
 
 ```
 now:  waiting for a person to decide the change of iteration 1 (branch treadmill/i000001): merge it into the base branch, or delete the branch to turn it down
@@ -371,6 +372,28 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 - 결정을 미루면서 캠페인도 세워 두려면 그대로 두면 된다. 틱은 기다리기만 한다.
 
 `github` 포지에서는 같은 일이 PR의 병합과 닫기가 된다. 넘긴 이유와 실험 결과는 PR의 코멘트에 있고, 받아들이려면 PR을 병합하고 물리치려면 닫는다. 병합 방식은 무엇이든 된다. 엔진은 다음 틱에 PR의 상태를 읽는다.
+
+### 의존성을 건드린 변경
+
+의존성 파일은 프로젝트가 무엇을 내려받아 실행하는지를 정하는 파일이다. 매니페스트와 잠금 파일(`Cargo.toml`, `Cargo.lock`, `package.json`, `pyproject.toml`, `requirements*.txt`, `go.mod` 등), 패키지를 어디서 받을지 적는 파일(`.npmrc`, `pip.conf`, `.cargo/` 등), 남의 코드를 둔 디렉터리(`vendor/`, `node_modules/`, `third_party/`)다. 이런 파일을 건드린 변경을 어떻게 할지는 `merge.dependencies`가 정한다.
+
+| 값 | 엔진이 하는 일 |
+|---|---|
+| `"review"`(기본값) | 사람에게 넘긴다. 위와 같이 기다린다. 넘긴 이유는 `it changes what the project depends on: <파일들>`이다 |
+| `"deny"` | 닫는다. 이터레이션은 `rejected`로 끝나고 캠페인은 기다리지 않고 다음으로 간다. `review` 모드에서도 닫는다 |
+| `"allow"` | 다른 변경과 똑같이 판정한다. `auto` 모드에서는 `doctor`가 경고한다 |
+
+```toml
+[merge]
+mode = "auto"
+dependencies = "deny"                 # allow | review | deny
+dependency_paths = ["deps/**"]        # 기본 목록에 더할 패턴
+```
+
+- 파일의 내용은 보지 않는다. 매니페스트에서 버전 번호만 바꿔도 걸린다.
+- 계획과 빌드 에이전트는 프롬프트에서 이 규칙을 미리 듣는다. 그래도 건드리면 정책이 막는다.
+- 새 프로젝트의 첫 이터레이션은 대개 매니페스트를 만든다. 기본값에서는 그 변경이 사람에게 넘어온다. 뼈대를 먼저 만들어 base에 넣어 두면 그 뒤로는 의존성을 바꾸는 이터레이션만 넘어온다.
+- `allow`로 둘 때는 게이트에 의존성 감사(`cargo deny check`, `npm audit` 같은 것)를 넣어 두는 편이 좋다. 엔진은 패키지가 무엇인지 보지 않는다.
 
 ## 병합한 뒤에 base가 깨졌을 때
 
@@ -457,6 +480,7 @@ mode = "review"                       # 첫 실행은 review
 # require_ci = true                   # github에서는 기본으로 켜져 있다. auto 모드에서만 쓰인다
 # ci_timeout = "1h"
 # auto_revert = true                  # 병합이 base를 깨뜨렸을 때 되돌리는 PR을 엔진이 병합할지. 끄면 열기만 한다
+# dependencies = "review"             # 의존성 파일을 건드린 PR을 사람에게 넘길지(review), 닫을지(deny), 그냥 판정할지(allow)
 ```
 
 캠페인은 GitHub의 주소로 붙인다.
@@ -495,6 +519,7 @@ ok    git access  git presents the token in TREADMILL_FORGE_TOKEN to the remote
 |---|---|
 | 이 PR은 엔진이 병합하지 않게 | PR에 `treadmill:hold` 라벨을 단다. 엔진은 병합하지 않고 그 PR을 사람에게 넘긴다 |
 | 직접 받아들이기, 물리치기 | PR을 병합하거나 닫는다 |
+| 의존성을 바꾸는 PR은 아예 받지 않게 | `merge.dependencies = "deny"`. 엔진이 그런 PR을 닫는다. 기본값(`review`)에서는 사람에게 넘긴다([의존성을 건드린 변경](#의존성을-건드린-변경)) |
 | 되돌리는 PR은 엔진이 병합하지 않게 | `merge.auto_revert = false`. 엔진은 PR을 열기만 하고 사람을 기다린다. PR 하나만 막으려면 그 PR에 `treadmill:hold` 라벨을 단다 |
 | 캠페인을 세우기 | `treadmill pause` 또는 `treadmill stop`. GitHub의 이슈나 라벨로 세우는 기능은 아직 없다 |
 
