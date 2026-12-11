@@ -659,6 +659,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "treadmill-engine"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "treadmill-core",
+ "treadmill-proc",
+]
+
+[[package]]
 name = "treadmill-ledger"
 version = "0.0.0"
 dependencies = [
