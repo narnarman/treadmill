@@ -1360,6 +1360,12 @@ impl Workspace for Sim {
         subject: &str,
         message: &str,
     ) -> Result<Option<Oid>, PortError> {
+        if self.act(iter) == Act::LandsBrokenUndoRefused {
+            self.faults.alive()?;
+            return Err(PortError::new(
+                "the remote refused the branch that undoes the merge",
+            ));
+        }
         self.effect(|inner| {
             inner.held(merged)?;
             let Some(commit) = inner.commits.get(merged).cloned() else {
@@ -1459,6 +1465,17 @@ impl Sim {
 }
 
 impl Sim {
+    /// Whether the forge has merged the change with the work of `iter`.
+    fn merged(&self, iter: u64) -> bool {
+        let work = names::branch(iter);
+        self.inner
+            .borrow()
+            .audit
+            .merges
+            .iter()
+            .any(|merge| merge.head_branch == work)
+    }
+
     /// Somebody pushes to the base branch once more while the engine's
     /// gates run on what its merge left there, when the script of the
     /// iteration says so. It happens once.
@@ -1466,17 +1483,14 @@ impl Sim {
         if self.act(iter) != Act::LandsBrokenThenMoves {
             return;
         }
+        if !self.merged(iter)
+            || !self
+                .inner
+                .borrow_mut()
+                .happened
+                .insert((iter, "base moved after the merge"))
         {
-            let mut inner = self.inner.borrow_mut();
-            let work = names::branch(iter);
-            let merged = inner
-                .audit
-                .merges
-                .iter()
-                .any(|merge| merge.head_branch == work);
-            if !merged || !inner.happened.insert((iter, "base moved after the merge")) {
-                return;
-            }
+            return;
         }
         self.person_pushes(
             &format!("docs/after-{iter}.md"),
@@ -1698,12 +1712,12 @@ impl Forge for Sim {
         self.unreachable_once_and_then_held(head_branch)
             .map_err(forge_error)?;
         self.limited_once(head_branch)?;
-        let racing = iteration_of(head_branch).filter(|iter| {
-            matches!(
-                self.act(*iter),
-                Act::LandsBroken | Act::LandsBrokenThenMoves
-            )
-        });
+        if revert_of(head_branch).is_some_and(|iter| self.act(iter) == Act::LandsBrokenUndoStuck) {
+            return Err(forge_error(PortError::new(
+                "the forge failed to merge the change",
+            )));
+        }
+        let racing = iteration_of(head_branch).filter(|iter| self.act(*iter).lands_broken());
 
         // The checks, and the commit that is to become the new base.
         let prepared = self
@@ -2008,6 +2022,11 @@ impl Runner for Sim {
                 path: run.workdir.to_owned(),
             });
         };
+        if self.act(iter) == Act::LandsBrokenLookKills && self.merged(iter) {
+            // The gates take the engine down with them.
+            self.faults.die_at(1);
+            self.faults.point().map_err(gate_error)?;
+        }
         let seen = tracked(&seen);
         let run_number = {
             let mut inner = self.inner.borrow_mut();

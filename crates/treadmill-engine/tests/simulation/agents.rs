@@ -99,9 +99,31 @@ pub(crate) enum Act {
     /// The same, and somebody pushes once more while the engine looks at
     /// what its merge left behind.
     LandsBrokenThenMoves,
+    /// The same as [`LandsBroken`](Self::LandsBroken), and the remote takes
+    /// no branch that would undo the merge, however often it is offered.
+    LandsBrokenUndoRefused,
+    /// The same, and the gates kill the engine every time they run on what
+    /// the merge left behind.
+    LandsBrokenLookKills,
+    /// The same as [`LandsBroken`](Self::LandsBroken), and the forge fails
+    /// every time it is asked to merge the change that undoes the merge.
+    LandsBrokenUndoStuck,
 }
 
 impl Act {
+    /// Whether somebody else's push gets into the merge of this script, so
+    /// that the base branch fails a gate afterwards.
+    pub(crate) fn lands_broken(self) -> bool {
+        matches!(
+            self,
+            Self::LandsBroken
+                | Self::LandsBrokenThenMoves
+                | Self::LandsBrokenUndoRefused
+                | Self::LandsBrokenLookKills
+                | Self::LandsBrokenUndoStuck
+        )
+    }
+
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
     pub(crate) const ORDINARY: [Self; 30] = [
@@ -319,7 +341,7 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
             write(&path, &good)?;
             ask(StopAction::Stop);
         }
-        Act::LandsBroken | Act::LandsBrokenThenMoves => {
+        act if act.lands_broken() => {
             write(&path, &format!("{good}{}", claim(iter)))?;
         }
         _ => write(&path, &good)?,

@@ -64,6 +64,18 @@
 //! that the engine may not merge, or cannot, waits for a person like any
 //! change that is left to one.
 //!
+//! Once the merge is on record, the iteration does not end without a word
+//! on what became of it. A step that fails for good before the merge ends
+//! the phase and leaves the change open, for a person. After the merge
+//! nothing is open, and an iteration without that word would count as one
+//! that left the base branch alone: the next would start on a base branch
+//! that fails the gates, or that nobody has looked at. So a step that fails
+//! for good here is written down (`feedback.gave_up`), and the iteration
+//! ends by what the records say was reached, which is
+//! [`Disposition::Broken`] unless the gates passed or the undoing got as
+//! far as a change. The tick does the same for a phase it closes without
+//! running it, after too many deaths ([`Run::left_by_merge`]).
+//!
 //! # Waiting for the forge's checks
 //!
 //! The engine's gates are not the only judges of a change: a forge may run
@@ -132,6 +144,21 @@ fn check_names(names: &[String]) -> String {
     text
 }
 
+/// The step that notes that a step after the merge failed for good, and
+/// what the iteration ends as because of it.
+const GAVE_UP: &str = "feedback.gave_up";
+
+/// The steps that follow a merge, in the order they are gone through.
+const AFTER_MERGE: [&str; 7] = [
+    "feedback.verify",
+    "feedback.revert.push",
+    "feedback.revert.change",
+    "feedback.revert.checks.start",
+    "feedback.revert.checks",
+    "feedback.revert.merge",
+    "feedback.comment",
+];
+
 /// How much of a plan's title goes into the first line of a commit
 /// message, in bytes. With the words around it the line stays within
 /// [`treadmill_forge::MAX_SUBJECT_BYTES`], which a forge keeps as it is.
@@ -149,6 +176,19 @@ fn revert_subject(iter: u64, title: &str) -> String {
     format!(
         "Revert \"{}\" (iteration {iter})",
         clip(title.trim(), MAX_TITLE_BYTES)
+    )
+}
+
+/// What the gates found on the base branch after a merge, in one line,
+/// from the result of the step that ran them.
+fn broke_text(verified: &Value) -> String {
+    let gates = verified["gates"].as_str().unwrap_or("").trim();
+    clip(
+        &format!(
+            "the gates did not pass on the base branch with the merged change ({})",
+            gates.replace('\n', "; ")
+        ),
+        400,
     )
 }
 
@@ -885,10 +925,129 @@ impl Run<'_> {
         })
     }
 
+    /// What became of a change the engine merged, as far as the records of
+    /// the steps say. `None` when the engine merged nothing.
+    ///
+    /// This is for a feedback phase that ends after the merge without a
+    /// disposition: a step failed for good, or the engine died in the phase
+    /// too often. Whatever was not reached counts against the merge. A
+    /// base branch nobody has looked at is treated like one that fails the
+    /// gates, because the next iteration would build on it either way.
+    pub(crate) fn left_by_merge(&self) -> Option<Disposition> {
+        let merged = self.own_merge()?;
+        if let Some(noted) = self
+            .done(GAVE_UP)
+            .and_then(|gave_up| serde_json::from_value(gave_up["result"].clone()).ok())
+        {
+            return Some(noted);
+        }
+        if oid_of(merged, "commit").is_none() {
+            return Some(Disposition::Merged);
+        }
+        let Some(verified) = self.done("feedback.verify") else {
+            return Some(Disposition::Broken);
+        };
+        if verified["result"].as_str() != Some("failed") {
+            return Some(Disposition::Merged);
+        }
+        let undone = self
+            .done("feedback.revert.merge")
+            .is_some_and(|undone| undone["result"].as_str() == Some("merged"));
+        Some(if undone {
+            Disposition::Reverted
+        } else if self.done("feedback.revert.change").is_some() {
+            // The undoing is proposed, and a person has the word.
+            Disposition::Escalated
+        } else {
+            Disposition::Broken
+        })
+    }
+
     /// What follows a merge of the engine's own: the commit that landed is
     /// looked at, and undone when the base branch does not pass the gates
     /// with it. See the module documentation.
+    ///
+    /// However that goes, it ends with a word on what became of the merge.
     fn after_merge(
+        &mut self,
+        iter: u64,
+        accepted: &Accepted,
+        id: &ChangeId,
+        merged: &Value,
+    ) -> Result<Disposition, Flow> {
+        if self.done(GAVE_UP).is_none() {
+            let said = match self.look_after_merge(iter, accepted, id, merged) {
+                Err(Flow::Finished(PhaseOutcome::Failed { detail, .. })) => detail,
+                other => return other,
+            };
+            // The step that failed and its last error, without the number
+            // of tries: an engine that died right after the last of them
+            // tries once more, and is to end up with the same words.
+            let why = AFTER_MERGE
+                .into_iter()
+                .find_map(|key| match self.step_state(key) {
+                    Some(StepState::Failed { error }) => {
+                        Some(format!("the step {key} kept failing, last with: {error}"))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(said);
+            // Written down first: the step that failed may work when it is
+            // tried again in a later tick, and the iteration is not to end
+            // one way in the comment and another way in the ledger.
+            let left = self.left_by_merge().unwrap_or(Disposition::Broken);
+            self.step(iter, GAVE_UP, json!({}), |_| {
+                Ok(json!({"result": snake(&left), "reason": why}))
+            })?;
+        }
+        let left = self.left_by_merge().unwrap_or(Disposition::Broken);
+        let why = format!(
+            "the engine could not finish what follows a merge ({})",
+            self.done_text(GAVE_UP, "reason")
+                .unwrap_or("no reason on record")
+        );
+        let broke = match self.done("feedback.verify") {
+            Some(verified) => broke_text(verified),
+            None => "it is not known whether the gates pass on the base branch with the merged \
+                     change"
+                .to_owned(),
+        };
+        let said = match left {
+            Disposition::Broken => {
+                let landed = merged["commit"].as_str().unwrap_or("unknown").to_owned();
+                let reason = clip(&format!("the merge was not undone: {why}; {broke}"), 500);
+                let body = format!(
+                    "## The base branch needs a look\n\nThis change was merged as `{landed}`. \
+                     Afterwards {why}.\n\nThe merge was not undone, and {broke}.\n\nThe \
+                     campaign pauses. Look at the base branch and repair it if it needs that, \
+                     then run `treadmill resume`.\n"
+                );
+                self.step(iter, "feedback.comment", json!({}), |run| {
+                    run.forge()?
+                        .upsert_comment(id, &names::marker(iter, "verify"), &body)?;
+                    Ok(json!({"reason": reason}))
+                })
+                .map(|_| left)
+            }
+            Disposition::Escalated => match self
+                .done_text("feedback.revert.change", "id")
+                .map(ChangeId::new)
+            {
+                Some(undoing) => self.leave_revert(iter, &undoing, &broke, &why),
+                None => Ok(left),
+            },
+            _ => Ok(left),
+        };
+        match said {
+            // The comment is for the person who comes to look. One that
+            // cannot be posted changes nothing about how the iteration ends.
+            Err(Flow::Finished(PhaseOutcome::Failed { .. })) => Ok(left),
+            other => other,
+        }
+    }
+
+    /// The way from a merge to a word on it, while every step works.
+    fn look_after_merge(
         &mut self,
         iter: u64,
         accepted: &Accepted,
@@ -977,13 +1136,7 @@ impl Run<'_> {
             )
         };
         let gates = verified["gates"].as_str().unwrap_or("").trim().to_owned();
-        let broke = clip(
-            &format!(
-                "the gates did not pass on the base branch with the merged change ({})",
-                gates.replace('\n', "; ")
-            ),
-            400,
-        );
+        let broke = broke_text(verified);
         let subject = merge_subject(iter, &accepted.plan.title);
         let title = revert_subject(iter, &accepted.plan.title);
         let message = format!(
@@ -1257,6 +1410,7 @@ impl Run<'_> {
                 "feedback.close",
                 "feedback.comment",
                 "feedback.revert.merge",
+                GAVE_UP,
             ]
             .into_iter()
             .find_map(|key| self.done_text(key, "reason"))

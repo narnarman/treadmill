@@ -349,8 +349,9 @@ pub enum Disposition {
     /// Merged, found to leave the base branch failing the gates, and taken
     /// out again by a second merge that undid the first.
     Reverted,
-    /// Merged, found to leave the base branch failing the gates, and still
-    /// in there: the engine could not undo its merge.
+    /// Merged and still in there, on a base branch that fails the gates
+    /// with it or that the engine could not look at: the engine could not
+    /// finish what follows its merge.
     Broken,
 }
 
@@ -370,8 +371,9 @@ pub enum IterationOutcome {
     /// branch did not pass the gates with it. Counts as a failure.
     Reverted,
     /// The change was merged, the base branch does not pass the gates with
-    /// it, and the engine could not undo the merge. Counts as a failure,
-    /// and the campaign pauses until an operator has looked.
+    /// it or could not be looked at, and the engine did not undo the merge.
+    /// Counts as a failure, and the campaign pauses until an operator has
+    /// looked.
     Broken,
 }
 

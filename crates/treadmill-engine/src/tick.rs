@@ -35,8 +35,8 @@ use std::time::Duration;
 use serde::Serialize;
 use treadmill_core::{
     Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    IdleReason, Phase, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW,
-    decide, rest, waits_for_a_person,
+    IdleReason, Phase, PhaseOutcome, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT,
+    WAIT_REVERT, WAIT_REVIEW, decide, rest, waits_for_a_person,
 };
 use treadmill_forge::{ChangeState, Forge, ForgeError};
 use treadmill_git::Oid;
@@ -319,10 +319,17 @@ impl Run<'_> {
                     // The next iteration reads the configuration afresh.
                     self.loaded = None;
                 }
+                Action::FailPhase { iter, phase, .. } => {
+                    if *phase == Phase::Feedback {
+                        self.dispose_of_a_merge(*iter)?;
+                    }
+                    if let Some(event) = action.event() {
+                        self.record(&event)?;
+                    }
+                }
                 Action::StartWait { .. }
                 | Action::Pause { .. }
                 | Action::Halt { .. }
-                | Action::FailPhase { .. }
                 | Action::SkipPhase { .. } => {
                     if let Some(event) = action.event() {
                         self.record(&event)?;
@@ -345,6 +352,24 @@ impl Run<'_> {
         Ok(TickEnd::Paused { reason })
     }
 
+    /// Says what became of a merge of the engine's own, before the feedback
+    /// phase of `iter` is closed as failed without having said it.
+    ///
+    /// An iteration that ends without a disposition counts as one that
+    /// left the base branch alone, and the next one starts. After a merge
+    /// that is wrong, whichever way the phase came to fail: a step that
+    /// failed for good outside what follows a merge, or an engine that died
+    /// in the phase as often as a phase may be taken over.
+    fn dispose_of_a_merge(&mut self, iter: u64) -> Result<(), EngineError> {
+        let said = self
+            .iteration()
+            .is_none_or(|iteration| iteration.disposition.is_some());
+        if !said && let Some(disposition) = self.left_by_merge() {
+            self.record(&Event::ChangeDisposed { iter, disposition })?;
+        }
+        Ok(())
+    }
+
     /// Runs a phase whose start record was just written, and records how it
     /// ended or why the engine let go of it. Returns the end of the tick
     /// when the tick ends here.
@@ -357,6 +382,9 @@ impl Run<'_> {
         };
         match result.map_err(|flow| self.settled(flow)) {
             Ok(outcome) | Err(Flow::Finished(outcome)) => {
+                if phase == Phase::Feedback && matches!(outcome, PhaseOutcome::Failed { .. }) {
+                    self.dispose_of_a_merge(iter)?;
+                }
                 self.record(&Event::PhaseFinished {
                     iter,
                     phase,

@@ -411,8 +411,9 @@ pub fn rest(state: &CampaignState, now: Timestamp) -> Option<Action> {
 /// Why a campaign pauses after a merge it could not undo, for the operator.
 fn broken_base_reason(iter: u64) -> String {
     format!(
-        "the merge of iteration {iter} left the base branch failing the gates, and the engine \
-         could not undo it; repair the base branch, then resume the campaign"
+        "the merge of iteration {iter} left the base branch failing the gates or unchecked, \
+         and the engine did not undo it; look at the base branch and repair it if it needs \
+         that, then resume the campaign"
     )
 }
 

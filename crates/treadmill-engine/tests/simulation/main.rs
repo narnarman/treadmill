@@ -294,7 +294,7 @@ impl Run {
         match self.sim.act(iter) {
             Act::BuildDeletesTest => self.sim.person_merges(iter),
             // What waits is the change that undoes a merge.
-            Act::LandsBroken => self.sim.person_merges_revert(iter),
+            Act::LandsBroken | Act::LandsBrokenUndoStuck => self.sim.person_merges_revert(iter),
             _ => self.sim.person_closes(iter),
         }
     }
@@ -970,6 +970,167 @@ fn a_merge_that_cannot_be_undone_pauses_the_campaign_until_the_base_branch_is_re
     run.assert_tidy();
 }
 
+#[test]
+fn a_merge_whose_undoing_fails_for_good_pauses_the_campaign() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 2 {
+            Act::LandsBrokenUndoRefused
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(
+        run.drive(3),
+        End::Idle(IdleReason::Paused),
+        "{}",
+        run.story(40)
+    );
+    // The gates failed on what the merge left, and the step that pushes
+    // the undoing failed as often as a step may. The iteration does not
+    // end as one that left the base branch alone.
+    assert_eq!(
+        run.outcomes(),
+        [IterationOutcome::Merged, IterationOutcome::Broken]
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.verify").unwrap()["result"],
+        "failed"
+    );
+    assert!(run.step_result(2, "feedback.revert.push").is_none());
+    let gave_up = run.step_result(2, "feedback.gave_up").unwrap();
+    assert_eq!(gave_up["result"], "broken");
+    assert_eq!(
+        gave_up["reason"],
+        "the step feedback.revert.push kept failing, last with: the remote refused the \
+         branch that undoes the merge"
+    );
+    let reason = run.step_result(2, "feedback.comment").unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.starts_with(
+            "the merge was not undone: the engine could not finish what follows a merge (the \
+             step feedback.revert.push kept failing, last with: the remote refused the branch \
+             that undoes the merge); the gates did not pass on the base branch with the merged \
+             change"
+        ),
+        "{reason}"
+    );
+    // The phase came to its end all the same, and cleared up.
+    assert_eq!(run.failure(2, Phase::Feedback), None);
+    assert!(run.sim.wrong_with_base().is_some());
+    run.assert_tidy();
+    assert_eq!(run.ledger.state().broken_base, Some(2));
+    assert_eq!(run.ledger.state().totals.broken, 1);
+
+    // A person repairs the base branch and resumes the campaign.
+    let clash = agents::clashing_file(2);
+    run.sim.person_prunes(|path| path != clash);
+    run.resume();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
+    run.assert_tidy();
+}
+
+#[test]
+fn an_undoing_the_forge_fails_to_merge_is_left_to_a_person() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 2 {
+            Act::LandsBrokenUndoStuck
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(2), End::Finished, "{}", run.story(40));
+    // The undoing was pushed and proposed, and its merge failed as often
+    // as a step may. That far the records go, so a person has the word.
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    assert!(run.step_result(2, "feedback.revert.change").is_some());
+    assert!(run.step_result(2, "feedback.revert.merge").is_none());
+    assert_eq!(
+        run.step_result(2, "feedback.gave_up").unwrap()["result"],
+        "escalated"
+    );
+    let reason = run.step_result(2, "feedback.comment").unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.starts_with(
+            "the change that undoes the merge is left for a person: the engine could not \
+             finish what follows a merge (the step feedback.revert.merge kept failing, last \
+             with:"
+        ),
+        "{reason}"
+    );
+    assert_eq!(run.failure(2, Phase::Feedback), None);
+    assert!(run.sim.wrong_with_base().is_some());
+    run.assert_tidy();
+    assert!(
+        run.sim
+            .inner
+            .borrow()
+            .remote
+            .contains_key("treadmill/revert-i000002")
+    );
+
+    // No iteration starts until the person has merged it.
+    let end = run.tick().unwrap().end;
+    assert!(
+        matches!(&end, TickEnd::Waiting { until: None, reason } if reason == WAIT_REVERT),
+        "{end:?}"
+    );
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
+    assert_eq!(run.sim.wrong_with_base(), None);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_merge_the_engine_dies_looking_at_every_time_pauses_the_campaign() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 2 {
+            Act::LandsBrokenLookKills
+        } else {
+            Act::Good
+        }
+    });
+    let mut deaths = 0;
+    let end = loop {
+        match run.drive(3) {
+            End::Died => {
+                deaths += 1;
+                assert!(deaths < 10, "the engine keeps walking into the same death");
+                run.sim.faults.revive();
+            }
+            end => break end,
+        }
+    };
+    // Three attempts are allowed by default; each of them died. The phase
+    // is given up, and nothing in it got to say what became of the merge.
+    assert_eq!(deaths, 3);
+    assert_eq!(
+        run.failure(2, Phase::Feedback),
+        Some(FailureKind::ResumeLimit)
+    );
+    // Nobody knows whether the base branch passes the gates with the
+    // merge, so nobody builds on it until a person has looked.
+    assert_eq!(end, End::Idle(IdleReason::Paused), "{}", run.story(40));
+    assert_eq!(
+        run.outcomes(),
+        [IterationOutcome::Merged, IterationOutcome::Broken]
+    );
+    assert!(run.step_result(2, "feedback.verify").is_none());
+    assert_eq!(run.ledger.state().broken_base, Some(2));
+
+    let clash = agents::clashing_file(2);
+    run.sim.person_prunes(|path| path != clash);
+    run.resume();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
+}
+
 /// The waits of the given kind that iteration `iter` went through, as the
 /// time each was set and the time it was to end.
 fn waits(run: &Run, iter: u64, reason: &str) -> Vec<(Timestamp, Timestamp)> {
@@ -1266,6 +1427,20 @@ fn dying_anywhere_while_a_merge_cannot_be_undone_changes_nothing() {
     die_everywhere_in(
         &plain_config(),
         Act::LandsBrokenThenMoves,
+        &End::Idle(IdleReason::Paused),
+    );
+}
+
+#[test]
+fn dying_anywhere_while_an_undoing_cannot_be_merged_changes_nothing() {
+    die_everywhere_in(&plain_config(), Act::LandsBrokenUndoStuck, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_an_undoing_fails_for_good_changes_nothing() {
+    die_everywhere_in(
+        &plain_config(),
+        Act::LandsBrokenUndoRefused,
         &End::Idle(IdleReason::Paused),
     );
 }

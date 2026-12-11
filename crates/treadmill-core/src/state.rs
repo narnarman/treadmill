@@ -37,10 +37,11 @@ pub struct CampaignState {
     pub totals: Totals,
     /// What the campaign has spent in total and in the last 24 hours.
     pub budget: BudgetState,
-    /// The iteration whose merge left the base branch failing the gates
-    /// without the engine being able to undo it. While this is set no
-    /// iteration starts: the campaign pauses, and an operator who resumes
-    /// it says by that that the base branch has been looked after.
+    /// The iteration whose merge left the base branch failing the gates,
+    /// or not looked at, without the engine being able to undo it. While
+    /// this is set no iteration starts: the campaign pauses, and an
+    /// operator who resumes it says by that that the base branch has been
+    /// looked after.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broken_base: Option<u64>,
     /// Time of the last applied event.
