@@ -245,8 +245,8 @@ pub trait Workspace {
     fn tree_dir(&self, iter: u64) -> PathBuf;
 
     /// Removes whatever carries the iteration's name: its working tree, its
-    /// branch here and its branch at the remote. An iteration starts from
-    /// nothing of its own.
+    /// branch here, and its branch and its revert branch at the remote. An
+    /// iteration starts from nothing of its own.
     ///
     /// # Errors
     ///
@@ -333,9 +333,10 @@ pub trait Workspace {
     /// Returns an error when the tree cannot be restored.
     fn restore(&self, iter: u64) -> Result<Oid, PortError>;
 
-    /// Makes the working tree hold exactly the content `tree`, an id that
-    /// [`snapshot`](Self::snapshot) returned earlier, apart from files the
-    /// repository ignores. The branch is not touched.
+    /// Makes the working tree hold exactly the content `tree`, apart from
+    /// files the repository ignores. `tree` is an id that
+    /// [`snapshot`](Self::snapshot) returned earlier, or a commit, whose
+    /// content is then meant. The branch is not touched.
     ///
     /// # Errors
     ///
@@ -388,6 +389,45 @@ pub trait Workspace {
     ///
     /// Returns an error when the branch cannot be deleted.
     fn drop_local_branch(&self, iter: u64) -> Result<(), PortError>;
+
+    /// Puts the undoing of `merged` on the iteration's revert branch at the
+    /// remote and returns it: one commit that comes right after `merged`
+    /// and holds exactly what the commit before `merged` held.
+    ///
+    /// Returns `None`, and pushes nothing, when `merged` is not one commit
+    /// that the engine's merge put on top of what was there before:
+    ///
+    /// * it has not exactly one commit before it, so there is no single
+    ///   content to go back to; or
+    /// * its message does not begin with the line `subject`, the first line
+    ///   of the message the engine gave its merge. The change then reached
+    ///   the base branch in another way, commit by commit for one, and the
+    ///   commit before `merged` may hold a part of it already. Putting that
+    ///   back would undo the change by half.
+    ///
+    /// A revert branch that already holds the undoing of `merged` is left
+    /// as it is and its commit returned, so that an engine that died after
+    /// the push proposes the same commit again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote cannot be reached, when the
+    /// repository does not have `merged`, or when the revert branch holds
+    /// something else.
+    fn push_revert(
+        &self,
+        iter: u64,
+        merged: &Oid,
+        subject: &str,
+        message: &str,
+    ) -> Result<Option<Oid>, PortError>;
+
+    /// Deletes the iteration's revert branch at the remote, if it is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote cannot be reached.
+    fn drop_revert_branch(&self, iter: u64) -> Result<(), PortError>;
 }
 
 /// The programs the engine runs: gates and agents.

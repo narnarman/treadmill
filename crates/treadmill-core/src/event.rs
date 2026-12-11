@@ -28,6 +28,19 @@ pub const WAIT_RATE_LIMIT: &str = "rate_limit";
 /// previous iteration. It has no deadline: the engine asks the forge.
 pub const WAIT_REVIEW: &str = "human_review";
 
+/// The `reason` of a wait for a person to decide about the change that
+/// undoes the merge of the previous iteration: the engine found the base
+/// branch failing the gates after that merge, proposed the undoing, and
+/// may not or cannot merge it. Like [`WAIT_REVIEW`], it has no deadline.
+pub const WAIT_REVERT: &str = "revert_review";
+
+/// Whether a wait with this `reason` is for a person's decision about a
+/// change. No clock ends such a wait: the engine asks the forge.
+#[must_use]
+pub fn waits_for_a_person(reason: &str) -> bool {
+    reason == WAIT_REVIEW || reason == WAIT_REVERT
+}
+
 /// The `reason` of a wait for the forge's own checks (continuous
 /// integration) to finish on a change that is about to be merged.
 pub const WAIT_CHECKS: &str = "checks";
@@ -333,6 +346,13 @@ pub enum Disposition {
     Closed,
     /// Left open for a human to decide.
     Escalated,
+    /// Merged, found to leave the base branch failing the gates, and taken
+    /// out again by a second merge that undid the first.
+    Reverted,
+    /// Merged and still in there, on a base branch that fails the gates
+    /// with it or that the engine could not look at: the engine could not
+    /// finish what follows its merge.
+    Broken,
 }
 
 /// How an iteration ended.
@@ -347,6 +367,14 @@ pub enum IterationOutcome {
     Abandoned,
     /// The change waits for a human decision.
     Escalated,
+    /// The change was merged and the merge was undone, because the base
+    /// branch did not pass the gates with it. Counts as a failure.
+    Reverted,
+    /// The change was merged, the base branch does not pass the gates with
+    /// it or could not be looked at, and the engine did not undo the merge.
+    /// Counts as a failure, and the campaign pauses until an operator has
+    /// looked.
+    Broken,
 }
 
 impl IterationOutcome {
@@ -358,6 +386,8 @@ impl IterationOutcome {
             Self::Rejected => "rejected",
             Self::Abandoned => "abandoned",
             Self::Escalated => "escalated",
+            Self::Reverted => "reverted",
+            Self::Broken => "broken",
         }
     }
 }
@@ -769,6 +799,40 @@ mod tests {
             assert_eq!(actual_kind, kind, "{event:?}");
             assert_eq!(actual_data, data, "{event:?}");
             assert_eq!(Event::from_parts(kind, data).unwrap(), event);
+        }
+    }
+
+    /// The names of the ways a change and an iteration can end are on disk
+    /// as well.
+    #[test]
+    fn the_words_for_how_things_ended_are_stable() {
+        for (disposition, word) in [
+            (Disposition::Merged, "merged"),
+            (Disposition::Closed, "closed"),
+            (Disposition::Escalated, "escalated"),
+            (Disposition::Reverted, "reverted"),
+            (Disposition::Broken, "broken"),
+        ] {
+            assert_eq!(serde_json::to_value(disposition).unwrap(), json!(word));
+            assert_eq!(
+                serde_json::from_value::<Disposition>(json!(word)).unwrap(),
+                disposition
+            );
+        }
+        for (outcome, word) in [
+            (IterationOutcome::Merged, "merged"),
+            (IterationOutcome::Rejected, "rejected"),
+            (IterationOutcome::Abandoned, "abandoned"),
+            (IterationOutcome::Escalated, "escalated"),
+            (IterationOutcome::Reverted, "reverted"),
+            (IterationOutcome::Broken, "broken"),
+        ] {
+            assert_eq!(serde_json::to_value(outcome).unwrap(), json!(word));
+            assert_eq!(outcome.as_str(), word);
+            assert_eq!(
+                serde_json::from_value::<IterationOutcome>(json!(word)).unwrap(),
+                outcome
+            );
         }
     }
 

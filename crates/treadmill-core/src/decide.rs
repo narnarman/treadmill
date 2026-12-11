@@ -230,9 +230,10 @@ impl Action {
 /// 1. A paused or halted campaign does nothing.
 /// 2. A recorded wait is honoured until its deadline.
 /// 3. A used-up total budget pauses the campaign.
-/// 4. With no open iteration: the breaker is checked, then the daily budget
-///    (wait until it frees up), then the pause that follows a failed
-///    iteration, and then an iteration starts.
+/// 4. With no open iteration: a base branch that a merge of the engine left
+///    broken pauses the campaign; then the breaker is checked, then the
+///    daily budget (wait until it frees up), then the pause that follows a
+///    failed iteration, and then an iteration starts.
 /// 5. In an open iteration, the first unsettled phase is failed (its budget
 ///    or its attempts are used up), skipped, held back by the daily budget,
 ///    resumed or started.
@@ -276,6 +277,11 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
     };
 
     let Some(iteration) = &state.current else {
+        if let Some(iter) = state.broken_base {
+            return Action::Pause {
+                reason: broken_base_reason(iter),
+            };
+        }
         let threshold = if state.breaker.probation {
             1
         } else {
@@ -400,6 +406,15 @@ pub fn rest(state: &CampaignState, now: Timestamp) -> Option<Action> {
             reason: wait.reason.clone(),
         },
     })
+}
+
+/// Why a campaign pauses after a merge it could not undo, for the operator.
+fn broken_base_reason(iter: u64) -> String {
+    format!(
+        "the merge of iteration {iter} left the base branch failing the gates or unchecked, \
+         and the engine did not undo it; look at the base branch and repair it if it needs \
+         that, then resume the campaign"
+    )
 }
 
 /// The iteration's or the phase's own budget, if one of them is used up.
@@ -817,6 +832,12 @@ mod tests {
 
     /// Runs one iteration in which everything passes and the change merges.
     fn merged_iteration(state: &mut CampaignState, policy: &Policy) {
+        disposed_iteration(state, policy, Disposition::Merged);
+    }
+
+    /// An iteration whose phases all pass and whose change ends as
+    /// `disposition`.
+    fn disposed_iteration(state: &mut CampaignState, policy: &Policy, disposition: Disposition) {
         assert!(matches!(
             step_with(state, policy),
             Action::StartIteration { .. }
@@ -828,19 +849,55 @@ mod tests {
             ));
             if phase == Phase::Feedback {
                 let iter = state.current.as_ref().unwrap().iter;
-                record(
-                    state,
-                    Event::ChangeDisposed {
-                        iter,
-                        disposition: Disposition::Merged,
-                    },
-                );
+                record(state, Event::ChangeDisposed { iter, disposition });
             }
             finish(state, phase, PhaseOutcome::Passed);
         }
         assert!(matches!(
             step_with(state, policy),
             Action::FinishIteration { .. }
+        ));
+    }
+
+    #[test]
+    fn a_merge_that_could_not_be_undone_pauses_the_campaign_until_it_is_resumed() {
+        let policy = Policy {
+            breaker_threshold: 1,
+            ..Policy::default()
+        };
+        let mut state = created();
+        disposed_iteration(&mut state, &policy, Disposition::Broken);
+
+        // The pause comes first, before the breaker and before the wait
+        // after a failure: its reason is the one an operator has to read.
+        let Action::Pause { reason } = step_with(&mut state, &policy) else {
+            panic!("the campaign did not pause");
+        };
+        assert!(reason.contains("iteration 1"), "{reason}");
+        assert!(reason.contains("base branch"), "{reason}");
+        assert_eq!(
+            decide(&state, T0, &policy),
+            Action::Idle {
+                reason: IdleReason::Paused
+            }
+        );
+
+        // Resumed, the campaign is what it would be after any failure: here
+        // the breaker has the next word.
+        record(&mut state, Event::CampaignResumed {});
+        assert!(matches!(
+            step_with(&mut state, &policy),
+            Action::Halt { .. }
+        ));
+    }
+
+    #[test]
+    fn a_merge_that_was_undone_is_a_failure_like_any_other() {
+        let mut state = created();
+        disposed_iteration(&mut state, &Policy::default(), Disposition::Reverted);
+        assert!(matches!(
+            decide(&state, T0, &Policy::default()),
+            Action::StartWait { ref reason, .. } if reason == WAIT_BACKOFF
         ));
     }
 

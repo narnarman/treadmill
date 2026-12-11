@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use treadmill_core::{
     CampaignStatus, Config, Event, FailureKind, IdleReason, IterationOutcome, Phase, PhaseOutcome,
-    Timestamp, WAIT_CHECKS, WAIT_RATE_LIMIT, WAIT_REVIEW,
+    Timestamp, WAIT_CHECKS, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, waits_for_a_person,
 };
 use treadmill_engine::ports::{Host, Ledger};
 use treadmill_engine::{EngineError, TickEnd, TickOptions, TickReport, World, tick};
@@ -61,7 +61,7 @@ run = "refuse BROKEN; leave build.log; leave cache/objects"
 [[gate]]
 name = "test"
 stage = "experiment"
-run = "refuse FAILS_TEST; leave test-report.xml"
+run = "refuse FAILS_TEST; unique claims; leave test-report.xml"
 
 [executor.fake]
 kind = "command"
@@ -82,6 +82,18 @@ kind = "github"
 /// No circuit breaker: scripts full of failures run to their end.
 fn plain_config() -> String {
     config("breaker_threshold = 0", "")
+}
+
+/// [`plain_config`] for a campaign whose engine proposes the undoing of a
+/// merge and leaves the merging of it to a person.
+fn without_auto_revert() -> String {
+    let config = plain_config();
+    let with_key = config.replace(
+        "mode = \"auto\"\n",
+        "mode = \"auto\"\nauto_revert = false\n",
+    );
+    assert_ne!(with_key, config);
+    with_key
 }
 
 fn seed(config: &str) -> Files {
@@ -135,8 +147,12 @@ impl Run {
 
     fn build(config: &str, script: impl Fn(u64) -> Act + 'static, keep_events: bool) -> Self {
         let parsed = Config::from_toml_str(config).unwrap();
-        let gates = parsed.gates.iter().map(|gate| gate.name.clone()).collect();
-        let sim = Sim::new(&seed(config), gates, script);
+        let gates: Vec<_> = parsed
+            .gates
+            .iter()
+            .map(|gate| (gate.name.clone(), gate.run.clone()))
+            .collect();
+        let sim = Sim::new(&seed(config), &gates, script);
         let ledger = SimLedger::new(
             sim.faults.clone(),
             parsed.policy.breaker_threshold,
@@ -158,7 +174,8 @@ impl Run {
     fn tick(&mut self) -> Result<TickReport, EngineError> {
         let cancel = Cancel::new();
         self.ticks += 1;
-        tick(
+        let finished = self.finished();
+        let result = tick(
             World {
                 host: &self.sim,
                 ledger: &mut self.ledger,
@@ -168,7 +185,41 @@ impl Run {
                 cancel: &cancel,
             },
             &self.options,
-        )
+        );
+        if self.finished() > finished {
+            self.check_base();
+        }
+        result
+    }
+
+    /// I14, looked at whenever an iteration has ended: the base branch
+    /// passes the gates, or the iteration says that it does not and what
+    /// became of that. A tick ends with the iteration it finishes, so the
+    /// base branch is still as that iteration left it.
+    fn check_base(&self) {
+        let Some(wrong) = self.sim.wrong_with_base() else {
+            return;
+        };
+        let iter = self.finished();
+        let reverting = self
+            .sim
+            .inner
+            .borrow()
+            .remote
+            .contains_key(&treadmill_engine::names::revert_branch(iter));
+        match self.outcomes().last() {
+            // Nobody may start work on it: the campaign pauses.
+            Some(IterationOutcome::Broken) => {
+                assert_eq!(self.ledger.state().broken_base, Some(iter));
+            }
+            // The undoing is proposed, and a person has the word.
+            Some(IterationOutcome::Escalated) if reverting => {}
+            other => panic!(
+                "I14: iteration {iter} ended {other:?} and left a base branch that fails the \
+                 gates ({wrong})\n{}",
+                self.story(30)
+            ),
+        }
     }
 
     fn finished(&self) -> u64 {
@@ -219,7 +270,7 @@ impl Run {
                     until: None,
                     reason,
                 } => {
-                    assert_eq!(reason, WAIT_REVIEW);
+                    assert!(waits_for_a_person(reason), "{reason}");
                     self.person_decides();
                     continue;
                 }
@@ -242,6 +293,8 @@ impl Run {
         let iter = self.ledger.state().next_iter - 1;
         match self.sim.act(iter) {
             Act::BuildDeletesTest => self.sim.person_merges(iter),
+            // What waits is the change that undoes a merge.
+            Act::LandsBroken | Act::LandsBrokenUndoStuck => self.sim.person_merges_revert(iter),
             _ => self.sim.person_closes(iter),
         }
     }
@@ -297,8 +350,11 @@ impl Run {
             if branch == BASE {
                 continue;
             }
-            let iter = world::iteration_of(branch).unwrap();
-            // The change of the last iteration may be waiting for a person.
+            // The change of the last iteration may be waiting for a person:
+            // the one with its work, or the one that undoes its merge.
+            let iter = world::iteration_of(branch)
+                .or_else(|| world::revert_of(branch))
+                .unwrap();
             assert!(
                 iter == finished && self.outcomes().last() == Some(&IterationOutcome::Escalated),
                 "the remote still has the branch {branch}"
@@ -307,10 +363,12 @@ impl Run {
         for (iter, outcome) in (1..).zip(self.outcomes()) {
             let kept = inner.local.contains_key(&iter);
             match outcome {
-                IterationOutcome::Merged => {
+                // The work is in the history of the base branch.
+                IterationOutcome::Merged
+                | IterationOutcome::Reverted
+                | IterationOutcome::Broken => {
                     assert!(!kept, "the branch of the merged iteration {iter} is left")
                 }
-                IterationOutcome::Escalated if iter < finished => {}
                 _ => {}
             }
         }
@@ -722,6 +780,357 @@ fn a_hold_placed_while_a_merge_waits_to_be_tried_again_is_kept() {
     assert_eq!(run.sim.inner.borrow().audit.merges.len(), 2);
 }
 
+#[test]
+fn a_merge_that_breaks_the_base_branch_is_undone() {
+    let run = around(Act::LandsBroken);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Reverted);
+
+    // The gates had passed on the change, and the forge was asked to merge
+    // exactly that. What it put on the base branch was something else.
+    assert_eq!(
+        run.step_result(2, "feedback.merge.1").unwrap()["result"],
+        "merged"
+    );
+    let verified = run.step_result(2, "feedback.verify").unwrap();
+    assert_eq!(verified["result"], "failed");
+    assert_eq!(verified["failed"], serde_json::json!(["test"]));
+    assert_eq!(
+        run.step_result(2, "feedback.revert.push").unwrap()["result"],
+        "pushed"
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.revert.checks").unwrap()["state"],
+        "passed"
+    );
+    let undone = run.step_result(2, "feedback.revert.merge").unwrap();
+    assert_eq!(undone["result"], "merged");
+    assert_eq!(
+        undone["reason"],
+        "the merge was undone: the gates did not pass on the base branch with the merged change \
+         (- `build`: passed; - `test`: FAILED (exited with code 1))"
+    );
+
+    // What the other person pushed is there, and the work is not: the
+    // base branch holds what it held before the merge, and what came after.
+    assert!(base_has(&run, &agents::clashing_file(2)));
+    assert!(!base_has(&run, &agents::work_file("task-000002")));
+    assert!(!base_has(&run, ".treadmill/iterations/000002/plan.json"));
+    assert!(base_has(&run, &agents::work_file("task-000003")));
+    assert_eq!(run.sim.wrong_with_base(), None);
+
+    // Two changes, and both merged: the work and its undoing. A merge that
+    // was undone is a failed iteration.
+    let inner = run.sim.inner.borrow();
+    let merged: Vec<&str> = inner
+        .audit
+        .merges
+        .iter()
+        .map(|merge| merge.head_branch.as_str())
+        .collect();
+    assert_eq!(
+        merged,
+        [
+            "treadmill/i000001",
+            "treadmill/i000002",
+            "treadmill/revert-i000002",
+            "treadmill/i000003"
+        ]
+    );
+    assert_eq!(inner.audit.changes_opened["treadmill/revert-i000002"], 1);
+    let totals = run.ledger.state().totals;
+    assert_eq!((totals.merged, totals.reverted), (2, 1));
+    assert_eq!(run.ledger.state().broken_base, None);
+
+    // An iteration whose merge holds what was judged runs no gates for it.
+    assert_eq!(
+        run.step_result(1, "feedback.verify").unwrap()["result"],
+        "judged"
+    );
+    assert!(run.step_result(1, "feedback.revert.push").is_none());
+}
+
+#[test]
+fn the_undoing_of_a_merge_waits_for_a_person_when_the_engine_may_not_merge_it() {
+    let mut run = Run::new(&without_auto_revert(), |iter| {
+        if iter == 2 {
+            Act::LandsBroken
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(2), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    let reason = run.step_result(2, "feedback.comment").unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.starts_with(
+            "the change that undoes the merge is left for a person: merge.auto_revert is off; \
+             the gates did not pass on the base branch with the merged change"
+        ),
+        "{reason}"
+    );
+    assert!(run.step_result(2, "feedback.revert.merge").is_none());
+    // The base branch is as the merge left it, and the undoing is proposed
+    // and open. Nothing else of the iteration is left.
+    assert!(run.sim.wrong_with_base().is_some());
+    run.assert_tidy();
+    {
+        let inner = run.sim.inner.borrow();
+        assert!(inner.remote.contains_key("treadmill/revert-i000002"));
+        assert!(!inner.remote.contains_key("treadmill/i000002"));
+        assert!(!inner.local.contains_key(&2));
+    }
+
+    // No iteration starts while that change is open.
+    for _ in 0..3 {
+        let end = run.tick().unwrap().end;
+        assert!(
+            matches!(&end, TickEnd::Waiting { until: None, reason } if reason == WAIT_REVERT),
+            "{end:?}"
+        );
+        assert_eq!(run.finished(), 2);
+        run.sim.advance(Duration::from_secs(600));
+    }
+
+    // The person merges it, and the campaign goes on from a base branch
+    // that passes the gates again.
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
+    assert_eq!(run.sim.wrong_with_base(), None);
+    assert!(!base_has(&run, &agents::work_file("task-000002")));
+    run.assert_tidy();
+}
+
+#[test]
+fn a_merge_that_cannot_be_undone_pauses_the_campaign_until_the_base_branch_is_repaired() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 2 {
+            Act::LandsBrokenThenMoves
+        } else {
+            Act::Good
+        }
+    });
+    // The engine pauses the campaign by itself; no operator asked.
+    assert_eq!(
+        run.drive(3),
+        End::Idle(IdleReason::Paused),
+        "{}",
+        run.story(40)
+    );
+    assert_eq!(
+        run.outcomes(),
+        [IterationOutcome::Merged, IterationOutcome::Broken]
+    );
+    // Somebody had built on the merge before the engine could undo it, so
+    // it undid nothing and said so on the change.
+    let pushed = run.step_result(2, "feedback.revert.push").unwrap();
+    assert_eq!(pushed["result"], "moved");
+    assert!(run.step_result(2, "feedback.revert.change").is_none());
+    let reason = run.step_result(2, "feedback.comment").unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.starts_with(
+            "the merge was not undone: the base branch has moved on since the merge, and \
+             putting back what was there before the merge would undo that as well; the gates \
+             did not pass on the base branch with the merged change"
+        ),
+        "{reason}"
+    );
+    assert!(base_has(&run, "docs/after-2.md"));
+    assert!(base_has(&run, &agents::work_file("task-000002")));
+    assert!(run.sim.wrong_with_base().is_some());
+    run.assert_tidy();
+    match &run.ledger.state().status {
+        CampaignStatus::Paused { reason, .. } => assert!(
+            reason.starts_with("the merge of iteration 2 left the base branch failing the gates"),
+            "{reason}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(run.ledger.state().broken_base, Some(2));
+    assert_eq!(run.ledger.state().totals.broken, 1);
+
+    // A paused campaign does nothing, however often it is ticked.
+    let recorded = run.ledger.recorded;
+    assert_eq!(run.drive(3), End::Idle(IdleReason::Paused));
+    assert_eq!(run.ledger.recorded, recorded);
+
+    // A person repairs the base branch and resumes the campaign.
+    let clash = agents::clashing_file(2);
+    run.sim.person_prunes(|path| path != clash);
+    assert_eq!(run.sim.wrong_with_base(), None);
+    run.resume();
+    assert_eq!(run.ledger.state().broken_base, None);
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_merge_whose_undoing_fails_for_good_pauses_the_campaign() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 2 {
+            Act::LandsBrokenUndoRefused
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(
+        run.drive(3),
+        End::Idle(IdleReason::Paused),
+        "{}",
+        run.story(40)
+    );
+    // The gates failed on what the merge left, and the step that pushes
+    // the undoing failed as often as a step may. The iteration does not
+    // end as one that left the base branch alone.
+    assert_eq!(
+        run.outcomes(),
+        [IterationOutcome::Merged, IterationOutcome::Broken]
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.verify").unwrap()["result"],
+        "failed"
+    );
+    assert!(run.step_result(2, "feedback.revert.push").is_none());
+    let gave_up = run.step_result(2, "feedback.gave_up").unwrap();
+    assert_eq!(gave_up["result"], "broken");
+    assert_eq!(
+        gave_up["reason"],
+        "the step feedback.revert.push kept failing, last with: the remote refused the \
+         branch that undoes the merge"
+    );
+    let reason = run.step_result(2, "feedback.comment").unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.starts_with(
+            "the merge was not undone: the engine could not finish what follows a merge (the \
+             step feedback.revert.push kept failing, last with: the remote refused the branch \
+             that undoes the merge); the gates did not pass on the base branch with the merged \
+             change"
+        ),
+        "{reason}"
+    );
+    // The phase came to its end all the same, and cleared up.
+    assert_eq!(run.failure(2, Phase::Feedback), None);
+    assert!(run.sim.wrong_with_base().is_some());
+    run.assert_tidy();
+    assert_eq!(run.ledger.state().broken_base, Some(2));
+    assert_eq!(run.ledger.state().totals.broken, 1);
+
+    // A person repairs the base branch and resumes the campaign.
+    let clash = agents::clashing_file(2);
+    run.sim.person_prunes(|path| path != clash);
+    run.resume();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
+    run.assert_tidy();
+}
+
+#[test]
+fn an_undoing_the_forge_fails_to_merge_is_left_to_a_person() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 2 {
+            Act::LandsBrokenUndoStuck
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(2), End::Finished, "{}", run.story(40));
+    // The undoing was pushed and proposed, and its merge failed as often
+    // as a step may. That far the records go, so a person has the word.
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    assert!(run.step_result(2, "feedback.revert.change").is_some());
+    assert!(run.step_result(2, "feedback.revert.merge").is_none());
+    assert_eq!(
+        run.step_result(2, "feedback.gave_up").unwrap()["result"],
+        "escalated"
+    );
+    let reason = run.step_result(2, "feedback.comment").unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.starts_with(
+            "the change that undoes the merge is left for a person: the engine could not \
+             finish what follows a merge (the step feedback.revert.merge kept failing, last \
+             with:"
+        ),
+        "{reason}"
+    );
+    assert_eq!(run.failure(2, Phase::Feedback), None);
+    assert!(run.sim.wrong_with_base().is_some());
+    run.assert_tidy();
+    assert!(
+        run.sim
+            .inner
+            .borrow()
+            .remote
+            .contains_key("treadmill/revert-i000002")
+    );
+
+    // No iteration starts until the person has merged it.
+    let end = run.tick().unwrap().end;
+    assert!(
+        matches!(&end, TickEnd::Waiting { until: None, reason } if reason == WAIT_REVERT),
+        "{end:?}"
+    );
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
+    assert_eq!(run.sim.wrong_with_base(), None);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_merge_the_engine_dies_looking_at_every_time_pauses_the_campaign() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 2 {
+            Act::LandsBrokenLookKills
+        } else {
+            Act::Good
+        }
+    });
+    let mut deaths = 0;
+    let end = loop {
+        match run.drive(3) {
+            End::Died => {
+                deaths += 1;
+                assert!(deaths < 10, "the engine keeps walking into the same death");
+                run.sim.faults.revive();
+            }
+            end => break end,
+        }
+    };
+    // Three attempts are allowed by default; each of them died. The phase
+    // is given up, and nothing in it got to say what became of the merge.
+    assert_eq!(deaths, 3);
+    assert_eq!(
+        run.failure(2, Phase::Feedback),
+        Some(FailureKind::ResumeLimit)
+    );
+    // Nobody knows whether the base branch passes the gates with the
+    // merge, so nobody builds on it until a person has looked.
+    assert_eq!(end, End::Idle(IdleReason::Paused), "{}", run.story(40));
+    assert_eq!(
+        run.outcomes(),
+        [IterationOutcome::Merged, IterationOutcome::Broken]
+    );
+    assert!(run.step_result(2, "feedback.verify").is_none());
+    assert_eq!(run.ledger.state().broken_base, Some(2));
+
+    let clash = agents::clashing_file(2);
+    run.sim.person_prunes(|path| path != clash);
+    run.resume();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
+}
+
 /// The waits of the given kind that iteration `iter` went through, as the
 /// time each was set and the time it was to end.
 fn waits(run: &Run, iter: u64, reason: &str) -> Vec<(Timestamp, Timestamp)> {
@@ -920,11 +1329,16 @@ fn a_forge_out_of_requests_during_a_review_is_left_alone_and_nothing_is_forgotte
 /// for every point at which the engine could die, dying there. The engine
 /// that takes over must leave the world exactly as the first run did.
 fn die_everywhere(act: Act) {
-    let config = plain_config();
+    die_everywhere_in(&plain_config(), act, &End::Finished);
+}
+
+/// [`die_everywhere`] with a configuration of the caller's, and for a run
+/// that ends with `end`.
+fn die_everywhere_in(config: &str, act: Act, end: &End) {
     let script = move |iter: u64| if iter == 2 { act } else { Act::Good };
 
-    let mut reference = Run::new(&config, script);
-    assert_eq!(reference.drive(3), End::Finished);
+    let mut reference = Run::new(config, script);
+    assert_eq!(reference.drive(3), *end);
     let picture = reference.picture();
     let points = reference.sim.faults.points();
     assert!(
@@ -933,7 +1347,7 @@ fn die_everywhere(act: Act) {
     );
 
     for point in 1..=points {
-        let mut run = Run::new(&config, script);
+        let mut run = Run::new(config, script);
         run.sim.faults.die_at(point);
         assert_eq!(
             run.drive(3),
@@ -945,7 +1359,7 @@ fn die_everywhere(act: Act) {
         run.sim.faults.revive();
         assert_eq!(
             run.drive(3),
-            End::Finished,
+            *end,
             "{act:?}: after dying at point {point} of {points}"
         );
         run.assert_tidy();
@@ -1000,6 +1414,35 @@ die_everywhere! {
     dying_anywhere_while_the_forge_is_out_of_requests_changes_nothing: ForgeLimitedOnce,
     dying_anywhere_while_the_forge_is_out_of_requests_between_iterations_changes_nothing:
         ForgeLimitedBetween,
+    dying_anywhere_while_a_merge_is_undone_changes_nothing: LandsBroken,
+}
+
+#[test]
+fn dying_anywhere_while_an_undoing_is_left_to_a_person_changes_nothing() {
+    die_everywhere_in(&without_auto_revert(), Act::LandsBroken, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_merge_cannot_be_undone_changes_nothing() {
+    die_everywhere_in(
+        &plain_config(),
+        Act::LandsBrokenThenMoves,
+        &End::Idle(IdleReason::Paused),
+    );
+}
+
+#[test]
+fn dying_anywhere_while_an_undoing_cannot_be_merged_changes_nothing() {
+    die_everywhere_in(&plain_config(), Act::LandsBrokenUndoStuck, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_an_undoing_fails_for_good_changes_nothing() {
+    die_everywhere_in(
+        &plain_config(),
+        Act::LandsBrokenUndoRefused,
+        &End::Idle(IdleReason::Paused),
+    );
 }
 
 /// A small generator of numbers that depend on a seed and nothing else.
@@ -1307,6 +1750,7 @@ fn long_run(iterations: u64) {
                 .is_some_and(|iter| iter <= oldest);
             let old_work = path
                 .strip_prefix("src/task-")
+                .or_else(|| path.strip_prefix("src/elsewhere-"))
                 .or_else(|| path.strip_prefix(".treadmill/backlog/task-"))
                 .and_then(|rest| rest.split('.').next())
                 .and_then(|number| number.parse::<u64>().ok())
@@ -1321,7 +1765,12 @@ fn long_run(iterations: u64) {
     let totals = run.ledger.state().totals;
     assert_eq!(totals.iterations, iterations);
     assert_eq!(
-        totals.merged + totals.rejected + totals.abandoned + totals.escalated,
+        totals.merged
+            + totals.rejected
+            + totals.abandoned
+            + totals.escalated
+            + totals.reverted
+            + totals.broken,
         iterations
     );
     // Most iterations of the script are good ones.

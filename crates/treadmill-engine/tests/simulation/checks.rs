@@ -85,6 +85,12 @@ impl Checker {
                     before.wait.is_none(),
                     "iteration {iter} starts while the campaign waits"
                 );
+                assert!(
+                    before.broken_base.is_none(),
+                    "I14: iteration {iter} starts on a base branch that the merge of iteration \
+                     {:?} left failing the gates",
+                    before.broken_base
+                );
                 self.open_iteration = Some(*iter);
                 self.settled = [false; 4];
             }

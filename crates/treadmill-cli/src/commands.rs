@@ -8,7 +8,7 @@ use treadmill_core::{
     Action, CampaignState, CampaignStatus, Event, HaltReason, IdleReason, Phase, PhaseOutcome,
     PhaseState, Policy, StepState, Timestamp, decide,
 };
-use treadmill_core::{Source, WAIT_REVIEW};
+use treadmill_core::{Source, WAIT_REVERT, WAIT_REVIEW};
 use treadmill_engine::control;
 use treadmill_engine::names;
 use treadmill_engine::ports::{StopAction, StopRequest};
@@ -519,6 +519,20 @@ fn describe_phase(state: &PhaseState) -> String {
     }
 }
 
+/// The two ways an iteration can end after its change was merged, for the
+/// line that counts how iterations ended. They are rare, and the line says
+/// nothing about them until one has happened.
+fn after_merge_totals(reverted: u64, broken: u64) -> String {
+    let mut text = String::new();
+    if reverted > 0 {
+        text.push_str(&format!(", {reverted} merged and undone"));
+    }
+    if broken > 0 {
+        text.push_str(&format!(", {broken} merged and left broken"));
+    }
+    text
+}
+
 fn describe_next(action: &Action) -> String {
     match action {
         Action::Idle { reason } => match reason {
@@ -537,7 +551,7 @@ fn describe_next(action: &Action) -> String {
         Action::Wait {
             until: None,
             reason,
-        } if reason == WAIT_REVIEW => {
+        } if reason == WAIT_REVIEW || reason == WAIT_REVERT => {
             "look whether a person has decided the change that is waiting".to_owned()
         }
         Action::Wait {
@@ -657,6 +671,14 @@ fn render_status(
                         names::branch(iter)
                     )
                 }
+                None if wait.reason == WAIT_REVERT => {
+                    let iter = state.next_iter.saturating_sub(1);
+                    format!(
+                        "for a person to decide the change that undoes the merge of iteration \
+                         {iter} (branch {})",
+                        names::revert_branch(iter)
+                    )
+                }
                 None => format!("for {}", wait.reason),
             },
         );
@@ -697,12 +719,13 @@ fn render_status(
     row(
         "finished",
         format!(
-            "{}: {} merged, {} rejected, {} abandoned, {} escalated",
+            "{}: {} merged, {} rejected, {} abandoned, {} escalated{}",
             plural(totals.iterations, "iteration", "iterations"),
             totals.merged,
             totals.rejected,
             totals.abandoned,
-            totals.escalated
+            totals.escalated,
+            after_merge_totals(totals.reverted, totals.broken)
         ),
     );
     row(

@@ -35,8 +35,8 @@ use std::time::Duration;
 use serde::Serialize;
 use treadmill_core::{
     Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    IdleReason, Phase, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVIEW, decide,
-    rest,
+    IdleReason, Phase, PhaseOutcome, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT,
+    WAIT_REVERT, WAIT_REVIEW, decide, rest, waits_for_a_person,
 };
 use treadmill_forge::{ChangeState, Forge, ForgeError};
 use treadmill_git::Oid;
@@ -208,14 +208,15 @@ impl Run<'_> {
                         .state()
                         .wait
                         .as_ref()
-                        .is_some_and(|wait| wait.reason == WAIT_REVIEW);
-                    if for_a_person {
+                        .map(|wait| wait.reason.clone())
+                        .filter(|reason| waits_for_a_person(reason));
+                    if let Some(reason) = for_a_person {
                         // The campaign still waits for a person. What ran
                         // out is the time the forge asked to be left alone
                         // for, so the look at the change is due again.
                         self.record(&Event::WaitSet {
                             until: None,
-                            reason: WAIT_REVIEW.to_owned(),
+                            reason,
                         })?;
                     } else {
                         self.record(&Event::WaitCleared {})?;
@@ -227,7 +228,7 @@ impl Run<'_> {
                 Some(Action::Wait {
                     until: None,
                     reason,
-                }) if reason == WAIT_REVIEW => {
+                }) if waits_for_a_person(&reason) => {
                     // Which forge to ask is in the configuration.
                     if self.loaded.is_none() {
                         self.loaded = Some(self.load()?);
@@ -287,11 +288,11 @@ impl Run<'_> {
                 Action::Idle { .. } | Action::Wait { .. } | Action::ClearWait => {}
                 Action::StartIteration { iter } => {
                     match self.unless_limited(self.previous_change_is_open(*iter))? {
-                        Asked::Answer(true) => self.record(&Event::WaitSet {
+                        Asked::Answer(Some(reason)) => self.record(&Event::WaitSet {
                             until: None,
-                            reason: WAIT_REVIEW.to_owned(),
+                            reason: reason.to_owned(),
                         })?,
-                        Asked::Answer(false) => {
+                        Asked::Answer(None) => {
                             self.record(&Event::IterationStarted { iter: *iter })?;
                         }
                         // The top of the loop finds the wait and ends the
@@ -318,10 +319,17 @@ impl Run<'_> {
                     // The next iteration reads the configuration afresh.
                     self.loaded = None;
                 }
+                Action::FailPhase { iter, phase, .. } => {
+                    if *phase == Phase::Feedback {
+                        self.dispose_of_a_merge(*iter)?;
+                    }
+                    if let Some(event) = action.event() {
+                        self.record(&event)?;
+                    }
+                }
                 Action::StartWait { .. }
                 | Action::Pause { .. }
                 | Action::Halt { .. }
-                | Action::FailPhase { .. }
                 | Action::SkipPhase { .. } => {
                     if let Some(event) = action.event() {
                         self.record(&event)?;
@@ -344,6 +352,24 @@ impl Run<'_> {
         Ok(TickEnd::Paused { reason })
     }
 
+    /// Says what became of a merge of the engine's own, before the feedback
+    /// phase of `iter` is closed as failed without having said it.
+    ///
+    /// An iteration that ends without a disposition counts as one that
+    /// left the base branch alone, and the next one starts. After a merge
+    /// that is wrong, whichever way the phase came to fail: a step that
+    /// failed for good outside what follows a merge, or an engine that died
+    /// in the phase as often as a phase may be taken over.
+    fn dispose_of_a_merge(&mut self, iter: u64) -> Result<(), EngineError> {
+        let said = self
+            .iteration()
+            .is_none_or(|iteration| iteration.disposition.is_some());
+        if !said && let Some(disposition) = self.left_by_merge() {
+            self.record(&Event::ChangeDisposed { iter, disposition })?;
+        }
+        Ok(())
+    }
+
     /// Runs a phase whose start record was just written, and records how it
     /// ended or why the engine let go of it. Returns the end of the tick
     /// when the tick ends here.
@@ -356,6 +382,9 @@ impl Run<'_> {
         };
         match result.map_err(|flow| self.settled(flow)) {
             Ok(outcome) | Err(Flow::Finished(outcome)) => {
+                if phase == Phase::Feedback && matches!(outcome, PhaseOutcome::Failed { .. }) {
+                    self.dispose_of_a_merge(iter)?;
+                }
                 self.record(&Event::PhaseFinished {
                     iter,
                     phase,
@@ -434,40 +463,57 @@ impl Run<'_> {
         }
     }
 
-    /// Whether the change of the iteration before `iter` still waits for a
-    /// person. The next iteration would build on a base that is about to
-    /// change, so it does not start.
-    fn previous_change_is_open(&self, iter: u64) -> Result<bool, EngineError> {
+    /// Whether a change of the iteration before `iter` still waits for a
+    /// person, as the reason of the wait for it: [`WAIT_REVIEW`] for the
+    /// change with its work, [`WAIT_REVERT`] for the change that undoes
+    /// its merge. The next iteration would build on a base that is about
+    /// to change, so it does not start.
+    fn previous_change_is_open(&self, iter: u64) -> Result<Option<&'static str>, EngineError> {
         if iter <= 1 {
             // Nothing came before. The forge is asked all the same, about
             // the branch this iteration will use: a campaign whose forge
             // cannot be reached, or does not accept its token, finds that
             // out here and not after its first agent has done its work.
             self.forge_between()?.find_change(&names::branch(iter))?;
-            return Ok(false);
+            return Ok(None);
         }
-        let change = self
-            .forge_between()?
-            .find_change(&names::branch(iter - 1))?;
-        Ok(change.is_some_and(|change| change.state == ChangeState::Open))
+        let forge = self.forge_between()?;
+        let change = forge.find_change(&names::branch(iter - 1))?;
+        match change.map(|change| change.state) {
+            Some(ChangeState::Open) => Ok(Some(WAIT_REVIEW)),
+            // A merge the engine wanted undone waits as well, in the change
+            // that undoes it.
+            Some(ChangeState::Merged { .. }) => Ok(forge
+                .find_change(&names::revert_branch(iter - 1))?
+                .filter(|undoing| undoing.state == ChangeState::Open)
+                .map(|_| WAIT_REVERT)),
+            Some(ChangeState::Closed { .. }) | None => Ok(None),
+        }
     }
 
     /// Looks at the change the campaign waits for a person to decide, and
-    /// clears away its branches when the person has decided.
+    /// clears away its branches when the person has decided. After a merge
+    /// the engine could not undo by itself, that change is the one that
+    /// undoes the merge.
     fn review_is_over(&self) -> Result<bool, EngineError> {
         let previous = self.state().next_iter.saturating_sub(1);
         if previous == 0 {
             return Ok(true);
         }
-        let Some(change) = self
-            .forge_between()?
-            .find_change(&names::branch(previous))?
-        else {
+        let forge = self.forge_between()?;
+        let Some(change) = forge.find_change(&names::branch(previous))? else {
             return Ok(true);
         };
         match change.state {
             ChangeState::Open => Ok(false),
             ChangeState::Merged { .. } => {
+                // What waits may be the change that undoes this merge. Its
+                // branch goes once a person has merged or closed it.
+                let undoing = forge.find_change(&names::revert_branch(previous))?;
+                if undoing.is_some_and(|undoing| undoing.state == ChangeState::Open) {
+                    return Ok(false);
+                }
+                self.world.workspace.drop_revert_branch(previous)?;
                 self.world.workspace.drop_remote_branch(previous)?;
                 self.world.workspace.drop_local_branch(previous)?;
                 Ok(true)

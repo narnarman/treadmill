@@ -197,7 +197,8 @@ next        look whether a person has decided the change that is waiting
 
 - `engine`은 지금 틱이 일하고 있는지다. 일하고 있으면 그 프로세스 번호가 나온다.
 - `request`는 일하는 엔진이 아직 읽지 않은 멈춤 요청이 있을 때 나온다.
-- `finished`의 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
+- `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
+- 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못했거나 병합 뒤의 base를 검증하지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
 - 지금까지 쓴 시간, 토큰, 비용, 에이전트 호출 수는 `--json`의 `state.budget.total`에 있다. 호출 하나하나의 값은 원장의 `budget.charged` 기록에 있다.
 
 경고는 표준 오류로, `--json`에서는 `warnings` 배열로 나온다.
@@ -371,6 +372,47 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 
 `github` 포지에서는 같은 일이 PR의 병합과 닫기가 된다. 넘긴 이유와 실험 결과는 PR의 코멘트에 있고, 받아들이려면 PR을 병합하고 물리치려면 닫는다. 병합 방식은 무엇이든 된다. 엔진은 다음 틱에 PR의 상태를 읽는다.
 
+## 병합한 뒤에 base가 깨졌을 때
+
+`auto` 모드에서 엔진이 병합한 변경에만 해당한다. 사람이 병합한 변경은 엔진이 다시 검증하지 않는다. `local` 포지에서는 일어나지 않는다. base로 올리는 푸시가 빨리감기가 아니면 실패하므로, 들어간 내용이 언제나 판정한 내용이다. 아래는 `github` 포지의 이야기다.
+
+엔진은 변경이 base에 뒤처지지 않았을 때만 병합을 요청한다. 그런데 그 확인과 GitHub의 병합 사이에 다른 사람의 푸시가 끼어들면, GitHub가 둘을 합친 결과는 아무도 시험해 보지 않은 내용이다. 그래서 엔진은 병합이 끝나면 base에 실제로 들어간 커밋을 본다.
+
+1. **들어간 내용이 판정한 내용과 같으면** 아무것도 돌리지 않는다. 평소에는 언제나 이쪽이다.
+2. **다르면** 들어간 커밋에서 게이트 전부를 다시 돌린다. 통과하면 이터레이션은 `merged`로 끝난다.
+3. **통과하지 못하면** 병합을 되돌린다. `treadmill/revert-i000001` 브랜치에 병합 직전의 내용으로 돌아가는 커밋을 하나 올리고, 그 PR을 열어 병합한다. `merge.require_ci`가 켜져 있으면 그 PR의 체크도 기다린다. 이터레이션은 `reverted`로 끝나고 실패로 센다. 백로그 항목은 `open`으로 돌아가 다음 이터레이션이 다시 고를 수 있다.
+
+되돌리는 PR에는 게이트도 병합 정책도 적용하지 않는다. 내용이 병합 직전과 글자 하나까지 같기 때문이다.
+
+엔진이 끝까지 되돌리지 못하는 경우가 둘 있다.
+
+**되돌리는 PR을 열었지만 병합하지 못했다.** `merge.auto_revert = false`로 꺼 두었거나, 그 PR의 체크가 실패했거나 제때 끝나지 않았거나, `treadmill:hold` 라벨이 달렸거나, 브랜치 보호가 막은 경우다. 이터레이션은 `escalated`로 끝나고 캠페인은 사람을 기다린다. 틱은 이렇게 알린다.
+
+```
+now:  the merge of iteration 1 left the base branch failing the gates; waiting for a person to decide the change that undoes it (branch treadmill/revert-i000001): merge it to put the base branch back, or close it once the base branch is repaired in another way
+```
+
+| 결정 | 하는 일 | 엔진이 다음 틱에 하는 일 |
+|---|---|---|
+| 되돌린다 | 그 PR을 병합한다 | 남은 브랜치를 지우고 다음 이터레이션을 시작한다 |
+| 다른 방법으로 고친다 | base를 직접 고친 뒤 그 PR을 닫는다 | 같다. 엔진은 base가 정말 고쳐졌는지 따로 확인하지 않는다. 다음 이터레이션의 게이트가 base 위에서 돌면서 드러난다 |
+
+어떤 게이트가 실패했는지는 그 PR의 본문에, 엔진이 왜 스스로 병합하지 않았는지는 그 PR의 코멘트(`treadmill:i000001:revert`)에 있다.
+
+**되돌리는 PR을 만들 수 없었다.** 검증하는 사이에 base가 또 움직였거나, base에 들어간 커밋이 엔진이 요청한 병합의 모양이 아닌 경우다(부모가 둘 이상이거나 첫 줄이 엔진이 준 것과 다르다). 이런 커밋을 기계적으로 뒤집으면 다른 사람의 일까지 지우거나 반만 되돌리게 되므로 엔진은 손대지 않는다. 원래 PR에 사정을 코멘트로 남기고(`treadmill:i000001:verify`), 이터레이션을 `broken`으로 끝내고, **캠페인을 일시정지한다.** 깨진 base 위에 다음 일을 쌓지 않기 위해서다.
+
+```
+now:  the campaign is paused (the merge of iteration 1 left the base branch failing the gates or unchecked, and the engine did not undo it; look at the base branch and repair it if it needs that, then resume the campaign)
+```
+
+base를 고친 뒤 `treadmill resume`으로 다시 돌린다. 여기서도 엔진은 고쳐졌는지 따로 확인하지 않는다.
+
+**병합 뒤의 일을 끝내지 못했을 때도 같은 곳으로 온다.** 원격이나 GitHub가 한동안 답하지 않아 검증이나 되돌리기의 스텝이 다섯 번 실패했거나, 엔진이 그 단계에서 거듭 죽은 경우다. 되돌리는 PR이 이미 열려 있으면 그 PR이 사람을 기다리고(위의 첫 경우), 아니면 `broken`으로 끝나고 캠페인이 일시정지한다. 검증을 끝내지 못한 것이면 base는 멀쩡할 수도 있다. 위 문장의 `or unchecked`가 그 뜻이다. 어느 스텝이 무슨 오류로 실패했는지는 원장의 `feedback.gave_up` 스텝과 원래 PR의 코멘트에 있다. base를 확인하고 `treadmill resume`을 한다.
+
+- `reverted`와 `broken`은 둘 다 차단기와 백오프에서 실패로 센다.
+- 어떤 게이트가 어떻게 실패했는지는 `<상태 디렉터리>/runs/i000001/report.md`의 `feedback.verify` 절과 원장의 같은 이름의 스텝에 있다.
+- 이 틈을 처음부터 닫는 것은 포지 쪽 규칙이다. GitHub에서는 base 브랜치 보호의 "병합 전에 브랜치를 최신으로 요구"가 그 일을 한다. 켜 두면 여기 적힌 일은 일어나지 않는다([GitHub에서 돌리기](#github에서-돌리기)의 준비 2번).
+
 ## GitHub에서 돌리기
 
 **먼저 알아 둘 것.** `github` 포지는 GitHub의 공개 문서를 따라 만들었고, 문서를 흉내 낸 대역 서버를 상대로 끝까지 시험했다. **실제 GitHub 레포에서 캠페인을 돌려 본 적은 아직 없다.** 개발 환경에는 그럴 레포와 토큰이 없다. 그래서 첫 실행은 버려도 되는 레포에서, `review` 모드로, 한 바퀴씩 지켜보면서 한다. 문서와 다르게 도는 곳이 있으면 이슈로 남겨 주면 고친다.
@@ -414,6 +456,7 @@ kind = "github"
 mode = "review"                       # 첫 실행은 review
 # require_ci = true                   # github에서는 기본으로 켜져 있다. auto 모드에서만 쓰인다
 # ci_timeout = "1h"
+# auto_revert = true                  # 병합이 base를 깨뜨렸을 때 되돌리는 PR을 엔진이 병합할지. 끄면 열기만 한다
 ```
 
 캠페인은 GitHub의 주소로 붙인다.
@@ -444,6 +487,7 @@ ok    git access  git presents the token in TREADMILL_FORGE_TOKEN to the remote
   ```
 
   타이머가 틱을 다시 부르면 그때 다시 본다. 체크가 전부 통과하면 squash로 병합하고 브랜치를 지운다. 하나라도 실패하면 PR을 닫고 이유를 코멘트로 남긴다. `merge.ci_timeout`이 지나도록 끝나지 않으면 병합하지도 닫지도 않고 사람에게 넘긴다.
+- 병합한 뒤에는 base에 들어간 커밋이 판정한 내용과 같은지 본다. 다르고 게이트가 통과하지 못하면 `Revert "<제목>" (iteration 1)`이라는 PR을 열어 병합을 되돌린다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)).
 
 ### 사람이 끼어드는 방법
 
@@ -451,6 +495,7 @@ ok    git access  git presents the token in TREADMILL_FORGE_TOKEN to the remote
 |---|---|
 | 이 PR은 엔진이 병합하지 않게 | PR에 `treadmill:hold` 라벨을 단다. 엔진은 병합하지 않고 그 PR을 사람에게 넘긴다 |
 | 직접 받아들이기, 물리치기 | PR을 병합하거나 닫는다 |
+| 되돌리는 PR은 엔진이 병합하지 않게 | `merge.auto_revert = false`. 엔진은 PR을 열기만 하고 사람을 기다린다. PR 하나만 막으려면 그 PR에 `treadmill:hold` 라벨을 단다 |
 | 캠페인을 세우기 | `treadmill pause` 또는 `treadmill stop`. GitHub의 이슈나 라벨로 세우는 기능은 아직 없다 |
 
 PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스로 병합하지 않는다. 엔진이 판정한 커밋이 아니기 때문이다. 사람에게 넘기고 기다린다.
@@ -462,13 +507,14 @@ PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스�
 - **필수 체크만 보지 않는다.** 그 커밋에 보고된 체크 전부가 통과해야 병합한다.
 - **요청 한도.** GitHub가 한도를 알리면 엔진은 알려 준 시각까지 기다린다(`rate_limit`). 실패로 세지 않는다.
 - **브랜치 보호가 병합을 막으면**(필수 리뷰 등) 엔진은 GitHub의 말을 코멘트에 적고 사람에게 넘긴다. 엔진 계정은 자기 PR을 승인할 수 없다. 필수 리뷰가 걸린 레포는 `review` 모드로 쓴다.
+- **squash 커밋의 첫 줄을 바꾸지 않는다.** 엔진은 병합을 요청할 때 첫 줄을 `<제목> (iteration N)`으로 준다. 되돌릴 때는 base에 들어간 커밋의 첫 줄이 그것과 같은지로 자기 병합인지 알아본다. GitHub가 그 첫 줄을 그대로 쓰는지는 문서로만 확인했다. 실제와 다르면 엔진은 되돌리지 않고 캠페인을 세운다(안전한 쪽으로 틀린다).
 - **GitHub Actions 안에서 엔진을 돌릴 때.** 기본 `GITHUB_TOKEN`으로 연 PR은 워크플로를 발동하지 않는다. 체크가 생기지 않으므로 전용 토큰을 쓴다.
 
 ### 첫 실행에서 봐 둘 것
 
 1. `doctor`의 `forge`가 `may write`로 끝나는가.
 2. 초안 PR이 열리고, 실험 코멘트가 하나만 달리고, 초안이 풀리는가.
-3. (`auto`) 체크를 기다리는 동안 틱이 0으로 끝나고, 체크가 끝난 뒤의 틱이 병합하는가. 병합 커밋이 하나이고 그 내용이 PR의 마지막 커밋과 같은가.
+3. (`auto`) 체크를 기다리는 동안 틱이 0으로 끝나고, 체크가 끝난 뒤의 틱이 병합하는가. 병합 커밋이 하나이고 그 내용이 PR의 마지막 커밋과 같은가. 그 커밋의 첫 줄이 `<PR 제목> (iteration 1)`인가.
 4. 틱을 도중에 `Ctrl-C`로 끊고 다시 불러도 PR과 코멘트가 둘이 되지 않는가.
 
 어긋난 곳이 있으면 `<상태 디렉터리>/ledger/`의 저널에서 실패한 스텝(`step.failed`)의 사유를 함께 알려 주면 된다. 사유에는 GitHub가 한 말의 앞부분이 들어 있고 토큰은 들어 있지 않다.

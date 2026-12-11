@@ -18,7 +18,8 @@
 //! The world checks what it can at the moment it happens and panics when a
 //! rule is broken: a merge of something that no full run of the gates
 //! passed on, a merge that touches a protected path, a second change for
-//! one branch.
+//! one branch, an undoing of a merge that is anything but its exact
+//! inverse.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -329,6 +330,8 @@ fn tree_id(files: &Files) -> Oid {
 struct Commit {
     tree: Oid,
     parents: Vec<Oid>,
+    /// The first line of the message.
+    subject: String,
 }
 
 /// One run of gates, as the world saw it.
@@ -345,6 +348,7 @@ pub(crate) struct GateNote {
 pub(crate) struct MergeNote {
     pub(crate) head_branch: String,
     pub(crate) head: Oid,
+    /// The commit the merge put on the base branch.
     pub(crate) commit: Oid,
 }
 
@@ -399,6 +403,8 @@ pub(crate) struct Inner {
     /// The names of all gates of the configuration: a run of exactly these
     /// is a full run.
     pub(crate) all_gates: Vec<String>,
+    /// What each of those gates runs, in the same order.
+    rules: Vec<String>,
     /// Things that happen once: an agent's usage limit, a push by somebody
     /// else. The world remembers them across the death of an engine.
     pub(crate) happened: BTreeSet<(u64, &'static str)>,
@@ -450,9 +456,11 @@ impl Inner {
             }
             hasher.write(message.as_bytes());
         });
-        self.commits
-            .entry(id.clone())
-            .or_insert(Commit { tree, parents });
+        self.commits.entry(id.clone()).or_insert(Commit {
+            tree,
+            parents,
+            subject: message.lines().next().unwrap_or("").trim().to_owned(),
+        });
         id
     }
 
@@ -509,6 +517,14 @@ impl Inner {
             }
         }
         None
+    }
+
+    /// What the gates of the configuration have against `files`.
+    fn wrong_with(&self, files: &Files) -> Option<String> {
+        self.all_gates
+            .iter()
+            .zip(&self.rules)
+            .find_map(|(gate, rule)| objection(gate, rule, files))
     }
 
     fn worktree(&self, iter: u64) -> Result<&Files, PortError> {
@@ -652,9 +668,59 @@ fn three_way(origin: &Files, ours: &Files, theirs: &Files) -> Result<Files, Vec<
     }
 }
 
-/// The number of the iteration a branch belongs to.
+/// The number of the iteration whose work a branch carries.
 pub(crate) fn iteration_of(branch: &str) -> Option<u64> {
     branch.strip_prefix("treadmill/i")?.parse().ok()
+}
+
+/// The number of the iteration whose merge a branch undoes.
+pub(crate) fn revert_of(branch: &str) -> Option<u64> {
+    branch.strip_prefix("treadmill/revert-i")?.parse().ok()
+}
+
+/// What a simulated gate that runs `rule` has against `files`. The command
+/// of a simulated gate is a list of clauses:
+///
+/// ```text
+/// refuse WORD     fail when a file under src/ contains WORD
+/// unique WORD     fail when a line that begins with WORD stands in two
+///                 files under src/: each file is fine, the two together
+///                 are not
+/// leave PATH      write a file into the tree, as a build would
+/// ```
+fn objection(gate: &str, rule: &str, files: &Files) -> Option<String> {
+    let sources = || files.iter().filter(|(path, _)| path.starts_with("src/"));
+    let mut problem = None;
+    for clause in rule.split(';').map(str::trim) {
+        match clause.split_once(' ') {
+            Some(("refuse", word)) => {
+                let found = sources().any(|(_, blob)| {
+                    blob.bytes
+                        .windows(word.len())
+                        .any(|window| window == word.as_bytes())
+                });
+                if found {
+                    problem = Some(format!("found {word}"));
+                }
+            }
+            Some(("unique", word)) => {
+                let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+                for (path, blob) in sources() {
+                    let text = String::from_utf8_lossy(&blob.bytes);
+                    for line in text.lines().filter(|line| line.starts_with(word)) {
+                        if let Some(first) = seen.insert(line.to_owned(), path)
+                            && first != &**path
+                        {
+                            problem = Some(format!("{line:?} is in {first} and in {path}"));
+                        }
+                    }
+                }
+            }
+            Some(("leave", _)) => {}
+            _ => panic!("the simulated gate {gate} has the unknown clause {clause:?}"),
+        }
+    }
+    problem
 }
 
 // ---------------------------------------------------------------------------
@@ -673,13 +739,16 @@ pub(crate) struct Sim {
 
 impl Sim {
     /// A world whose remote repository holds `seed` on its base branch.
+    /// `gates` are the gates of the configuration: the name of each and
+    /// what it runs.
     pub(crate) fn new(
         seed: &Files,
-        all_gates: Vec<String>,
+        gates: &[(String, String)],
         script: impl Fn(u64) -> Act + 'static,
     ) -> Self {
         let mut inner = Inner {
-            all_gates,
+            all_gates: gates.iter().map(|(name, _)| name.clone()).collect(),
+            rules: gates.iter().map(|(_, rule)| rule.clone()).collect(),
             ..Inner::default()
         };
         let tree = inner.store_tree(seed.clone());
@@ -780,6 +849,14 @@ impl Sim {
         inner.files(&inner.remote[BASE]).unwrap()
     }
 
+    /// What the gates have against the base branch as it is, if anything.
+    /// Nobody runs a gate for this: the world knows.
+    pub(crate) fn wrong_with_base(&self) -> Option<String> {
+        let inner = self.inner.borrow();
+        let files = inner.files(&inner.remote[BASE]).unwrap();
+        inner.wrong_with(&files)
+    }
+
     // -- People ------------------------------------------------------------
 
     /// Somebody pushes a commit to the base branch.
@@ -812,9 +889,18 @@ impl Sim {
 
     /// Somebody merges the change of an iteration by hand.
     pub(crate) fn person_merges(&self, iter: u64) {
+        self.person_merges_branch(&names::branch(iter));
+    }
+
+    /// Somebody merges, by hand, the change that undoes the merge of an
+    /// iteration.
+    pub(crate) fn person_merges_revert(&self, iter: u64) {
+        self.person_merges_branch(&names::revert_branch(iter));
+    }
+
+    fn person_merges_branch(&self, branch: &str) {
         let mut inner = self.inner.borrow_mut();
-        let branch = names::branch(iter);
-        let (base, head) = (inner.remote[BASE].clone(), inner.remote[&branch].clone());
+        let (base, head) = (inner.remote[BASE].clone(), inner.remote[branch].clone());
         let commit = if inner.is_ancestor(&base, &head) {
             head
         } else {
@@ -851,7 +937,11 @@ impl Sim {
             .agent_calls
             .retain(|(iter, _), _| *iter >= oldest);
         inner.happened.retain(|(iter, _)| *iter >= oldest);
-        let old_branch = |branch: &str| iteration_of(branch).is_some_and(|iter| iter < oldest);
+        let old_branch = |branch: &str| {
+            iteration_of(branch)
+                .or_else(|| revert_of(branch))
+                .is_some_and(|iter| iter < oldest)
+        };
         inner.changes.retain(|head, _| !old_branch(head));
         inner
             .audit
@@ -1066,7 +1156,8 @@ impl Workspace for Sim {
         self.effect(|inner| {
             inner.remote.remove(&names::branch(iter));
             Ok(())
-        })
+        })?;
+        self.drop_revert_branch(iter)
     }
 
     fn ensure_tree(&self, iter: u64, start: &Oid) -> Result<Oid, PortError> {
@@ -1179,6 +1270,7 @@ impl Workspace for Sim {
 
     fn reset_to(&self, iter: u64, tree: &Oid) -> Result<(), PortError> {
         self.effect(|inner| {
+            inner.held(tree)?;
             let files = checked_out(&*inner.files(tree)?, inner.worktree(iter)?);
             inner.worktrees.insert(iter, files);
             Ok(())
@@ -1260,6 +1352,58 @@ impl Workspace for Sim {
             Ok(())
         })
     }
+
+    fn push_revert(
+        &self,
+        iter: u64,
+        merged: &Oid,
+        subject: &str,
+        message: &str,
+    ) -> Result<Option<Oid>, PortError> {
+        if self.act(iter) == Act::LandsBrokenUndoRefused {
+            self.faults.alive()?;
+            return Err(PortError::new(
+                "the remote refused the branch that undoes the merge",
+            ));
+        }
+        self.effect(|inner| {
+            inner.held(merged)?;
+            let Some(commit) = inner.commits.get(merged).cloned() else {
+                return Err(PortError::new(format!(
+                    "the repository has no commit {merged}"
+                )));
+            };
+            let [before] = commit.parents.as_slice() else {
+                return Ok(None);
+            };
+            if commit.subject != subject.trim() {
+                return Ok(None);
+            }
+            let tree = inner.tree_of(before)?;
+            let undoing = inner.commit(tree, vec![merged.clone()], message);
+            let branch = names::revert_branch(iter);
+            match inner.remote.get(&branch) {
+                Some(there) if *there == undoing => return Ok(Some(undoing)),
+                Some(there) => {
+                    return Err(PortError::new(format!(
+                        "the remote has a branch {branch} at {there}, which is not the undoing \
+                         of {merged}"
+                    )));
+                }
+                None => {}
+            }
+            inner.remote.insert(branch, undoing.clone());
+            inner.audit.pushes += 1;
+            Ok(Some(undoing))
+        })
+    }
+
+    fn drop_revert_branch(&self, iter: u64) -> Result<(), PortError> {
+        self.effect(|inner| {
+            inner.remote.remove(&names::revert_branch(iter));
+            Ok(())
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,6 +1465,39 @@ impl Sim {
 }
 
 impl Sim {
+    /// Whether the forge has merged the change with the work of `iter`.
+    fn merged(&self, iter: u64) -> bool {
+        let work = names::branch(iter);
+        self.inner
+            .borrow()
+            .audit
+            .merges
+            .iter()
+            .any(|merge| merge.head_branch == work)
+    }
+
+    /// Somebody pushes to the base branch once more while the engine's
+    /// gates run on what its merge left there, when the script of the
+    /// iteration says so. It happens once.
+    fn others_after_merge(&self, iter: u64) {
+        if self.act(iter) != Act::LandsBrokenThenMoves {
+            return;
+        }
+        if !self.merged(iter)
+            || !self
+                .inner
+                .borrow_mut()
+                .happened
+                .insert((iter, "base moved after the merge"))
+        {
+            return;
+        }
+        self.person_pushes(
+            &format!("docs/after-{iter}.md"),
+            &format!("written right after the merge of iteration {iter}\n"),
+        );
+    }
+
     /// The forge that takes no more requests, once, when the script of the
     /// iteration says so.
     fn limited_once(&self, head: &str) -> Result<(), ForgeError> {
@@ -1535,6 +1712,12 @@ impl Forge for Sim {
         self.unreachable_once_and_then_held(head_branch)
             .map_err(forge_error)?;
         self.limited_once(head_branch)?;
+        if revert_of(head_branch).is_some_and(|iter| self.act(iter) == Act::LandsBrokenUndoStuck) {
+            return Err(forge_error(PortError::new(
+                "the forge failed to merge the change",
+            )));
+        }
+        let racing = iteration_of(head_branch).filter(|iter| self.act(*iter).lands_broken());
 
         // The checks, and the commit that is to become the new base.
         let prepared = self
@@ -1563,12 +1746,44 @@ impl Forge for Sim {
                 if !inner.is_ancestor(&base, &request.expected_head) {
                     return Ok(Err(MergeResult::Behind { base }));
                 }
-                let tree = inner.tree_of(&request.expected_head)?;
-                let commit = inner.commit(tree, vec![base.clone()], &request.message);
-                Ok(Ok((change.base, base, commit)))
+                let mut made = Vec::new();
+                let (onto, tree) = match racing {
+                    None => (base.clone(), inner.tree_of(&request.expected_head)?),
+                    // Somebody pushes to the base branch after the forge
+                    // has looked and before it merges, and the forge joins
+                    // the change with what it finds, as GitHub does. Their
+                    // push and the merge reach the remote in one go below,
+                    // so that an engine that dies in between finds the same
+                    // world as one that does not.
+                    Some(iter) => {
+                        let before = inner.files(&base)?;
+                        let mut theirs = (*before).clone();
+                        put(
+                            &mut theirs,
+                            &agents::clashing_file(iter),
+                            agents::claim(iter),
+                        );
+                        let joined =
+                            three_way(&before, &theirs, &*inner.files(&request.expected_head)?)
+                                .map_err(|paths| {
+                                    PortError::new(format!("the race conflicts in {paths:?}"))
+                                })?;
+                        let their_tree = inner.store_tree(theirs);
+                        let pushed = inner.commit(
+                            their_tree,
+                            vec![base.clone()],
+                            "A person pushes at the wrong moment\n",
+                        );
+                        made.push(pushed.clone());
+                        (pushed, inner.store_tree(joined))
+                    }
+                };
+                let commit = inner.commit(tree, vec![onto], &request.message);
+                made.push(commit.clone());
+                Ok(Ok((change.base, base, commit, made)))
             })
             .map_err(forge_error)?;
-        let (base_branch, base, commit) = match prepared {
+        let (base_branch, base, commit, made) = match prepared {
             Ok(prepared) => prepared,
             Err(answer) => return Ok(answer),
         };
@@ -1583,7 +1798,7 @@ impl Forge for Sim {
         })
         .map_err(forge_error)?;
         self.effect(|inner| {
-            inner.unfetched.insert(commit.clone());
+            inner.unfetched.extend(made.iter().cloned());
             inner.remote.insert(base_branch.clone(), commit.clone());
             inner.audit.merges.push(MergeNote {
                 head_branch: head_branch.to_owned(),
@@ -1647,8 +1862,68 @@ impl Forge for Sim {
 }
 
 impl Sim {
+    /// The rules the undoing of a merge has to keep, checked where it is
+    /// merged: it is the exact inverse of the engine's own merge of that
+    /// iteration, that merge is still the last commit of the base branch,
+    /// and the gates were seen to fail on what the merge left there.
+    fn check_revert(&self, iter: u64, base: &Oid, head: &Oid) {
+        let inner = self.inner.borrow();
+        let work = names::branch(iter);
+        let landed = inner
+            .audit
+            .merges
+            .iter()
+            .find(|merge| merge.head_branch == work)
+            .map(|merge| merge.commit.clone())
+            .unwrap_or_else(|| {
+                panic!(
+                    "the merge of iteration {iter} is being undone, and the engine never merged it"
+                )
+            });
+        assert_eq!(
+            *base, landed,
+            "the merge of iteration {iter} is being undone after the base branch moved on"
+        );
+        let undoing = &inner.commits[head];
+        assert_eq!(
+            undoing.parents,
+            std::slice::from_ref(&landed),
+            "the undoing of the merge of iteration {iter} is not one commit on top of it"
+        );
+        let before = &inner.commits[&landed].parents;
+        assert_eq!(before.len(), 1);
+        assert!(
+            inner.files(head).unwrap() == inner.files(&before[0]).unwrap(),
+            "the undoing of the merge of iteration {iter} does not put back what was there \
+             before it"
+        );
+        let left = inner.files(&landed).unwrap();
+        let seen_failing = inner.audit.gate_runs.iter().any(|run| {
+            run.iter == iter && !run.passed && run.gates == inner.all_gates && run.tree == left
+        });
+        assert!(
+            seen_failing && inner.wrong_with(&left).is_some(),
+            "the merge of iteration {iter} is being undone, and no full run of the gates failed \
+             on what it left on the base branch"
+        );
+        assert_eq!(
+            inner.checks_said.get(head),
+            Some(&CheckState::Passed),
+            "the undoing of the merge of iteration {iter} is being merged, and the forge's \
+             checks have not passed on it"
+        );
+        assert!(
+            !inner.changes[&names::revert_branch(iter)].held,
+            "the undoing of the merge of iteration {iter} is being merged although a person \
+             holds it"
+        );
+    }
+
     /// The rules a merge has to keep, checked where it happens.
     fn check_merge(&self, head_branch: &str, base: &Oid, head: &Oid) {
+        if let Some(iter) = revert_of(head_branch) {
+            return self.check_revert(iter, base, head);
+        }
         let inner = self.inner.borrow();
         let iter = iteration_of(head_branch).unwrap_or_else(|| {
             panic!("a merge from the branch {head_branch}, which is no iteration's")
@@ -1747,6 +2022,11 @@ impl Runner for Sim {
                 path: run.workdir.to_owned(),
             });
         };
+        if self.act(iter) == Act::LandsBrokenLookKills && self.merged(iter) {
+            // The gates take the engine down with them.
+            self.faults.die_at(1);
+            self.faults.point().map_err(gate_error)?;
+        }
         let seen = tracked(&seen);
         let run_number = {
             let mut inner = self.inner.borrow_mut();
@@ -1768,34 +2048,14 @@ impl Runner for Sim {
                 });
                 continue;
             }
-            // The command of a simulated gate is a list of clauses:
-            //   refuse WORD   fail when a file under src/ contains WORD
-            //   leave PATH    write a file into the tree, as a build would
-            let mut problem = None;
+            // What the gate thinks of the tree, and what it leaves there.
+            let problem = objection(&gate.name, &gate.run, &seen);
             for clause in gate.run.split(';').map(str::trim) {
-                match clause.split_once(' ') {
-                    Some(("refuse", word)) => {
-                        let found = seen.iter().any(|(path, blob)| {
-                            path.starts_with("src/")
-                                && blob
-                                    .bytes
-                                    .windows(word.len())
-                                    .any(|window| window == word.as_bytes())
-                        });
-                        if found {
-                            problem = Some(format!("found {word}"));
-                        }
-                    }
-                    Some(("leave", path)) => {
-                        // Different every time, so that a leftover that
-                        // reaches a commit makes two runs differ.
-                        self.write_in_tree(iter, path, format!("run {run_number}\n").as_bytes())
-                            .map_err(gate_error)?;
-                    }
-                    _ => panic!(
-                        "the simulated gate {} has the unknown clause {clause:?}",
-                        gate.name
-                    ),
+                if let Some(("leave", path)) = clause.split_once(' ') {
+                    // Different every time, so that a leftover that
+                    // reaches a commit makes two runs differ.
+                    self.write_in_tree(iter, path, format!("run {run_number}\n").as_bytes())
+                        .map_err(gate_error)?;
                 }
             }
             let passed = problem.is_none();
@@ -1852,6 +2112,7 @@ impl Runner for Sim {
         });
         let duration_ms: u64 = results.iter().map(GateResult::duration_ms).sum();
         self.advance(Duration::from_millis(duration_ms));
+        self.others_after_merge(iter);
         self.inner.borrow_mut().audit.gate_runs.push(GateNote {
             iter,
             tree: Rc::new(seen),

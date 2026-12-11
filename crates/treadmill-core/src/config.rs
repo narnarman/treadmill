@@ -543,6 +543,7 @@ struct RawMerge {
     test_removal_limit: Option<i64>,
     require_ci: Option<bool>,
     ci_timeout: Option<String>,
+    auto_revert: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1300,6 +1301,7 @@ impl RawMerge {
             test_removal_limit,
             require_ci,
             ci_timeout,
+            auto_revert: self.auto_revert.unwrap_or(defaults.auto_revert),
         }
     }
 }
@@ -2255,7 +2257,7 @@ mod tests {
             "{MINIMAL}[loop]\nmax_agent_attempts = 2\n\
              [[gate]]\nname = \"test\"\nrun = \"true\"\n\
              [merge]\nmode = \"auto\"\nmax_changed_lines = 0\nmax_changed_files = 7\n\
-             test_removal_limit = 2\n\
+             test_removal_limit = 2\nauto_revert = false\n\
              protected_paths = [\"db/migrations/**\", \"*.lock\", \"*.lock\"]\n"
         ));
         assert_eq!(config.max_agent_attempts, 2);
@@ -2269,8 +2271,12 @@ mod tests {
                 test_removal_limit: 2,
                 require_ci: false,
                 ci_timeout: Duration::from_secs(3600),
+                auto_revert: false,
             }
         );
+        // A merge that broke the base branch is undone unless the file
+        // says otherwise.
+        assert!(parse(MINIMAL).merge.auto_revert);
     }
 
     #[test]

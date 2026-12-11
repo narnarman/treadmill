@@ -196,6 +196,8 @@ pub(crate) const fn outcome_word(outcome: IterationOutcome) -> &'static str {
         IterationOutcome::Rejected => "rejected",
         IterationOutcome::Abandoned => "abandoned",
         IterationOutcome::Escalated => "left for a person to decide",
+        IterationOutcome::Reverted => "merged and undone",
+        IterationOutcome::Broken => "merged, and left on a base branch that needs a look",
     }
 }
 

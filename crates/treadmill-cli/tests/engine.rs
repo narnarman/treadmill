@@ -1640,7 +1640,7 @@ fn reference() -> &'static Reference {
         let after_two = bench.picture();
         assert_eq!(
             after_one.totals,
-            r#"{"abandoned":0,"escalated":0,"iterations":1,"merged":1,"rejected":0}"#
+            r#"{"abandoned":0,"broken":0,"escalated":0,"iterations":1,"merged":1,"rejected":0,"reverted":0}"#
         );
         assert!(after_one.steps.values().all(|count| *count == 1));
         Reference {
@@ -1828,18 +1828,23 @@ fn forge_token() -> String {
 /// stand-in for GitHub it talks to. The repository itself stays the bare
 /// one on this machine: the stand-in looks into it and merges there.
 fn github_bench() -> (Bench, hub::Hub) {
+    github_bench_with(|config| config)
+}
+
+/// [`github_bench`] with a configuration the test has changed.
+fn github_bench_with(adjust: impl Fn(String) -> String) -> (Bench, hub::Hub) {
     let cast = Cast::all("good");
     let bench = Bench::unattached(&cast);
     let hub = hub::Hub::start(&bench.remote(), &bench.home(), &forge_token());
     let seed = bench.path("seed");
-    let config = format!(
+    let config = adjust(format!(
         "{}\n[forge]\nkind = \"github\"\nrepo = \"acme/widgets\"\napi_url = \"{}\"\n",
         cast.config().replace(
             "[merge]\nmode = \"auto\"\n",
             "[merge]\nmode = \"auto\"\nci_timeout = \"5m\"\n"
         ),
         hub.address
-    );
+    ));
     fs::write(seed.join("treadmill.toml"), config).unwrap();
     bench.git(
         &seed,
@@ -2057,6 +2062,222 @@ fn a_base_branch_that_moved_on_github_is_fetched_and_taken_in() {
         theirs,
         "one commit on top of theirs"
     );
+    bench.assert_tidy(&[], &[]);
+}
+
+/// A campaign on the stand-in for GitHub with a gate that two changes can
+/// each pass and fail together: no line may stand in two files of `src`.
+/// `merge_keys` are further keys of the `[merge]` table.
+fn bench_where_two_changes_can_clash(merge_keys: &str) -> (Bench, hub::Hub) {
+    github_bench_with(|config| {
+        let with_gate = config.replace(
+            "run = \"! grep -rq FAILS_TEST src\"",
+            "run = \"! grep -rq FAILS_TEST src && test -z \\\"$(cat src/*.txt | sort | uniq -d)\\\"\"",
+        );
+        assert_ne!(with_gate, config);
+        let with_keys = with_gate.replace(
+            "ci_timeout = \"5m\"\n",
+            &format!("ci_timeout = \"5m\"\n{merge_keys}"),
+        );
+        assert!(merge_keys.is_empty() || with_keys != with_gate);
+        with_keys
+    })
+}
+
+/// What the builder of iteration 1 writes into its file. Somebody else
+/// pushing the same line in another file is what the gate does not allow.
+const FIRST_WORK: &str = "the work of task-000001, done in iteration 000001\n";
+
+#[test]
+fn a_merge_that_github_joined_with_somebody_elses_push_is_judged_and_undone() {
+    let (bench, hub) = bench_where_two_changes_can_clash("");
+    let token = forge_token();
+    let env = [("TREADMILL_FORGE_TOKEN", token.as_str())];
+    let tick = || {
+        let run = bench.run_with(&env, &["tick", "--max-iterations", "1"]);
+        assert_eq!(run.code, OK, "{}\n{}", run.stderr, run.stdout);
+        run.stdout
+    };
+    let main = |rev: &str| bench.git(&bench.remote(), &["rev-parse", rev]);
+    let before = main("main");
+
+    // The gates pass on the change, and GitHub is asked to merge exactly
+    // that commit. In that moment somebody pushes a file that clashes with
+    // it, and GitHub merges the change into what it finds.
+    hub.state().race = Some(("src/elsewhere.txt".to_owned(), FIRST_WORK.to_owned()));
+    tick();
+    assert_eq!(
+        bench.outcomes(),
+        ["reverted"],
+        "{:?}",
+        bench.events("step.failed")
+    );
+
+    // The engine looked at the commit GitHub made, found that it is not
+    // what the gates had passed on, and ran them on it.
+    let landed = bench.step(1, "feedback.merge.1")["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let verified = bench.step(1, "feedback.verify");
+    assert_eq!(verified["result"], "failed", "{verified}");
+    assert_eq!(verified["head"], landed.as_str());
+    assert_eq!(verified["failed"], serde_json::json!(["test"]));
+    assert_eq!(bench.step(1, "feedback.revert.push")["result"], "pushed");
+    assert_eq!(bench.step(1, "feedback.revert.checks")["state"], "passed");
+    assert_eq!(bench.step(1, "feedback.revert.merge")["result"], "merged");
+
+    // Two pull requests, both merged: the work, and the one commit that
+    // undoes its merge.
+    {
+        let state = hub.state();
+        assert_eq!(state.pulls.len(), 2);
+        let (work, undoing) = (&state.pulls[0], &state.pulls[1]);
+        assert_eq!(work.head, "treadmill/i000001");
+        assert_eq!(work.merged.as_deref(), Some(landed.as_str()));
+        assert_eq!(
+            (undoing.head.as_str(), undoing.base.as_str()),
+            ("treadmill/revert-i000001", "main")
+        );
+        assert!(
+            undoing.title.starts_with("Revert \"") && undoing.title.ends_with("(iteration 1)"),
+            "{}",
+            undoing.title
+        );
+        assert!(!undoing.open && !undoing.draft);
+        assert_eq!(undoing.merged, Some(main("main")));
+    }
+
+    // The base branch: their push on top of what was there, the merge on
+    // top of that, and the undoing on top of the merge. It holds what it
+    // held before the merge, to the byte.
+    assert_eq!(main("main~1"), landed);
+    assert_eq!(main("main~3"), before);
+    assert_eq!(main("main^{tree}"), main("main~2^{tree}"));
+    assert_eq!(bench.on_base("src/elsewhere.txt").unwrap(), FIRST_WORK);
+    assert!(bench.on_base("src/task-000001.txt").is_none());
+    let message = bench.git(&bench.remote(), &["log", "-1", "--format=%B", "main"]);
+    assert!(message.starts_with("Revert \""), "{message}");
+    assert!(
+        message.contains(&format!("This undoes commit {landed}.")),
+        "{message}"
+    );
+    assert!(message.contains("- `test`: FAILED"), "{message}");
+    bench.assert_tidy(&[], &[]);
+
+    // The record says what happened, and the iteration counts as one that
+    // failed.
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains(
+            "finished    1 iteration: 0 merged, 0 rejected, 0 abandoned, 0 escalated, 1 merged \
+             and undone\n"
+        ),
+        "{status}"
+    );
+    assert!(
+        status.contains("breaker     1 failed iteration in a row"),
+        "{status}"
+    );
+    // The planner of the next iteration reads this.
+    let summary: Value = serde_json::from_str(&bench.run_file(1, "summary.json")).unwrap();
+    assert_eq!(summary["outcome"], "merged and undone", "{summary}");
+    let detail = summary["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(
+            "the merge was undone: the gates did not pass on the base branch with the merged \
+             change (- `build`: passed; - `test`: FAILED"
+        ),
+        "{detail}"
+    );
+
+    // The campaign goes on from the base branch as it is now.
+    tick();
+    assert_eq!(bench.outcomes(), ["reverted", "merged"]);
+    assert!(bench.on_base("src/task-000002.txt").is_some());
+    assert_eq!(bench.step(2, "feedback.verify")["result"], "judged");
+    bench.assert_tidy(&[], &[]);
+}
+
+#[test]
+fn an_undoing_the_engine_may_not_merge_waits_for_a_person_on_github() {
+    let (bench, hub) = bench_where_two_changes_can_clash("auto_revert = false\n");
+    let token = forge_token();
+    let env = [("TREADMILL_FORGE_TOKEN", token.as_str())];
+    let tick = || {
+        let run = bench.run_with(&env, &["tick", "--max-iterations", "1"]);
+        assert_eq!(run.code, OK, "{}\n{}", run.stderr, run.stdout);
+        run.stdout
+    };
+
+    hub.state().race = Some(("src/elsewhere.txt".to_owned(), FIRST_WORK.to_owned()));
+    tick();
+    assert_eq!(bench.outcomes(), ["escalated"]);
+    assert_eq!(bench.step(1, "feedback.revert.push")["result"], "pushed");
+    let undoing = bench.step(1, "feedback.revert.push")["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let state = hub.state();
+        assert_eq!(state.pulls.len(), 2);
+        assert!(state.pulls[1].open && state.pulls[1].merged.is_none());
+        let said = state
+            .comments
+            .iter()
+            .find(|(pull, _)| *pull == 2)
+            .map(|(_, text)| text.clone())
+            .expect("a comment on the pull request that undoes the merge");
+        assert!(
+            said.starts_with("<!-- treadmill:i000001:revert -->\n## Left for a person to merge\n"),
+            "{said}"
+        );
+        assert!(said.contains("merge.auto_revert is off"), "{said}");
+    }
+    // The branch of the work is gone, merged as it is. The branch of the
+    // undoing stays for the person.
+    bench.assert_tidy(&[], &["treadmill/revert-i000001"]);
+
+    // No iteration starts, and the tick says which change to look at.
+    let waiting = tick();
+    assert!(
+        waiting.contains(
+            "now:  the merge of iteration 1 left the base branch failing the gates; waiting for \
+             a person to decide the change that undoes it (branch treadmill/revert-i000001): \
+             merge it to put the base branch back"
+        ),
+        "{waiting}"
+    );
+    let status = bench.status();
+    assert_eq!(
+        status["state"]["wait"]["reason"], "revert_review",
+        "{status}"
+    );
+    let text = bench.ok(&["status"]).stdout;
+    assert!(
+        text.contains(
+            "waiting     for a person to decide the change that undoes the merge of iteration 1 \
+             (branch treadmill/revert-i000001)"
+        ),
+        "{text}"
+    );
+    assert_eq!(bench.outcomes(), ["escalated"]);
+
+    // The person merges it on GitHub. The engine sees that, clears the
+    // branch away and starts the next iteration.
+    bench.git(
+        &bench.remote(),
+        &["update-ref", "refs/heads/main", &undoing],
+    );
+    {
+        let mut state = hub.state();
+        state.pulls[1].open = false;
+        state.pulls[1].merged = Some(undoing.clone());
+    }
+    tick();
+    assert_eq!(bench.outcomes(), ["escalated", "merged"]);
+    assert!(bench.on_base("src/task-000001.txt").is_none());
+    assert!(bench.on_base("src/task-000002.txt").is_some());
     bench.assert_tidy(&[], &[]);
 }
 

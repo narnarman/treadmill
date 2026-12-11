@@ -92,12 +92,41 @@ pub(crate) enum Act {
     /// change, on its way into the following iteration, the forge takes no
     /// more requests for a while.
     ForgeLimitedBetween,
+    /// Somebody else pushes to the base branch in the moment between the
+    /// forge's look and its merge. The forge joins the two, and what comes
+    /// of it fails a gate that each of them passes alone.
+    LandsBroken,
+    /// The same, and somebody pushes once more while the engine looks at
+    /// what its merge left behind.
+    LandsBrokenThenMoves,
+    /// The same as [`LandsBroken`](Self::LandsBroken), and the remote takes
+    /// no branch that would undo the merge, however often it is offered.
+    LandsBrokenUndoRefused,
+    /// The same, and the gates kill the engine every time they run on what
+    /// the merge left behind.
+    LandsBrokenLookKills,
+    /// The same as [`LandsBroken`](Self::LandsBroken), and the forge fails
+    /// every time it is asked to merge the change that undoes the merge.
+    LandsBrokenUndoStuck,
 }
 
 impl Act {
+    /// Whether somebody else's push gets into the merge of this script, so
+    /// that the base branch fails a gate afterwards.
+    pub(crate) fn lands_broken(self) -> bool {
+        matches!(
+            self,
+            Self::LandsBroken
+                | Self::LandsBrokenThenMoves
+                | Self::LandsBrokenUndoRefused
+                | Self::LandsBrokenLookKills
+                | Self::LandsBrokenUndoStuck
+        )
+    }
+
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 29] = [
+    pub(crate) const ORDINARY: [Self; 30] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -127,6 +156,7 @@ impl Act {
         Self::ChecksHang,
         Self::ForgeLimitedOnce,
         Self::ForgeLimitedBetween,
+        Self::LandsBroken,
     ];
 }
 
@@ -139,6 +169,18 @@ pub(crate) fn token() -> String {
 /// The file the builder writes for a backlog item.
 pub(crate) fn work_file(item: &str) -> String {
     format!("src/{item}.txt")
+}
+
+/// A line that may stand in one file under `src/` and not in two: the
+/// gates pass on each file alone and fail on both together.
+pub(crate) fn claim(iter: u64) -> String {
+    format!("claims {iter}\n")
+}
+
+/// The file somebody else pushes with the same claim, in the moment the
+/// work of iteration `iter` is merged.
+pub(crate) fn clashing_file(iter: u64) -> String {
+    format!("src/elsewhere-{iter}.txt")
 }
 
 fn item_text(id: &str, iter: u64) -> String {
@@ -298,6 +340,9 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
         Act::StoppedDuringBuild => {
             write(&path, &good)?;
             ask(StopAction::Stop);
+        }
+        act if act.lands_broken() => {
+            write(&path, &format!("{good}{}", claim(iter)))?;
         }
         _ => write(&path, &good)?,
     }

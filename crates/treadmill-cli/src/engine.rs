@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::json;
 use treadmill_core::{
     CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    GithubConfig, IdleReason, MergeMode, Source, Timestamp, WAIT_CHECKS, WAIT_REVIEW,
+    GithubConfig, IdleReason, MergeMode, Source, Timestamp, WAIT_CHECKS, WAIT_REVERT, WAIT_REVIEW,
     parse_duration,
 };
 use treadmill_engine::ports::{
@@ -414,6 +414,18 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
         TickEnd::Waiting {
             until: Some(until),
             reason,
+        } if reason == WAIT_REVERT => {
+            let iter = state.next_iter.saturating_sub(1);
+            format!(
+                "waiting for a person to decide the change that undoes the merge of iteration \
+                 {iter} (branch {}); the forge takes no more requests for now, and the next \
+                 look at the change is due at {until}",
+                names::revert_branch(iter)
+            )
+        }
+        TickEnd::Waiting {
+            until: Some(until),
+            reason,
         } => format!("waiting until {until} ({reason})"),
         TickEnd::Waiting {
             until: None,
@@ -424,6 +436,19 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
                 "waiting for a person to decide the change of iteration {iter} (branch {}): \
                  merge it into the base branch, or delete the branch to turn it down",
                 names::branch(iter)
+            )
+        }
+        TickEnd::Waiting {
+            until: None,
+            reason,
+        } if reason == WAIT_REVERT => {
+            let iter = state.next_iter.saturating_sub(1);
+            format!(
+                "the merge of iteration {iter} left the base branch failing the gates; waiting \
+                 for a person to decide the change that undoes it (branch {}): merge it to put \
+                 the base branch back, or close it once the base branch is repaired in another \
+                 way",
+                names::revert_branch(iter)
             )
         }
         TickEnd::Waiting {
@@ -1064,6 +1089,21 @@ mod tests {
         assert_eq!(
             waiting(Some(until), "rate_limit"),
             "waiting until 2027-01-15T08:00:00.000000Z (rate_limit)"
+        );
+        // What waits can be the change that undoes a merge. It has a
+        // branch of its own, and the person needs that name.
+        assert_eq!(
+            waiting(None, WAIT_REVERT),
+            "the merge of iteration 3 left the base branch failing the gates; waiting for a \
+             person to decide the change that undoes it (branch treadmill/revert-i000003): \
+             merge it to put the base branch back, or close it once the base branch is \
+             repaired in another way"
+        );
+        assert_eq!(
+            waiting(Some(until), WAIT_REVERT),
+            "waiting for a person to decide the change that undoes the merge of iteration 3 \
+             (branch treadmill/revert-i000003); the forge takes no more requests for now, and \
+             the next look at the change is due at 2027-01-15T08:00:00.000000Z"
         );
     }
 
