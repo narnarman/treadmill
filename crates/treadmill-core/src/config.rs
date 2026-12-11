@@ -1165,6 +1165,15 @@ impl RawForge {
         let api_url = match self.api_url {
             None => DEFAULT_GITHUB_API_URL.to_owned(),
             Some(url) if is_forge_url(&url) => url.trim_end_matches('/').to_owned(),
+            // Not repeated: what stands before the `@` may be a credential.
+            Some(url) if url.contains('@') => {
+                problems.add(
+                    "forge.api_url",
+                    "has a user or a password in it. A credential does not belong in this \
+                     file; the token comes from the environment (forge.token_env)",
+                );
+                DEFAULT_GITHUB_API_URL.to_owned()
+            }
             Some(url) => {
                 problems.add(
                     "forge.api_url",
@@ -2138,7 +2147,6 @@ mod tests {
             "http://api.github.com",
             "http://127.0.0.1.example",
             "https://",
-            "https://user@api.github.com",
             "https://api.github.com/?x=1",
             "https://api.git hub.com",
             "ftp://api.github.com",
@@ -2149,6 +2157,16 @@ mod tests {
                 "not the address",
             );
         }
+        // An address with a credential in it is refused without being
+        // repeated.
+        let problems = problems_of(&github(
+            "api_url = \"https://someone:something@api.github.com\"",
+        ));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].key, "forge.api_url");
+        assert!(problems[0].message.contains("does not belong in this file"));
+        assert!(!problems[0].message.contains("something"), "{problems:?}");
+
         // A server on this machine stands in for GitHub in a test.
         for url in [
             "http://127.0.0.1:8080",

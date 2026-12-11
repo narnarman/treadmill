@@ -352,8 +352,8 @@ fn the_credential_is_handed_over_out_of_sight() {
     script(
         &program,
         &format!(
-            "#!/bin/sh\nrecord={record}\nprintf '%s\\n' \"$@\" > \"$record/args\"\ncat > \
-             \"$record/config\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; \
+            "#!/bin/sh\nrecord={record}\nprintf '%s\\n' \"$@\" > \"$record/args\"\nenv > \
+             \"$record/env\"\ncat > \"$record/config\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; \
              shift ;;\n    --dump-header) headers=$2; shift ;;\n  esac\n  shift\ndone\nstat -c %a \
              \"${{out%.answer}}.body\" > \"$record/mode\"\ncat \"${{out%.answer}}.body\" > \
              \"$record/body\"\nprintf 'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n' \
@@ -379,6 +379,11 @@ fn the_credential_is_handed_over_out_of_sight() {
     // Not in the argument list, which anybody on the machine can read.
     assert!(!args.contains("stand-in"), "{args}");
     assert!(!args.contains("forge.example"), "{args}");
+    // Not in the environment either, which every process of the same user
+    // can read.
+    let environment = read("env");
+    assert!(!environment.contains("stand-in"), "{environment}");
+    assert!(!environment.contains("forge.example"), "{environment}");
     let args: Vec<&str> = args.lines().collect();
     assert_eq!(
         &args[..3],
