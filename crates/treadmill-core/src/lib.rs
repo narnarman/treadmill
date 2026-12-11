@@ -38,6 +38,7 @@ mod decide;
 mod event;
 mod fingerprint;
 mod merge;
+mod metrics;
 mod normalize;
 mod phase;
 mod plan;
@@ -76,6 +77,12 @@ pub use merge::{
     ChangedPath, Concern, DEFAULT_DEPENDENCY_PATHS, DEFAULT_PROTECTED_PATHS, DependencyPolicy,
     MAX_LISTED_PATHS, MAX_PATTERN_LEN, MergeConfig, MergeDecision, MergeInput, MergeMode,
     PathChange, ProtectedHit, evaluate, looks_like_test, pattern_matches, pattern_problem,
+};
+pub use metrics::{
+    Aggregate, Direction, ExperimentConfig, MAX_EXPERIMENTS, MAX_METRIC_KEY_LEN, MAX_METRICS,
+    MAX_METRICS_FILE_BYTES, MAX_METRICS_FILE_ENTRIES, MAX_TRIALS, Measured, MetricConfig,
+    MetricProblem, RESERVED_EXPERIMENT_NAMES, Trials, is_valid_metric_key, judge_metric,
+    measurement_fingerprint, parse_metrics_file, show as show_number, summarize,
 };
 pub use normalize::{normalize_output, strip_control_sequences};
 pub use phase::Phase;
