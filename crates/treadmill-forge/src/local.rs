@@ -87,6 +87,9 @@ struct Record {
     /// Comments by marker.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     comments: BTreeMap<String, String>,
+    /// The engine left the change to a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    flagged: bool,
 }
 
 /// A forge made of files and plain git.
@@ -106,8 +109,9 @@ struct Record {
 ///   that expected the old one is declined;
 /// * [`set_hold`](Self::set_hold): the change shows as held.
 ///
-/// This forge has no checks of its own and no way to ask the campaign to
-/// stop; `treadmill pause` does the latter.
+/// This forge has no checks of its own and no place to steer the campaign
+/// from; `treadmill pause` is how it is made to rest. A change the engine
+/// leaves to a person is marked in its record.
 #[derive(Debug)]
 pub struct LocalForge {
     git: Arc<Git>,
@@ -329,6 +333,7 @@ impl LocalForge {
             state,
             head_commit,
             held,
+            flagged: record.flagged,
             url: None,
         })
     }
@@ -440,6 +445,7 @@ impl Forge for LocalForge {
             merge_commit: None,
             closed_reason: None,
             comments: BTreeMap::new(),
+            flagged: false,
         };
         self.save(&record)?;
         self.change(&record, Some(head))
@@ -584,8 +590,23 @@ impl Forge for LocalForge {
         Ok(())
     }
 
+    fn flag(&self, id: &ChangeId) -> Result<(), ForgeError> {
+        let mut record = self.load_existing(id)?;
+        if !record.flagged {
+            record.flagged = true;
+            self.save(&record)?;
+        }
+        Ok(())
+    }
+
     fn control_signals(&self) -> Result<ControlSignals, ForgeError> {
         Ok(ControlSignals::default())
+    }
+
+    fn note_control(&self, _marker: &str, _body: &str) -> Result<(), ForgeError> {
+        // There is no place to put it: this forge is steered with the
+        // command line, and that is where the engine answers.
+        Ok(())
     }
 }
 
@@ -641,10 +662,14 @@ mod tests {
             merge_commit: None,
             closed_reason: None,
             comments: BTreeMap::from([("report".into(), "pass".into())]),
+            flagged: false,
         };
         let text = serde_json::to_string_pretty(&record).unwrap();
         assert!(text.contains(r#""state": "open""#), "{text}");
         assert!(!text.contains("merge_commit"), "{text}");
+        // A record written before changes could be marked reads as one
+        // that is not marked, and an unmarked one is written as before.
+        assert!(!text.contains("flagged"), "{text}");
         let back: Record = serde_json::from_str(&text).unwrap();
         assert_eq!(back, record);
 

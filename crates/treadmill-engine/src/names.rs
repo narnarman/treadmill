@@ -83,6 +83,17 @@ pub fn marker(iter: u64, name: &str) -> String {
     format!("treadmill:i{iter:06}:{name}")
 }
 
+/// The marker of the note a campaign keeps at the place it is steered from:
+/// `treadmill:control:trpg_engine`. It carries the campaign's name, so that
+/// two campaigns steered from one place keep a note each. The hyphens of
+/// the name are written as underscores: a marker is kept in an HTML
+/// comment, which two hyphens in a row would end, and no campaign name has
+/// an underscore of its own.
+#[must_use]
+pub fn control_marker(campaign: &str) -> String {
+    format!("treadmill:control:{}", campaign.replace('-', "_"))
+}
+
 /// Where the files of a run are kept, relative to the state directory:
 /// `runs/i000007/build`.
 #[must_use]
@@ -140,6 +151,11 @@ mod tests {
         assert_eq!(plan_doc(7), ".treadmill/iterations/000007/plan.md");
         assert_eq!(report_file(7), ".treadmill/iterations/000007/report.md");
         assert_eq!(marker(7, "experiment"), "treadmill:i000007:experiment");
+        assert_eq!(
+            control_marker("trpg-engine"),
+            "treadmill:control:trpg_engine"
+        );
+        assert_eq!(control_marker("a--b"), "treadmill:control:a__b");
         assert_eq!(run_dir(7, "build"), "runs/i000007/build");
         assert_eq!(summary_file(7), "runs/i000007/summary.json");
         assert_eq!(run_report_file(7), "runs/i000007/report.md");

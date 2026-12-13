@@ -26,6 +26,7 @@ pub mod ports;
 pub mod prompts;
 mod report;
 mod run;
+mod steering;
 mod tick;
 pub mod world;
 

@@ -36,6 +36,7 @@ use crate::gates::{GateError, GateReport, GateRun};
 use crate::names;
 use crate::ports::{PortError, RecordError};
 use crate::prompts::Prompts;
+use crate::steering::Steering;
 use crate::tick::{TickOptions, World};
 
 /// The failpoint between the effect of a step and its `step.done` record.
@@ -197,6 +198,9 @@ pub(crate) struct Run<'a> {
     /// How far this tick has got with the copy of the journal at the
     /// remote.
     pub(crate) mirror: MirrorProgress,
+    /// What this tick knows about the place the campaign is steered from
+    /// at its forge.
+    pub(crate) steering: Steering,
 }
 
 /// What a tick knows about the copy of the journal at the remote.

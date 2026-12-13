@@ -4,7 +4,7 @@
 
 상태 표시: 각 절 제목 옆의 마일스톤에서 그 절이 구현된다. 키 이름과 기본값은 구현하면서 바뀔 수 있고, 바뀌면 이 문서를 먼저 고친다. 기본값 중 "실측 후 결정"은 M2의 시연 결과로 정한다.
 
-## 지금 받는 키 (M3 5부까지)
+## 지금 받는 키 (M3 6부까지)
 
 모르는 키는 오류이므로, **아직 구현되지 않은 절을 적으면 설정 전체가 거절된다.** 아래 표가 현재 버전이 받는 전부다. 뒤의 전체 초안은 앞으로의 모양이고, 마일스톤이 구현될 때마다 이 표로 옮겨 온다. 설정 파일은 `treadmill config check`로 확인한다.
 
@@ -48,10 +48,11 @@
 | `executor.<이름>.max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
 | `executor.<이름>.limit_patterns` | 문자열 목록 | `[]` | 실패한 호출의 끝에 이 문구가 있으면 실패가 아니라 한도로 본다. 20개 이하, 각 200바이트 이하. 빈 문구는 오류 |
 | `phase.<단계>.executor` | 문자열 | 실행기가 하나면 그것 | 단계 이름은 `plan`, `build`, `feedback`. 실행기가 둘 이상이면 세 단계 모두 필수 |
-| `forge.kind` | `local` 또는 `github` | `"local"` | `local`은 포지 없이 git만으로 돈다. `github`은 변경을 풀 리퀘스트로 연다([05](05-git-forge-merge.md) 6.2절). 아래 세 키는 `github`에서만 쓸 수 있고 `local`과 함께 적으면 오류다 |
+| `forge.kind` | `local` 또는 `github` | `"local"` | `local`은 포지 없이 git만으로 돈다. `github`은 변경을 풀 리퀘스트로 연다([05](05-git-forge-merge.md) 6.2절). 아래 네 키는 `github`에서만 쓸 수 있고 `local`과 함께 적으면 오류다 |
 | `forge.repo` | 문자열 | 원격 주소에서 얻음 | `"owner/name"`. 적지 않으면 캠페인을 붙인 레포의 주소(`https://github.com/owner/name.git`, `git@github.com:owner/name.git`)에서 읽는다. 주소가 그런 모양이 아니면 틱이 이 키를 적으라고 알린다 |
 | `forge.token_env` | 문자열 | `"TREADMILL_FORGE_TOKEN"` | API 요청에 쓸 토큰이 든 환경 변수의 **이름**. 값을 적으면 오류이고, 오류 문구는 그 값을 다시 찍지 않는다. git의 fetch와 push는 이 키와 상관없이 `TREADMILL_FORGE_TOKEN`을 본다([05](05-git-forge-merge.md) 8.2절) |
 | `forge.api_url` | 문자열 | `"https://api.github.com"` | GitHub Enterprise Server는 `"https://<호스트>/api/v3"`. `https`여야 한다. 사용자 정보, 질의, 공백이 든 주소는 오류다 |
+| `forge.control_issue` | 정수 | 없음 | 캠페인을 쉬게 하는 이슈의 번호. 1 이상. 그 이슈에 `treadmill:stop` 라벨이 붙어 있는 동안 엔진은 이터레이션, 단계, 변경의 병합을 시작하지 않고, 라벨이 없어지면 스스로 이어 간다. 엔진은 그 이슈에 알림 글 하나를 두고 고쳐 쓴다. 이슈는 사람이 만든다. 읽지 못하는 이슈는 틱의 오류이고, 그동안 아무것도 시작되지 않는다([05](05-git-forge-merge.md) 7.1절) |
 | `merge.mode` | `auto` 또는 `review` | `"review"` | `review`는 변경을 준비해 두고 사람을 기다린다. `auto`는 게이트와 정책을 통과한 변경을 병합한다. 필수 게이트가 하나도 없으면 `auto`는 오류다. `dry-run`은 아직 받지 않는다 |
 | `merge.max_changed_lines` | 정수 | `800` | base와 견주어 더하고 뺀 줄의 합이 이를 넘으면 사람에게 넘긴다. 계획과 보고서도 센다. 줄을 셀 수 없는 바이너리는 파일 수로만 잡힌다 |
 | `merge.max_changed_files` | 정수 | `40` | 바뀐 파일 수가 이를 넘으면 사람에게 넘긴다 |
@@ -198,13 +199,13 @@ name = "playthrough.turns"           # 셋 다 없으면 기록만 하고 판정
 direction = "down"
 aggregate = "median"
 
-# ── 포지 ─────────────────────────────────────────────── M2(local), M3 1부(github)
+# ── 포지 ─────────────────────────────────────────────── M2(local), M3 1부(github), M3 6부(control_issue)
 [forge]
 kind = "github"                      # local | github
 repo = "owner/name"                  # 적지 않으면 원격 주소에서 얻는다
 token_env = "TREADMILL_FORGE_TOKEN"  # 값이 아니라 환경 변수 이름
 api_url = "https://api.github.com"   # GitHub Enterprise Server는 https://<호스트>/api/v3
-control_issue = 1                    # 정지 라벨과 상태 보고에 쓰는 이슈(선택). M3 5부
+control_issue = 1                    # 정지 라벨을 보는 이슈(선택). M3 6부. 상태 보고는 M4
 
 # ── 머지 ─────────────────────────────────────────────── M2, M3
 [merge]

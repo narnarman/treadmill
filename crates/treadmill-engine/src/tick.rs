@@ -29,6 +29,12 @@
 //!   [`MAX_STEP_FAILURES`](crate::run::MAX_STEP_FAILURES) of them the phase
 //!   is failed, so that the circuit breaker gets to see a world that stays
 //!   broken.
+//!
+//! # Being asked to rest
+//!
+//! Before the tick starts an iteration or a phase, it looks whether a
+//! person asked through the forge that the campaign rest. What it does
+//! about the answer is in [`crate::steering`].
 
 use std::time::Duration;
 
@@ -36,7 +42,7 @@ use serde::Serialize;
 use treadmill_core::{
     Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
     HaltReason, IdleReason, Phase, PhaseOutcome, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT,
-    WAIT_REVERT, WAIT_REVIEW, decide, rest, waits_for_a_person,
+    WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide, rest, waits_for_a_person,
 };
 use treadmill_forge::{ChangeState, Forge, ForgeError};
 use treadmill_git::Oid;
@@ -49,6 +55,7 @@ use crate::ports::{
 };
 use crate::prompts::Prompts;
 use crate::run::{Flow, Loaded, MAX_NOTE_BYTES, MirrorProgress, Run, clip};
+use crate::steering::Steering;
 
 /// Largest mission text that goes into a prompt, in bytes.
 pub const MAX_MISSION_BYTES: usize = 16 * 1024;
@@ -155,6 +162,7 @@ pub fn tick(world: World<'_>, options: &TickOptions) -> Result<TickReport, Engin
         trouble: None,
         warnings: Vec::new(),
         mirror: MirrorProgress::default(),
+        steering: Steering::default(),
     };
     let mut end = run.work()?;
     // What the tick wrote after its last iteration, such as a wait or a
@@ -215,7 +223,7 @@ fn known_secrets(config: &Config, host: &dyn Host) -> Vec<Vec<u8>> {
 }
 
 /// What a look at the forge between two phases came to.
-enum Asked<T> {
+pub(crate) enum Asked<T> {
     /// The forge answered.
     Answer(T),
     /// The forge takes no more requests before this time.
@@ -251,8 +259,10 @@ impl Run<'_> {
                     } else {
                         self.record(&Event::WaitCleared {})?;
                     }
-                    // Time has passed; the base branch may have moved.
+                    // Time has passed; the base branch may have moved, and
+                    // somebody may have asked the campaign to rest.
                     self.loaded = None;
+                    self.steering.clear = false;
                     continue;
                 }
                 Some(Action::Wait {
@@ -263,12 +273,23 @@ impl Run<'_> {
                     if matches!(self.ready()?, Readied::Halted) {
                         continue;
                     }
-                    match self.unless_limited(self.review_is_over())? {
+                    let over = if reason == WAIT_STOP {
+                        self.stop_is_lifted()
+                    } else {
+                        self.review_is_over()
+                    };
+                    match self.unless_limited(over)? {
                         Asked::Answer(true) => {
                             self.record(&Event::WaitCleared {})?;
                             self.loaded = None;
                         }
                         Asked::Answer(false) => {
+                            // Whoever asks the campaign to rest while it
+                            // waits for somebody else reads that they
+                            // were heard.
+                            if reason != WAIT_STOP {
+                                self.glance_at_the_signals();
+                            }
                             return Ok(TickEnd::Waiting {
                                 until: None,
                                 reason,
@@ -321,6 +342,10 @@ impl Run<'_> {
                 // `rest` has the first word on these at the top of the loop.
                 Action::Idle { .. } | Action::Wait { .. } | Action::ClearWait => {}
                 Action::StartIteration { iter } => {
+                    // The top of the loop finds the wait and ends the tick.
+                    if self.held_back()? {
+                        continue;
+                    }
                     match self.unless_limited(self.previous_change_is_open(*iter))? {
                         Asked::Answer(Some(reason)) => self.record(&Event::WaitSet {
                             until: None,
@@ -338,6 +363,13 @@ impl Run<'_> {
                     }
                 }
                 Action::StartPhase { iter, phase } | Action::ResumePhase { iter, phase, .. } => {
+                    // What follows a merge of the engine's own goes on
+                    // whoever asks the campaign to rest: the base branch
+                    // is looked at, and the merge undone when it broke it.
+                    let past_the_merge = *phase == Phase::Feedback && self.merge_was_asked_for();
+                    if !past_the_merge && self.held_back()? {
+                        continue;
+                    }
                     if let Some(event) = action.event() {
                         self.record(&event)?;
                     }
@@ -516,6 +548,9 @@ impl Run<'_> {
     /// ended or why the engine let go of it. Returns the end of the tick
     /// when the tick ends here.
     fn run_phase(&mut self, iter: u64, phase: Phase) -> Result<Option<TickEnd>, EngineError> {
+        // A phase takes its time: whatever is started after it is started
+        // after another look at whether the campaign was asked to rest.
+        self.steering.clear = false;
         let result = match phase {
             Phase::Plan => self.plan(iter),
             Phase::Build => self.build(iter),
@@ -592,7 +627,10 @@ impl Run<'_> {
     /// at the forge between two phases can go. A limit is not a failure of
     /// the tick: the caller puts it on record as a wait, so that a tick a
     /// timer starts does not ask again before the forge said it may.
-    fn unless_limited<T>(&self, asked: Result<T, EngineError>) -> Result<Asked<T>, EngineError> {
+    pub(crate) fn unless_limited<T>(
+        &self,
+        asked: Result<T, EngineError>,
+    ) -> Result<Asked<T>, EngineError> {
         match asked {
             Ok(answer) => Ok(Asked::Answer(answer)),
             Err(EngineError::Forge(ForgeError::RateLimited {
@@ -677,7 +715,7 @@ impl Run<'_> {
 impl<'a> Run<'a> {
     /// The forge of the configuration that is loaded, for what the tick
     /// does between two phases.
-    fn forge_between(&self) -> Result<&'a dyn Forge, EngineError> {
+    pub(crate) fn forge_between(&self) -> Result<&'a dyn Forge, EngineError> {
         let loaded = self.loaded.as_ref().ok_or_else(|| {
             EngineError::Config("the configuration was not loaded before the forge".to_owned())
         })?;

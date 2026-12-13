@@ -211,6 +211,9 @@ pub struct GithubConfig {
     pub token_env: String,
     /// The root of the REST interface, without a slash at the end.
     pub api_url: String,
+    /// The number of the issue the campaign is steered from, when it has
+    /// one: a person puts the stop label on it and the engine rests.
+    pub control_issue: Option<u64>,
 }
 
 /// The `[campaign]` table.
@@ -643,6 +646,7 @@ struct RawForge {
     repo: Option<String>,
     token_env: Option<String>,
     api_url: Option<String>,
+    control_issue: Option<i64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1543,6 +1547,7 @@ impl RawForge {
                 ("forge.repo", self.repo.is_some()),
                 ("forge.token_env", self.token_env.is_some()),
                 ("forge.api_url", self.api_url.is_some()),
+                ("forge.control_issue", self.control_issue.is_some()),
             ] {
                 if given {
                     problems.add(key, "is used with kind = \"github\" only");
@@ -1599,10 +1604,24 @@ impl RawForge {
                 DEFAULT_GITHUB_API_URL.to_owned()
             }
         };
+        let control_issue = self.control_issue.and_then(|number| {
+            let usable = u64::try_from(number).ok().filter(|number| *number > 0);
+            if usable.is_none() {
+                problems.add(
+                    "forge.control_issue",
+                    format!(
+                        "{number} is not the number of an issue; issues are numbered from 1. \
+                         Leave the key out for a campaign that is not steered from an issue"
+                    ),
+                );
+            }
+            usable
+        });
         ForgeConfig::Github(GithubConfig {
             repo,
             token_env,
             api_url,
+            control_issue,
         })
     }
 }
@@ -2141,7 +2160,7 @@ mod tests {
             "[[gate]]\nname = \"a\"\nrun = \"true\"\ncommand = \"true\"\n",
             "[sandbox]\nnetwork = \"deny\"\n",
             "[merge]\nmethod = \"squash\"\n",
-            "[forge]\ncontrol_issue = 1\n",
+            "[forge]\ncontrol_label = \"stop\"\n",
             "[[experiment]]\nname = \"play\"\nrun = \"true\"\nseed = \"trial\"\n",
             "[[metric]]\nname = \"play.rate\"\ndirection = \"up\"\nweight = 2\n",
             // Sections that later milestones add are unknown until then.
@@ -2815,6 +2834,7 @@ mod tests {
             "repo = \"a/b\"",
             "token_env = \"X\"",
             "api_url = \"https://x.test\"",
+            "control_issue = 1",
         ] {
             let name = key.split(' ').next().unwrap();
             assert_problem(
@@ -2835,12 +2855,13 @@ mod tests {
                 repo: None,
                 token_env: "TREADMILL_FORGE_TOKEN".into(),
                 api_url: "https://api.github.com".into(),
+                control_issue: None,
             })
         );
 
         let config = parse(&format!(
             "{MINIMAL}[forge]\nkind = \"github\"\nrepo = \"acme/wid.gets\"\ntoken_env = \
-             \"GH_TOKEN\"\napi_url = \"https://ghe.example/api/v3/\"\n"
+             \"GH_TOKEN\"\napi_url = \"https://ghe.example/api/v3/\"\ncontrol_issue = 12\n"
         ));
         assert_eq!(
             config.forge,
@@ -2848,6 +2869,7 @@ mod tests {
                 repo: Some("acme/wid.gets".into()),
                 token_env: "GH_TOKEN".into(),
                 api_url: "https://ghe.example/api/v3".into(),
+                control_issue: Some(12),
             })
         );
 
@@ -2907,6 +2929,35 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn the_issue_a_campaign_is_steered_from_has_a_number_from_one_on() {
+        let github = |extra: &str| format!("[forge]\nkind = \"github\"\n{extra}\n");
+        for number in ["0", "-3"] {
+            assert_problem(
+                &github(&format!("control_issue = {number}")),
+                "forge.control_issue",
+                "numbered from 1",
+            );
+        }
+        // A number is a number: the address of the issue or its number in
+        // quotes is a mistake of form, which the file as a whole fails on.
+        for value in [
+            "\"12\"",
+            "\"https://github.com/acme/widgets/issues/12\"",
+            "1.5",
+        ] {
+            let text = format!("{MINIMAL}{}", github(&format!("control_issue = {value}")));
+            assert!(
+                matches!(Config::from_toml_str(&text), Err(ConfigError::Syntax(_))),
+                "{value}"
+            );
+        }
+        let config = parse(&format!("{MINIMAL}{}", github("control_issue = 1")));
+        assert!(
+            matches!(&config.forge, ForgeConfig::Github(github) if github.control_issue == Some(1))
+        );
     }
 
     #[test]

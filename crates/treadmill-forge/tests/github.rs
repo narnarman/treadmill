@@ -17,8 +17,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use treadmill_forge::http::{Method, Request, Response, Secret, Transport};
 use treadmill_forge::{
-    ChangeId, ChangeSpec, ChangeState, CheckState, Forge, ForgeError, GithubForge, GithubOptions,
-    HOLD_LABEL, MergeRequest, MergeResult, Oid,
+    ChangeId, ChangeSpec, ChangeState, CheckState, ControlPlace, ControlSignals, Forge, ForgeError,
+    GithubForge, GithubOptions, HOLD_LABEL, MergeRequest, MergeResult, NEEDS_HUMAN_LABEL, Oid,
+    STOP_LABEL,
 };
 
 const API: &str = "https://api.github.test";
@@ -82,12 +83,44 @@ struct Comment {
     ours: bool,
 }
 
+/// An issue that is not a pull request.
+#[derive(Clone, Default)]
+struct Issue {
+    closed: bool,
+    labels: Vec<String>,
+    /// The labels come as plain names, as old answers had them.
+    plain_labels: bool,
+}
+
+/// The number of the issue the campaigns of these tests are steered from.
+const CONTROL: u64 = 100;
+
+fn label_json(name: &str) -> Value {
+    json!({
+        "id": 208_045_946,
+        "node_id": "MDU6TGFiZWwyMDgwNDU5NDY=",
+        "url": format!("{REPO}/labels/{name}"),
+        "name": name,
+        "description": "",
+        "color": "ededed",
+        "default": false,
+    })
+}
+
 #[derive(Default)]
 struct State {
     branches: BTreeMap<String, String>,
     pulls: Vec<Pull>,
     comments: BTreeMap<u64, Vec<Comment>>,
     next_comment: u64,
+    issues: BTreeMap<u64, Issue>,
+    /// The labels the repository has, as they were first spelled.
+    labels: Vec<String>,
+    /// A label the repository does not have cannot be put on anything.
+    /// GitHub's documentation does not say which way it is.
+    unknown_labels_refused: bool,
+    /// The token may not make labels.
+    labels_forbidden: bool,
     check_runs: Vec<(String, &'static str, Option<&'static str>)>,
     statuses: Vec<(String, &'static str)>,
     /// Commits of the base branch that the head lacks.
@@ -107,6 +140,20 @@ struct State {
 impl State {
     fn pull(&mut self, number: u64) -> Option<&mut Pull> {
         self.pulls.iter_mut().find(|pull| pull.number == number)
+    }
+
+    /// The labels of issue `number`, which may be a pull request.
+    fn labels_of(&mut self, number: u64) -> Option<&mut Vec<String>> {
+        if self.issues.contains_key(&number) {
+            return self.issues.get_mut(&number).map(|issue| &mut issue.labels);
+        }
+        self.pull(number).map(|pull| &mut pull.labels)
+    }
+
+    fn has_label(&self, name: &str) -> bool {
+        self.labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(name))
     }
 }
 
@@ -191,6 +238,54 @@ impl Hub {
             ..GithubOptions::new("acme", "widgets", Secret::new(token()))
         };
         GithubForge::new(options, Box::new(self.clone())).unwrap()
+    }
+
+    /// A forge for a campaign that is steered from issue [`CONTROL`].
+    fn steered(&self) -> GithubForge {
+        let options = GithubOptions {
+            api_url: API.to_owned(),
+            control_issue: Some(CONTROL),
+            ..GithubOptions::new("acme", "widgets", Secret::new(token()))
+        };
+        GithubForge::new(options, Box::new(self.clone())).unwrap()
+    }
+
+    /// A repository with work in it and the issue [`CONTROL`].
+    fn with_control_issue() -> Self {
+        let hub = Self::with_work();
+        hub.state().issues.insert(CONTROL, Issue::default());
+        hub
+    }
+
+    /// A person puts a label on issue `number`, as the web interface does:
+    /// a label the repository lacks is made on the way.
+    fn person_labels(&self, number: u64, name: &str) {
+        let mut state = self.state();
+        if !state.has_label(name) {
+            state.labels.push(name.to_owned());
+        }
+        state.labels_of(number).unwrap().push(name.to_owned());
+    }
+
+    fn person_unlabels(&self, number: u64, name: &str) {
+        self.state()
+            .labels_of(number)
+            .unwrap()
+            .retain(|label| !label.eq_ignore_ascii_case(name));
+    }
+
+    /// The comments on issue `number`.
+    fn comments(&self, number: u64) -> Vec<String> {
+        self.state()
+            .comments
+            .get(&number)
+            .map(|comments| {
+                comments
+                    .iter()
+                    .map(|comment| comment.body.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn once(&self, method: Method, start: &str, response: Response) {
@@ -408,9 +503,101 @@ impl Hub {
                     &json!({"state": "pending", "statuses": statuses, "total_count": state.statuses.len()}),
                 )
             }
+            (Method::Get, ["issues", number]) => {
+                let number: u64 = number.parse().unwrap();
+                let address = format!("https://github.test/acme/widgets/issues/{number}");
+                if let Some(issue) = state.issues.get(&number) {
+                    let labels: Vec<Value> = issue
+                        .labels
+                        .iter()
+                        .map(|name| {
+                            if issue.plain_labels {
+                                json!(name)
+                            } else {
+                                label_json(name)
+                            }
+                        })
+                        .collect();
+                    return answer(
+                        200,
+                        &json!({
+                            "number": number,
+                            "state": if issue.closed { "closed" } else { "open" },
+                            "title": "Treadmill control",
+                            "html_url": address,
+                            "labels": labels,
+                            "locked": false,
+                        }),
+                    );
+                }
+                // "GitHub's REST API considers every pull request an issue."
+                match state.pull(number) {
+                    Some(pull) => answer(
+                        200,
+                        &json!({
+                            "number": number,
+                            "state": if pull.open { "open" } else { "closed" },
+                            "title": pull.title,
+                            "html_url": address,
+                            "labels": pull.labels.iter().map(|name| label_json(name)).collect::<Vec<_>>(),
+                            "pull_request": {"url": format!("{REPO}/pulls/{number}")},
+                        }),
+                    ),
+                    None => message(404, "Not Found"),
+                }
+            }
+            (Method::Post, ["issues", number, "labels"]) => {
+                let number: u64 = number.parse().unwrap();
+                let names: Vec<String> = body.unwrap()["labels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| name.as_str().unwrap().to_owned())
+                    .collect();
+                if state.labels_of(number).is_none() {
+                    return message(404, "Not Found");
+                }
+                for name in &names {
+                    if !state.has_label(name) {
+                        if state.unknown_labels_refused {
+                            return validation(
+                                &json!({"resource": "Label", "field": "name", "code": "invalid"}),
+                            );
+                        }
+                        state.labels.push(name.clone());
+                    }
+                }
+                let labels = state.labels_of(number).unwrap();
+                for name in names {
+                    if !labels.iter().any(|label| label.eq_ignore_ascii_case(&name)) {
+                        labels.push(name);
+                    }
+                }
+                answer(200, &labels.iter().map(|name| label_json(name)).collect())
+            }
+            (Method::Post, ["labels"]) => {
+                let body = body.unwrap();
+                let name = body["name"].as_str().unwrap();
+                // "The name and color parameters are required", the colour
+                // "without the leading #", the description "100 characters
+                // or fewer".
+                let color = body["color"].as_str().unwrap();
+                assert!(color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                assert!(body["description"].as_str().unwrap().chars().count() <= 100);
+                if state.labels_forbidden {
+                    return message(403, "Resource not accessible by personal access token");
+                }
+                if state.has_label(name) {
+                    return validation(
+                        &json!({"resource": "Label", "code": "already_exists", "field": "name"}),
+                    );
+                }
+                state.labels.push(name.to_owned());
+                answer(201, &label_json(name))
+            }
             (Method::Get, ["issues", number, "comments"]) => {
                 let number: u64 = number.parse().unwrap();
-                if state.pull(number).is_none() {
+                if state.labels_of(number).is_none() {
                     return message(404, "Not Found");
                 }
                 let comments = state.comments.entry(number).or_default();
@@ -425,7 +612,7 @@ impl Hub {
             }
             (Method::Post, ["issues", number, "comments"]) => {
                 let number: u64 = number.parse().unwrap();
-                if state.pull(number).is_none() {
+                if state.labels_of(number).is_none() {
                     return message(404, "Not Found");
                 }
                 state.next_comment += 1;
@@ -1396,9 +1583,394 @@ fn an_enterprise_server_is_asked_at_its_own_addresses() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// The control issue and the labels
+// ---------------------------------------------------------------------------
+
 #[test]
-fn no_signal_to_stop_comes_from_github_yet() {
-    let hub = Hub::with_work();
-    assert!(!hub.forge().control_signals().unwrap().stop);
+fn a_campaign_without_a_control_issue_is_asked_nothing_and_asks_nothing() {
+    let hub = Hub::with_control_issue();
+    // The label is there, on an issue this campaign does not listen to.
+    hub.person_labels(CONTROL, STOP_LABEL);
+    let forge = hub.forge();
+    assert_eq!(forge.control_signals().unwrap(), ControlSignals::default());
+    assert_eq!(forge.control().unwrap(), None);
+    forge
+        .note_control("treadmill:control:demo", "resting")
+        .unwrap();
     assert_eq!(hub.requests(), 0);
+}
+
+#[test]
+fn the_stop_label_on_the_control_issue_is_the_request_to_rest() {
+    let hub = Hub::with_control_issue();
+    let forge = hub.steered();
+    let place = Some(ControlPlace {
+        name: format!("issue #{CONTROL} of acme/widgets"),
+        stop_signal: "the label `treadmill:stop`".to_owned(),
+    });
+    let asked = |stop: bool| ControlSignals {
+        stop,
+        place: place.clone(),
+    };
+
+    assert_eq!(forge.control_signals().unwrap(), asked(false));
+    // One request, and it only reads.
+    assert_eq!(hub.requests(), 1);
+    assert_eq!(hub.writes(), []);
+
+    // Other labels ask for nothing, a label of a change included.
+    hub.person_labels(CONTROL, "question");
+    hub.person_labels(CONTROL, HOLD_LABEL);
+    hub.person_labels(CONTROL, NEEDS_HUMAN_LABEL);
+    assert_eq!(forge.control_signals().unwrap(), asked(false));
+
+    // GitHub keeps the spelling a label was made with and takes names
+    // without regard to case.
+    hub.person_labels(CONTROL, "Treadmill:STOP");
+    assert_eq!(forge.control_signals().unwrap(), asked(true));
+    let view = forge.control().unwrap().unwrap();
+    assert_eq!(view.number, CONTROL);
+    assert!(view.open && view.stop && !view.pull_request);
+    assert_eq!(
+        view.url.as_deref(),
+        Some("https://github.test/acme/widgets/issues/100")
+    );
+
+    // It is a state: for as long as the label is there.
+    assert_eq!(forge.control_signals().unwrap(), asked(true));
+    hub.person_unlabels(CONTROL, STOP_LABEL);
+    assert_eq!(forge.control_signals().unwrap(), asked(false));
+
+    // Labels that come as plain names are read as well.
+    hub.state().issues.get_mut(&CONTROL).unwrap().plain_labels = true;
+    hub.person_labels(CONTROL, STOP_LABEL);
+    assert_eq!(forge.control_signals().unwrap(), asked(true));
+
+    // Closing the issue takes nothing back: the label is what is read.
+    hub.state().issues.get_mut(&CONTROL).unwrap().closed = true;
+    let view = forge.control().unwrap().unwrap();
+    assert!(!view.open && view.stop);
+    assert_eq!(hub.writes(), []);
+}
+
+#[test]
+fn a_pull_request_can_be_the_control_issue() {
+    let (hub, _, id) = ready();
+    let number: u64 = id.as_str().parse().unwrap();
+    let options = GithubOptions {
+        api_url: API.to_owned(),
+        control_issue: Some(number),
+        ..GithubOptions::new("acme", "widgets", Secret::new(token()))
+    };
+    let forge = GithubForge::new(options, Box::new(hub.clone())).unwrap();
+    assert!(!forge.control_signals().unwrap().stop);
+    hub.person_labels(number, STOP_LABEL);
+    assert!(forge.control_signals().unwrap().stop);
+    assert!(forge.control().unwrap().unwrap().pull_request);
+}
+
+#[test]
+fn a_control_issue_that_cannot_be_read_is_an_error_that_names_the_key() {
+    // No such issue in the repository.
+    let hub = Hub::with_work();
+    let forge = hub.steered();
+    for (status, text, expected) in [
+        (404, "Not Found", "has no issue #100"),
+        (410, "This issue was deleted", "was deleted"),
+        (301, "Moved Permanently", "was moved out of acme/widgets"),
+    ] {
+        hub.once(Method::Get, "/issues/100", message(status, text));
+        let error = forge.control_signals().unwrap_err();
+        let ForgeError::Refused {
+            status: got,
+            reason,
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(*got, status);
+        assert!(reason.contains(expected), "{reason}");
+        assert!(reason.contains("forge.control_issue"), "{reason}");
+    }
+    // The stand-in itself has no such issue either.
+    assert!(matches!(
+        forge.control_signals(),
+        Err(ForgeError::Refused { status: 404, .. })
+    ));
+
+    // A campaign that cannot learn whether it was asked to rest is not
+    // told that it was not: every other refusal is an error as well.
+    hub.once(
+        Method::Get,
+        "/issues/100",
+        message(403, "Resource not accessible by personal access token"),
+    );
+    assert!(matches!(
+        forge.control_signals(),
+        Err(ForgeError::Refused { status: 403, .. })
+    ));
+    hub.once(Method::Get, "/issues/100", answer(200, &json!([1, 2])));
+    assert!(matches!(
+        forge.control_signals(),
+        Err(ForgeError::Unexpected(_))
+    ));
+    hub.once(
+        Method::Get,
+        "/issues/100",
+        Response {
+            status: 429,
+            headers: vec![("retry-after".to_owned(), "30".to_owned())],
+            body: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        forge.control_signals(),
+        Err(ForgeError::RateLimited {
+            retry_after: Some(wait),
+            ..
+        }) if wait == Duration::from_secs(30)
+    ));
+    assert_eq!(hub.writes(), []);
+
+    // A forge is not made for issue number nought.
+    let options = GithubOptions {
+        control_issue: Some(0),
+        ..GithubOptions::new("acme", "widgets", Secret::new(token()))
+    };
+    assert!(matches!(
+        GithubForge::new(options, Box::new(hub.clone())),
+        Err(ForgeError::InvalidRequest(_))
+    ));
+}
+
+#[test]
+fn the_note_on_the_control_issue_is_written_once_and_replaced_when_it_changes() {
+    let hub = Hub::with_control_issue();
+    let forge = hub.steered();
+    let marker = "treadmill:control:demo";
+
+    forge
+        .note_control(marker, "The engine is at work.")
+        .unwrap();
+    assert_eq!(
+        hub.comments(CONTROL),
+        ["<!-- treadmill:control:demo -->\nThe engine is at work."]
+    );
+    // With the first note the repository gets the label, so that a person
+    // picks it and does not type it.
+    assert_eq!(
+        hub.writes(),
+        [
+            (Method::Post, "/issues/100/comments".to_owned()),
+            (Method::Post, "/labels".to_owned()),
+        ]
+    );
+    assert_eq!(hub.state().labels, [STOP_LABEL]);
+    assert_eq!(hub.body_of_last(Method::Post)["name"], STOP_LABEL);
+
+    // The same note again: a look, and nothing is written.
+    forge
+        .note_control(marker, "The engine is at work.")
+        .unwrap();
+    assert_eq!(hub.writes().len(), 2);
+
+    // Another one replaces it. The label is there already, which is fine.
+    forge.note_control(marker, "The engine rests.").unwrap();
+    assert_eq!(
+        hub.comments(CONTROL),
+        ["<!-- treadmill:control:demo -->\nThe engine rests."]
+    );
+    assert_eq!(
+        hub.writes()[2..],
+        [
+            (Method::Patch, "/issues/comments/1".to_owned()),
+            (Method::Post, "/labels".to_owned()),
+        ]
+    );
+    assert_eq!(hub.state().labels, [STOP_LABEL]);
+
+    // Two campaigns steered from one issue keep a note each.
+    forge
+        .note_control("treadmill:control:other", "Another one.")
+        .unwrap();
+    assert_eq!(hub.comments(CONTROL).len(), 2);
+
+    // What people wrote there is left alone.
+    hub.state().comments.get_mut(&CONTROL).unwrap().insert(
+        0,
+        Comment {
+            id: 77,
+            body: "Why does it rest?".to_owned(),
+            ours: false,
+        },
+    );
+    forge
+        .note_control(marker, "The engine is at work.")
+        .unwrap();
+    let comments = hub.comments(CONTROL);
+    assert_eq!(comments.len(), 3);
+    assert_eq!(comments[0], "Why does it rest?");
+    assert_eq!(
+        comments[1],
+        "<!-- treadmill:control:demo -->\nThe engine is at work."
+    );
+}
+
+#[test]
+fn a_note_is_written_where_the_label_cannot_be_made_and_not_where_there_is_no_issue() {
+    let hub = Hub::with_control_issue();
+    hub.state().labels_forbidden = true;
+    let forge = hub.steered();
+    forge
+        .note_control("treadmill:control:demo", "The engine rests.")
+        .unwrap();
+    assert_eq!(hub.comments(CONTROL).len(), 1);
+    assert_eq!(hub.state().labels, Vec::<String>::new());
+
+    // A marker that would end the HTML comment it is kept in.
+    for marker in ["", "a--b", "a>b", "a\nb"] {
+        assert!(matches!(
+            forge.note_control(marker, "x"),
+            Err(ForgeError::InvalidName(_))
+        ));
+    }
+
+    let hub = Hub::with_work();
+    let error = hub
+        .steered()
+        .note_control("treadmill:control:demo", "The engine rests.")
+        .unwrap_err();
+    let ForgeError::Refused {
+        status: 404,
+        reason,
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert!(reason.contains("forge.control_issue"), "{reason}");
+    assert_eq!(hub.writes(), []);
+
+    // Whatever else the request for the label comes to, the note stands.
+    let hub = Hub::with_control_issue();
+    let forge = hub.steered();
+    hub.once(Method::Post, "/labels", message(500, "Server Error"));
+    forge
+        .note_control("treadmill:control:demo", "The engine rests.")
+        .unwrap();
+    assert_eq!(hub.comments(CONTROL).len(), 1);
+}
+
+#[test]
+fn a_change_left_to_a_person_gets_the_label_for_that() {
+    let (hub, forge, id) = ready();
+    assert!(
+        !forge
+            .find_change("treadmill/i000001")
+            .unwrap()
+            .unwrap()
+            .flagged
+    );
+    let writes = hub.writes().len();
+
+    forge.flag(&id).unwrap();
+    assert_eq!(
+        hub.writes()[writes..],
+        [(Method::Post, "/issues/1/labels".to_owned())]
+    );
+    assert_eq!(
+        hub.body_of_last(Method::Post),
+        json!({"labels": [NEEDS_HUMAN_LABEL]})
+    );
+    let change = forge.find_change("treadmill/i000001").unwrap().unwrap();
+    assert!(change.flagged && !change.held);
+
+    // Again: the change has the label once.
+    forge.flag(&id).unwrap();
+    assert_eq!(hub.state().pull(1).unwrap().labels, [NEEDS_HUMAN_LABEL]);
+
+    // The label a person put on in another spelling counts.
+    let (hub, forge, _) = ready();
+    hub.person_labels(1, "Treadmill:Needs-Human");
+    assert!(
+        forge
+            .find_change("treadmill/i000001")
+            .unwrap()
+            .unwrap()
+            .flagged
+    );
+
+    // A change that does not exist.
+    assert!(matches!(
+        forge.flag(&ChangeId::new("7")),
+        Err(ForgeError::NoSuchChange(_))
+    ));
+    assert!(matches!(
+        forge.flag(&ChangeId::new("seven")),
+        Err(ForgeError::NoSuchChange(_))
+    ));
+}
+
+#[test]
+fn a_label_the_repository_lacks_is_made_when_github_does_not_take_it_unknown() {
+    let (hub, forge, id) = ready();
+    hub.state().unknown_labels_refused = true;
+    let writes = hub.writes().len();
+    forge.flag(&id).unwrap();
+    assert_eq!(
+        hub.writes()[writes..],
+        [
+            (Method::Post, "/issues/1/labels".to_owned()),
+            (Method::Post, "/labels".to_owned()),
+            (Method::Post, "/issues/1/labels".to_owned()),
+        ]
+    );
+    assert_eq!(hub.state().labels, [NEEDS_HUMAN_LABEL]);
+    assert!(
+        forge
+            .find_change("treadmill/i000001")
+            .unwrap()
+            .unwrap()
+            .flagged
+    );
+
+    // With the label in the repository it is one request again.
+    let writes = hub.writes().len();
+    forge.flag(&id).unwrap();
+    assert_eq!(hub.writes().len(), writes + 1);
+
+    // A token that may neither use an unknown label nor make one: the
+    // refusal is passed on, for the engine to note and go on without.
+    let (hub, forge, id) = ready();
+    {
+        let mut state = hub.state();
+        state.unknown_labels_refused = true;
+        state.labels_forbidden = true;
+    }
+    assert!(matches!(
+        forge.flag(&id),
+        Err(ForgeError::Refused { status: 422, .. })
+    ));
+    assert!(
+        !forge
+            .find_change("treadmill/i000001")
+            .unwrap()
+            .unwrap()
+            .flagged
+    );
+
+    // The way to the forge failing is not a refusal.
+    hub.once(
+        Method::Post,
+        "/issues/1/labels",
+        Response {
+            status: 403,
+            headers: vec![("x-ratelimit-remaining".to_owned(), "0".to_owned())],
+            body: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        forge.flag(&id),
+        Err(ForgeError::RateLimited { .. })
+    ));
 }

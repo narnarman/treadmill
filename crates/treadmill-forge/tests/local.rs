@@ -1183,12 +1183,46 @@ fn this_forge_has_no_checks_and_no_stop_signal() {
         fixture.forge.control_signals().unwrap(),
         ControlSignals::default()
     );
+    // There is no place to answer a signal at either, and no error in
+    // being asked to.
+    fixture
+        .forge
+        .note_control("treadmill:control:demo", "resting")
+        .unwrap();
     // The engine holds a forge without knowing which one it is.
     let forge: &dyn Forge = &fixture.forge;
     assert_eq!(
         forge.find_change(HEAD).unwrap().unwrap().state,
         ChangeState::Open
     );
+}
+
+#[test]
+fn a_change_left_to_a_person_is_marked_in_its_record() {
+    let fixture = Fixture::new();
+    fixture.work(HEAD, "a.txt");
+    fixture.open(HEAD, false);
+    assert!(!fixture.find(HEAD).flagged);
+
+    fixture.forge.flag(&id(HEAD)).unwrap();
+    fixture.forge.flag(&id(HEAD)).unwrap();
+    let change = fixture.find(HEAD);
+    assert!(change.flagged && !change.held);
+    assert_eq!(change.state, ChangeState::Open);
+
+    // The mark stays with the change when it ends, and a change that is
+    // opened anew from the same branch starts without it.
+    fixture.forge.close(&id(HEAD), "not this way").unwrap();
+    assert!(fixture.find(HEAD).flagged);
+    fixture.work(HEAD, "b.txt");
+    fixture.open(HEAD, false);
+    assert!(!fixture.find(HEAD).flagged);
+
+    let error = fixture
+        .forge
+        .flag(&id("treadmill/i000009-typo"))
+        .unwrap_err();
+    assert!(matches!(error, ForgeError::NoSuchChange(_)), "{error}");
 }
 
 #[test]
