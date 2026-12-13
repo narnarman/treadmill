@@ -363,6 +363,147 @@ pub fn verify(dir: &Path) -> Result<ScanReport, Error> {
     scan(dir, |_| Ok(()))
 }
 
+/// One segment file of a journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentFile {
+    /// The sequence number of the first record the file holds, or will
+    /// hold. The file is named for it.
+    pub first_seq: u64,
+    /// Where the file is.
+    pub path: PathBuf,
+    /// Its length in bytes.
+    pub len: u64,
+}
+
+/// A record that was looked up by its sequence number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// The record's position and hash.
+    pub head: Head,
+    /// The first sequence number of the segment file that holds it.
+    pub first_seq: u64,
+    /// That file.
+    pub segment: PathBuf,
+    /// Where the record ends in the file: the offset of the byte after its
+    /// newline, which is where the next record begins.
+    pub end: u64,
+}
+
+/// The name of the segment file whose first record has the sequence number
+/// `first_seq`.
+#[must_use]
+pub fn segment_file_name(first_seq: u64) -> String {
+    segment_name(first_seq)
+}
+
+/// The sequence number a segment file is named for, or `None` when `name`
+/// is not the name of a segment file.
+#[must_use]
+pub fn segment_first_seq(name: &str) -> Option<u64> {
+    let digits = name
+        .strip_prefix(SEGMENT_PREFIX)?
+        .strip_suffix(SEGMENT_SUFFIX)?;
+    (digits.len() == SEQ_DIGITS && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+/// The segment files of the journal in `dir`, ordered by their first
+/// sequence number. A missing directory has none.
+///
+/// This is for copying a journal somewhere else. Nothing is verified;
+/// [`verify`] does that.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when the directory or a file cannot be looked at,
+/// and [`Error::Corrupt`] for a file whose name is almost that of a segment.
+pub fn segment_files(dir: &Path) -> Result<Vec<SegmentFile>, Error> {
+    list_segments(dir)?
+        .into_iter()
+        .map(|(first_seq, path)| {
+            let len = fs::metadata(&path)
+                .map_err(Error::io(format!("cannot look at {}", path.display())))?
+                .len();
+            Ok(SegmentFile {
+                first_seq,
+                path,
+                len,
+            })
+        })
+        .collect()
+}
+
+/// Looks up the record with the sequence number `seq` in the journal in
+/// `dir`. `None` when the journal has no such record.
+///
+/// Only the segment that holds the record is read, and only that record is
+/// decoded. The chain as a whole is not verified here: this answers "is my
+/// record number `seq` the one somebody else has", after [`Journal::open`]
+/// or [`verify`] has answered "is my journal sound".
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when a file cannot be read and [`Error::Corrupt`]
+/// when the record found at that place is not record `seq`.
+pub fn find_record(dir: &Path, seq: u64) -> Result<Option<Found>, Error> {
+    let segments = list_segments(dir)?;
+    let Some((first_seq, path)) = segments.iter().rev().find(|(first, _)| *first <= seq) else {
+        return Ok(None);
+    };
+    let bytes = fs::read(path).map_err(Error::io(format!("cannot read {}", path.display())))?;
+    // Record `first_seq + n` is line `n`: sequence numbers have no gaps.
+    let mut pos = 0;
+    for number in *first_seq..=seq {
+        let Some(line_len) = bytes[pos..].iter().position(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        if number == seq {
+            let corrupt = |reason: String| Error::Corrupt {
+                path: path.clone(),
+                offset: pos as u64,
+                reason,
+            };
+            let record = record::decode(&bytes[pos..pos + line_len])
+                .map_err(|error| corrupt(error.to_string()))?;
+            if record.seq != seq {
+                return Err(corrupt(format!(
+                    "record {} appears where record {seq} belongs",
+                    record.seq
+                )));
+            }
+            return Ok(Some(Found {
+                head: Head {
+                    seq,
+                    hash: record.hash,
+                },
+                first_seq: *first_seq,
+                segment: path.clone(),
+                end: (pos + line_len + 1) as u64,
+            }));
+        }
+        pos += line_len + 1;
+    }
+    Ok(None)
+}
+
+/// The last complete record in `bytes`, the content of a segment file or of
+/// the beginning of one. `None` when the bytes do not end in a record that
+/// can be decoded; bytes after the last newline are not looked at.
+#[must_use]
+pub fn last_record_in(bytes: &[u8]) -> Option<Head> {
+    let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
+    let start = bytes[..end]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let record = record::decode(&bytes[start..end]).ok()?;
+    Some(Head {
+        seq: record.seq,
+        hash: record.hash,
+    })
+}
+
 impl Journal {
     /// Opens the journal in `dir` for appending, creating the directory if
     /// needed.
@@ -616,6 +757,103 @@ mod tests {
         segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
         durability: Durability::NoSync,
     };
+
+    #[test]
+    fn a_record_is_found_by_its_number_without_reading_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        // Small segments: a few records each.
+        let options = Options {
+            segment_max_bytes: 400,
+            durability: Durability::NoSync,
+        };
+        let (mut journal, _) = Journal::open(dir.path(), options, |_| Ok(())).unwrap();
+        let mut heads = Vec::new();
+        for n in 0..12 {
+            let record = journal
+                .append(
+                    "2026-12-11T00:00:00.000000Z",
+                    "test.event",
+                    &json!({"n": n}),
+                )
+                .unwrap();
+            heads.push(Head {
+                seq: record.seq,
+                hash: record.hash,
+            });
+        }
+        drop(journal);
+
+        let files = segment_files(dir.path()).unwrap();
+        assert!(files.len() > 2, "{files:?}");
+        assert_eq!(files[0].first_seq, 1);
+        for file in &files {
+            let name = file.path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(name, segment_file_name(file.first_seq));
+            assert_eq!(segment_first_seq(name), Some(file.first_seq));
+            assert_eq!(file.len, fs::metadata(&file.path).unwrap().len());
+        }
+
+        assert_eq!(find_record(dir.path(), 0).unwrap(), None);
+        assert_eq!(find_record(dir.path(), 13).unwrap(), None);
+        for head in &heads {
+            let found = find_record(dir.path(), head.seq).unwrap().unwrap();
+            assert_eq!(found.head, *head);
+            // It is in the last file that starts at or before it, and it
+            // ends where the bytes up to there end in that very record.
+            let file = files
+                .iter()
+                .rev()
+                .find(|file| file.first_seq <= head.seq)
+                .unwrap();
+            assert_eq!(
+                (found.first_seq, &found.segment),
+                (file.first_seq, &file.path)
+            );
+            let bytes = fs::read(&file.path).unwrap();
+            let end = usize::try_from(found.end).unwrap();
+            assert_eq!(last_record_in(&bytes[..end]), Some(*head));
+        }
+
+        // The last record of a file, with and without a torn fragment
+        // behind it.
+        let last = files.last().unwrap();
+        let mut bytes = fs::read(&last.path).unwrap();
+        assert_eq!(last_record_in(&bytes), Some(heads[11]));
+        bytes.extend_from_slice(b"{\"half a rec");
+        assert_eq!(last_record_in(&bytes), Some(heads[11]));
+        assert_eq!(last_record_in(b""), None);
+        assert_eq!(last_record_in(b"no newline"), None);
+        assert_eq!(last_record_in(b"not a record\n"), None);
+
+        // A record that is not the one its place says is damage.
+        let second = &files[1];
+        let first_bytes = fs::read(&files[0].path).unwrap();
+        fs::write(&second.path, &first_bytes).unwrap();
+        assert!(matches!(
+            find_record(dir.path(), second.first_seq),
+            Err(Error::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn names_that_are_not_a_segments_are_not_read_as_one() {
+        assert_eq!(
+            segment_first_seq("journal-00000000000000000042.jsonl"),
+            Some(42)
+        );
+        for bad in [
+            "journal-42.jsonl",
+            "journal-0000000000000000004x.jsonl",
+            "journal-00000000000000000042.json",
+            "torn-00000000000000000042.bin",
+            "state.json",
+            "",
+        ] {
+            assert_eq!(segment_first_seq(bad), None, "{bad:?}");
+        }
+        let missing = tempfile::tempdir().unwrap();
+        assert_eq!(segment_files(&missing.path().join("nowhere")).unwrap(), []);
+    }
 
     fn collect(dir: &Path, options: Options) -> (Journal, OpenReport, Vec<Record>) {
         let mut records = Vec::new();

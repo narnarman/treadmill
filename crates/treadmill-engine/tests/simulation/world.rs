@@ -20,7 +20,8 @@
 //! passed on, a merge that touches a protected path, a merge that makes a
 //! metric with a ratchet worse than the campaign allows, a second change
 //! for one branch, an undoing of a merge that is anything but its exact
-//! inverse.
+//! inverse, a copy of the journal that is written to in the middle of an
+//! iteration or by a campaign that keeps none.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +41,8 @@ use treadmill_engine::experiments::{ExperimentReport, ExperimentRun, TrialResult
 use treadmill_engine::gates::{GateAttempt, GateError, GateReport, GateResult, GateRun};
 use treadmill_engine::names;
 use treadmill_engine::ports::{
-    Changed, Forges, Host, Ledger, PortError, RecordError, Runner, StopRequest, TakeIn, Workspace,
+    Changed, Forges, Host, JournalMirror, Ledger, MirrorState, PortError, RecordError, Runner,
+    StopRequest, TakeIn, Workspace,
 };
 use treadmill_forge::{
     Change, ChangeId, ChangeSpec, ChangeState, CheckState, CheckSummary, ControlSignals, Forge,
@@ -144,9 +146,19 @@ impl Faults {
 // The ledger
 // ---------------------------------------------------------------------------
 
+/// What the world can see of the journal: enough to keep a copy of it.
+#[derive(Default)]
+pub(crate) struct JournalView {
+    /// How many records the journal holds.
+    pub(crate) records: Cell<u64>,
+    /// Whether the last of them leaves an iteration open.
+    pub(crate) open: Cell<bool>,
+}
+
 /// A ledger in memory. It dies with the world.
 pub(crate) struct SimLedger {
     faults: Rc<Faults>,
+    view: Rc<JournalView>,
     state: CampaignState,
     checker: Checker,
     /// Every event recorded, when the test wants them kept.
@@ -159,9 +171,15 @@ pub(crate) struct SimLedger {
 impl SimLedger {
     /// A ledger with a campaign that is attached to the simulated
     /// repository.
-    pub(crate) fn new(faults: Rc<Faults>, breaker_threshold: u32, keep_events: bool) -> Self {
+    pub(crate) fn new(
+        faults: Rc<Faults>,
+        view: Rc<JournalView>,
+        breaker_threshold: u32,
+        keep_events: bool,
+    ) -> Self {
         let mut ledger = Self {
             faults,
+            view,
             state: CampaignState::new(),
             checker: Checker::new(breaker_threshold),
             events: keep_events.then(Vec::new),
@@ -180,8 +198,15 @@ impl SimLedger {
             },
         ] {
             ledger.state.apply(start, &event).unwrap();
+            ledger.written();
         }
         ledger
+    }
+
+    /// The journal has one record more.
+    fn written(&self) {
+        self.view.records.set(self.view.records.get() + 1);
+        self.view.open.set(self.state.current.is_some());
     }
 
     /// The events that were kept, each with the time it was recorded.
@@ -197,6 +222,7 @@ impl SimLedger {
     pub(crate) fn operator(&mut self, now: Timestamp, event: &Event) {
         self.checker.observe(&self.state, event);
         self.state.apply(now, event).unwrap();
+        self.written();
     }
 }
 
@@ -220,6 +246,7 @@ impl Ledger for SimLedger {
             self.times.push(now);
         }
         self.recorded += 1;
+        self.written();
         // Dying here is dying after the record was made durable and before
         // the engine learned that it was.
         self.faults.point().map_err(storage)?;
@@ -392,6 +419,16 @@ struct SimChange {
     held: bool,
 }
 
+/// The copy of the journal on its branch at the remote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JournalCopy {
+    /// How many of the journal's records it holds, from the first on.
+    pub(crate) ours: u64,
+    /// Records after those that this journal does not have: somebody took
+    /// the campaign up from the copy and went on with it.
+    pub(crate) foreign: u64,
+}
+
 /// Everything in the world that can change.
 #[derive(Default)]
 pub(crate) struct Inner {
@@ -406,6 +443,18 @@ pub(crate) struct Inner {
     pub(crate) worktrees: BTreeMap<u64, Files>,
 
     changes: BTreeMap<String, SimChange>,
+
+    /// The copy of the journal at the remote, once there is one.
+    pub(crate) mirror: Option<JournalCopy>,
+    /// The branch the configuration keeps that copy on, if it keeps one.
+    pub(crate) mirror_branch: Option<String>,
+    /// How often the copy was written to.
+    pub(crate) mirror_pushes: u64,
+    /// The branch of the copy cannot be reached: looks and pushes fail.
+    pub(crate) mirror_down: bool,
+    /// Somebody takes the campaign up from the copy at the very moment the
+    /// engine next pushes to it.
+    pub(crate) mirror_taken_at_next_push: bool,
 
     pub(crate) audit: Audit,
     /// The names of all gates of the configuration: a run of exactly these
@@ -811,6 +860,8 @@ fn reported(experiment: &str, rule: &str, files: &Files) -> Result<BTreeMap<Stri
 /// and the runner of programs at once.
 pub(crate) struct Sim {
     pub(crate) faults: Rc<Faults>,
+    /// What the ledger of the campaign shows of itself.
+    pub(crate) journal: Rc<JournalView>,
     clock: Cell<i64>,
     pub(crate) inner: RefCell<Inner>,
     /// What the agents do in each iteration.
@@ -836,6 +887,7 @@ impl Sim {
                 .map(|experiment| (experiment.name.clone(), experiment.run.clone()))
                 .collect(),
             metrics: config.metrics.clone(),
+            mirror_branch: config.ledger.mirror_branch.clone(),
             ..Inner::default()
         };
         let tree = inner.store_tree(seed.clone());
@@ -843,6 +895,7 @@ impl Sim {
         inner.remote.insert(BASE.to_owned(), commit);
         Self {
             faults: Rc::new(Faults::default()),
+            journal: Rc::new(JournalView::default()),
             // A round date, so that times in failures are readable.
             clock: Cell::new(1_800_000_000_000_000),
             inner: RefCell::new(inner),
@@ -954,6 +1007,17 @@ impl Sim {
     }
 
     // -- People ------------------------------------------------------------
+
+    /// Somebody restores the journal from its copy on another machine and
+    /// goes on with the campaign there: the copy now holds a record this
+    /// journal does not have.
+    pub(crate) fn somebody_takes_the_campaign_up(&self) {
+        self.inner
+            .borrow_mut()
+            .mirror
+            .get_or_insert_with(JournalCopy::default)
+            .foreign += 1;
+    }
 
     /// Somebody pushes a commit to the base branch.
     pub(crate) fn person_pushes(&self, path: &str, content: &str) {
@@ -1681,6 +1745,82 @@ impl Sim {
 impl Forges for Sim {
     fn select(&self, _config: &ForgeConfig) -> Result<&dyn Forge, PortError> {
         Ok(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The copy of the journal
+// ---------------------------------------------------------------------------
+
+impl Inner {
+    /// Refuses what no engine may ask for, and what cannot be had now.
+    fn mirror_asked(&self, branch: &str) -> Result<(), PortError> {
+        assert_eq!(
+            self.mirror_branch.as_deref(),
+            Some(branch),
+            "the engine asked for a copy of the journal on a branch the configuration does not \
+             name"
+        );
+        if self.mirror_down {
+            return Err(PortError::new(
+                "the branch of the journal's copy cannot be reached",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How the copy stands against a journal of `records` records.
+    fn mirror_state(&self, records: u64) -> MirrorState {
+        match self.mirror {
+            None => MirrorState::Follows { head_seq: 0 },
+            Some(copy) if copy.foreign > 0 || copy.ours > records => MirrorState::Diverged {
+                detail: "the simulated copy holds records this journal does not have".to_owned(),
+            },
+            Some(copy) => MirrorState::Follows {
+                head_seq: copy.ours,
+            },
+        }
+    }
+}
+
+impl JournalMirror for Sim {
+    fn look(&self, branch: &str) -> Result<MirrorState, PortError> {
+        let records = self.journal.records.get();
+        self.look(|inner| {
+            inner.mirror_asked(branch)?;
+            Ok(inner.mirror_state(records))
+        })
+    }
+
+    fn publish(&self, branch: &str, _known_secrets: &[&[u8]]) -> Result<MirrorState, PortError> {
+        let records = self.journal.records.get();
+        // I16: a journal that is read back from its copy must not end in
+        // the middle of an iteration, so the copy is never written there.
+        assert!(
+            !self.journal.open.get(),
+            "I16: the copy of the journal is written to while an iteration is open"
+        );
+        self.effect(|inner| {
+            inner.mirror_asked(branch)?;
+            if std::mem::take(&mut inner.mirror_taken_at_next_push) {
+                inner
+                    .mirror
+                    .get_or_insert_with(JournalCopy::default)
+                    .foreign += 1;
+            }
+            let state = inner.mirror_state(records);
+            if let MirrorState::Follows { head_seq } = state
+                && head_seq < records
+            {
+                inner.mirror = Some(JournalCopy {
+                    ours: records,
+                    foreign: 0,
+                });
+                inner.mirror_pushes += 1;
+                return Ok(MirrorState::Follows { head_seq: records });
+            }
+            Ok(state)
+        })
     }
 }
 

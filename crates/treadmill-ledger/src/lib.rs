@@ -65,8 +65,9 @@ pub use atomic::write_atomic;
 pub use error::{BoxError, Error};
 pub use hash::ChainHash;
 pub use journal::{
-    DEFAULT_SEGMENT_MAX_BYTES, Durability, Head, Journal, OpenReport, Options, Repair, ScanReport,
-    TornTail, scan, scan_anchored, verify,
+    DEFAULT_SEGMENT_MAX_BYTES, Durability, Found, Head, Journal, OpenReport, Options, Repair,
+    ScanReport, SegmentFile, TornTail, find_record, last_record_in, scan, scan_anchored,
+    segment_file_name, segment_files, segment_first_seq, verify,
 };
 pub use lock::RunLock;
 pub use record::{FORMAT_VERSION, MAX_KIND_BYTES, MAX_LINE_BYTES, Record};

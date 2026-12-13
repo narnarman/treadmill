@@ -4,7 +4,7 @@
 
 상태 표시: 각 절 제목 옆의 마일스톤에서 그 절이 구현된다. 키 이름과 기본값은 구현하면서 바뀔 수 있고, 바뀌면 이 문서를 먼저 고친다. 기본값 중 "실측 후 결정"은 M2의 시연 결과로 정한다.
 
-## 지금 받는 키 (M3 2부까지)
+## 지금 받는 키 (M3 5부까지)
 
 모르는 키는 오류이므로, **아직 구현되지 않은 절을 적으면 설정 전체가 거절된다.** 아래 표가 현재 버전이 받는 전부다. 뒤의 전체 초안은 앞으로의 모양이고, 마일스톤이 구현될 때마다 이 표로 옮겨 온다. 설정 파일은 `treadmill config check`로 확인한다.
 
@@ -62,6 +62,10 @@
 | `merge.require_ci` | 참거짓 | `github`에서 `true`, `local`에서 `false` | `auto` 병합 전에 포지의 체크가 전부 통과하기를 기다린다. 체크가 하나도 없는 것은 통과가 아니다. 체크가 없는 레포에서는 `false`로 적는다. `local` 포지에는 체크가 없으므로 `true`는 오류다. `review` 모드에서는 쓰이지 않는다([05](05-git-forge-merge.md) 5.2절) |
 | `merge.ci_timeout` | 시간 | `"1h"` | 체크를 기다리는 상한. 처음 본 때부터 센다. 넘기면 변경을 사람에게 넘긴다. 0보다 크고 7일 이하 |
 | `merge.auto_revert` | 참거짓 | `true` | 엔진의 병합 뒤에 base가 게이트를 통과하지 못하면 엔진은 그 병합을 되돌리는 변경을 연다. `true`면 그 변경을 엔진이 병합하고, `false`면 열어 두고 사람을 기다린다([05](05-git-forge-merge.md) 5.5절). `review` 모드에서는 엔진이 병합하지 않으므로 쓰이지 않는다 |
+| `ledger.mirror` | `none` 또는 `branch` | `"none"` | `branch`이면 저널의 사본을 레포의 브랜치에 둔다([02](02-ledger-and-resume.md) 9절). 이터레이션 사이에서만 쓴다. 쓰지 못하면 경고이고 일은 계속한다. 그 브랜치가 이 저널의 앞부분이 아니면 캠페인이 정지한다. 켜면 저널을 레포의 독자가 읽는다([08](08-security.md) 6.2절) |
+| `ledger.mirror_branch` | 문자열 | `"treadmill/ledger"` | 사본을 둘 브랜치. `treadmill/` 아래의 이름이어야 하고, 이터레이션 브랜치(`treadmill/i…`)나 되돌리기 브랜치(`treadmill/revert-…`)의 이름일 수 없다. `mirror`가 `none`이어도 검사한다. 한 레포에서 캠페인 둘이 사본을 두면 서로 다른 이름을 준다 |
+
+`[[experiment]]`와 `[[metric]]`의 키는 아래 전체 초안의 "M3 4부" 블록에 적힌 것이 지금 받는 전부다.
 
 `merge`의 세 상한은 예산과 달리 `0`이 진짜 한도다. "이런 것은 하나도 보지 않고 들이지 않는다"는 뜻이고, "한도 없음"으로 읽을 사람이 없다. 상한을 넘은 변경은 실패가 아니다. 엔진은 변경을 열어 둔 채 사람의 결정을 기다린다([05](05-git-forge-merge.md) 5.2절).
 
@@ -243,11 +247,11 @@ max_wait = "24h"
 webhook_env = "TREADMILL_WEBHOOK_URL"
 on = ["halted", "escalated", "deadman", "reverted"]
 
-# ── 원장 ─────────────────────────────────────────────── M3
+# ── 원장 ─────────────────────────────────────────────── M3 5부(mirror)
 [ledger]
-segment_max = "16MiB"
-mirror = "branch"                    # none | branch
-mirror_branch = "treadmill/ledger"
+mirror = "branch"                    # none | branch. 기본 none
+mirror_branch = "treadmill/ledger"   # treadmill/ 아래. 기본값이 이것
+# segment_max = "16MiB"              # 아직 받지 않는 키다. 세그먼트는 16MiB에서 넘어간다
 ```
 
 ## 검증 규칙

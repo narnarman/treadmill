@@ -289,7 +289,20 @@ impl Campaign {
     ///
     /// The timestamp is `now`, or the previous event's time if the clock
     /// went backwards, so times in the journal never decrease.
+    ///
+    /// A text in the event that holds something shaped like a credential
+    /// is replaced first (see [`Event::scrubbed`]). The engine does that
+    /// too, with the values it was trusted with; this is the same door for
+    /// what an operator typed into a command.
     pub(crate) fn record(&mut self, now: Timestamp, event: &Event) -> Result<(), CliError> {
+        let scrubbed = event.scrubbed(&[]).map_err(|error| {
+            CliError::Internal(format!(
+                "a {} record holds something shaped like a credential and cannot be written \
+                 without it: {error}",
+                event.kind()
+            ))
+        })?;
+        let event = scrubbed.as_ref().unwrap_or(event);
         let at = self.state.last_event_at.map_or(now, |last| now.max(last));
         let mut next = self.state.clone();
         next.apply(at, event)
@@ -430,6 +443,47 @@ mod tests {
         assert_eq!(campaign.state(), &state);
         assert_eq!(campaign.head(), head);
         assert!(notes.repaired.is_none());
+    }
+
+    #[test]
+    fn what_an_operator_typed_is_recorded_without_the_credential_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(&dir);
+        let mut campaign = created(&layout);
+        // Put together here: no file of this repository holds a text with
+        // the shape of a credential.
+        let token = format!("{}{}", ["gh", "p_"].concat(), "k".repeat(36));
+        campaign
+            .record(
+                later(5),
+                &Event::CampaignPaused {
+                    reason: format!("the token {token} was rejected"),
+                },
+            )
+            .unwrap();
+        // The record was made, the campaign is paused, and what was typed
+        // is neither in the journal nor in the snapshot.
+        assert!(matches!(
+            &campaign.state().status,
+            CampaignStatus::Paused { reason, .. } if reason == treadmill_core::REMOVED_SECRET
+        ));
+        drop(campaign);
+        for file in [last_segment(&layout), layout.snapshot_path()] {
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(!text.contains(&token), "{}", file.display());
+        }
+        assert!(
+            fs::read_to_string(last_segment(&layout))
+                .unwrap()
+                .contains(treadmill_core::REMOVED_SECRET)
+        );
+        // What was written is what is read back.
+        let (campaign, notes) = reopen(&layout);
+        assert!(notes.repaired.is_none() && notes.rewound.is_none());
+        assert!(matches!(
+            &campaign.state().status,
+            CampaignStatus::Paused { .. }
+        ));
     }
 
     #[test]

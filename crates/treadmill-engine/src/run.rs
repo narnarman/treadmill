@@ -34,7 +34,7 @@ use crate::error::EngineError;
 use crate::experiments::{ExperimentReport, ExperimentRun};
 use crate::gates::{GateError, GateReport, GateRun};
 use crate::names;
-use crate::ports::PortError;
+use crate::ports::{PortError, RecordError};
 use crate::prompts::Prompts;
 use crate::tick::{TickOptions, World};
 
@@ -192,6 +192,35 @@ pub(crate) struct Run<'a> {
     pub(crate) iterations: u64,
     pub(crate) records: u64,
     pub(crate) trouble: Option<String>,
+    /// What did not work and does not hold the campaign up.
+    pub(crate) warnings: Vec<String>,
+    /// How far this tick has got with the copy of the journal at the
+    /// remote.
+    pub(crate) mirror: MirrorProgress,
+}
+
+/// What a tick knows about the copy of the journal at the remote.
+#[derive(Debug, Default)]
+pub(crate) struct MirrorProgress {
+    /// The branch the copy is kept on, from the configuration that was
+    /// read last. `None` when the campaign keeps no copy.
+    pub(crate) branch: Option<String>,
+    /// The values that configuration trusted the engine with. They are
+    /// kept here because the copy is written when an iteration is over,
+    /// and the configuration is let go of at that moment. Every record is
+    /// looked through with them before it is made, for the same reason.
+    pub(crate) secrets: Vec<Vec<u8>>,
+    /// Whether this tick has held the copy against the journal yet.
+    pub(crate) seen: bool,
+    /// How many records this tick had written when it last set out to
+    /// bring the copy up to date.
+    pub(crate) records: u64,
+    /// The copy was found to belong to another history. Nothing more is
+    /// asked of it in this tick.
+    pub(crate) diverged: bool,
+    /// Where among the warnings of the tick the one about the copy is, once
+    /// there is one. A tick says it once, as it stood last.
+    pub(crate) warned: Option<usize>,
 }
 
 impl<'a> Run<'a> {
@@ -264,9 +293,32 @@ impl Run<'_> {
     }
 
     /// Records one event.
+    ///
+    /// A text in it that holds something shaped like a credential, or a
+    /// value the engine was trusted with, is replaced first: the journal is
+    /// read by people and may be copied to the remote, and what an agent or
+    /// a tool printed when it failed must not travel that way.
     pub(crate) fn record(&mut self, event: &Event) -> Result<(), EngineError> {
         let now = self.now();
-        self.world.ledger.record(now, event)?;
+        let scrubbed = {
+            // The values of the configuration that was read last: a record
+            // made between two iterations is looked through with them too.
+            let known: Vec<&[u8]> = self.mirror.secrets.iter().map(Vec::as_slice).collect();
+            // An event that cannot be written without the text is not
+            // written with it.
+            event
+                .scrubbed(&known)
+                .map_err(|error| RecordError::Refused {
+                    kind: event.kind(),
+                    reason: format!(
+                        "it holds something shaped like a credential and cannot be recorded \
+                         without it: {error}"
+                    ),
+                })?
+        };
+        self.world
+            .ledger
+            .record(now, scrubbed.as_ref().unwrap_or(event))?;
         self.records += 1;
         Ok(())
     }
@@ -365,7 +417,9 @@ impl Run<'_> {
                     key: key.to_owned(),
                     result: result.clone(),
                 })?;
-                Ok(result)
+                // This engine goes on with what is on record, as every
+                // engine after it will.
+                Ok(self.done(key).cloned().unwrap_or(result))
             }
             Err(Flow::Trouble { kind, error }) => {
                 self.record(&Event::StepFailed {

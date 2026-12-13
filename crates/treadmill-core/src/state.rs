@@ -490,7 +490,9 @@ impl CampaignState {
                 self.status = CampaignStatus::Active;
                 self.next_iter = 1;
             }
-            Event::LedgerRepaired { .. } | Event::LedgerRewound { .. } => {
+            Event::LedgerRepaired { .. }
+            | Event::LedgerRewound { .. }
+            | Event::LedgerRestored { .. } => {
                 // These say something about the journal file, not about the
                 // campaign. They are legal anywhere, including before creation.
             }
@@ -1158,6 +1160,16 @@ mod tests {
                 &Event::LedgerRewound {
                     known_seq: 5,
                     known_hash: "00".repeat(32),
+                    head_seq: 2,
+                },
+            )
+            .unwrap();
+        state
+            .apply(
+                T0,
+                &Event::LedgerRestored {
+                    branch: "treadmill/ledger".into(),
+                    commit: "00".repeat(20),
                     head_seq: 2,
                 },
             )

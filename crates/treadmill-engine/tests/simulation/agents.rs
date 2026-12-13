@@ -375,7 +375,12 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
             });
         }
         Act::BuildCannotStartOnce if first_time("could not start") => {
-            return Err(PortError::new("the agent program could not be started"));
+            // A program that repeats the key it was given when it turns it
+            // down, as some do.
+            return Err(PortError::new(format!(
+                "the agent program could not be started: the key {} was not accepted",
+                token()
+            )));
         }
         Act::BuildKillsEngine => {
             write(&path, "half a line")?;

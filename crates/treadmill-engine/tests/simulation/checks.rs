@@ -27,6 +27,9 @@ pub(crate) struct Checker {
     pub(crate) suspensions: u64,
     /// Phases taken over from an engine that died.
     pub(crate) takeovers: u64,
+    /// The text shaped like a credential that the simulated agents and
+    /// tools let slip.
+    token: String,
 }
 
 fn index(phase: Phase) -> usize {
@@ -49,12 +52,22 @@ impl Checker {
             highest_attempt: 0,
             suspensions: 0,
             takeovers: 0,
+            token: crate::agents::token(),
         }
     }
 
     /// Looks at an event that is about to be recorded. `before` is the
     /// state it will be applied to.
     pub(crate) fn observe(&mut self, before: &CampaignState, event: &Event) {
+        // I17: whatever an agent or a tool said, the record of it holds
+        // nothing shaped like a credential. Looked for as plain text in
+        // what would be written, not with the engine's own search.
+        let written = serde_json::to_string(event).unwrap_or_default();
+        assert!(
+            !written.contains(&self.token),
+            "I17: a {} record holds something shaped like a credential",
+            event.kind()
+        );
         let active = matches!(before.status, CampaignStatus::Active);
         let in_open_iteration = |iter: &u64| self.open_iteration == Some(*iter);
         match event {

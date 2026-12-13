@@ -432,6 +432,59 @@ pub trait Workspace {
     fn drop_revert_branch(&self, iter: u64) -> Result<(), PortError>;
 }
 
+/// How the copy of the journal at the remote stands against the journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirrorState {
+    /// The copy is the beginning of the journal, or all of it.
+    Follows {
+        /// The number of the last record the copy holds. 0 when it holds
+        /// none, or when there is no copy yet.
+        head_seq: u64,
+    },
+    /// The copy holds records the journal does not have: the campaign was
+    /// continued from the copy somewhere else, the journal lost its end, or
+    /// the branch is another campaign's. Two histories exist, and nothing
+    /// was written to the copy.
+    Diverged {
+        /// What was found, for a person.
+        detail: String,
+    },
+}
+
+/// The copy of the journal that is kept at the remote, on a branch of its
+/// own, so that a campaign outlives the disk its state directory is on.
+///
+/// The copy only moves forward, and it is the journal that is the truth: a
+/// copy that falls behind is caught up by the next call, and a call that
+/// was cut off is simply made again.
+pub trait JournalMirror {
+    /// Asks the remote for the copy on `branch` and holds it against the
+    /// journal. Nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote cannot be reached or the journal
+    /// cannot be read. A copy that does not fit the journal is not an
+    /// error.
+    fn look(&self, branch: &str) -> Result<MirrorState, PortError>;
+
+    /// Brings the copy on `branch` up to the end of the journal, making
+    /// the branch when the remote has none of that name. Returns how the
+    /// copy stands afterwards.
+    ///
+    /// `known_secrets` are values the engine was trusted with. What is
+    /// about to be pushed is searched for them and for anything else with
+    /// the shape of a credential, and is not pushed when one is found.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the remote cannot be reached or refuses the
+    /// push, when the journal cannot be read, or when it holds something
+    /// that must not be pushed. A copy that does not fit the journal is
+    /// not an error, and nothing is pushed to it.
+    fn publish(&self, branch: &str, known_secrets: &[&[u8]]) -> Result<MirrorState, PortError>;
+}
+
 /// The programs the engine runs: gates, experiments and agents.
 pub trait Runner {
     /// Runs gates in a working tree and judges the result.

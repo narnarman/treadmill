@@ -28,8 +28,12 @@ use treadmill_proc::Cancel;
 use crate::control;
 use crate::experiments::{ExperimentReport, ExperimentRun, run_experiments};
 use crate::gates::{GateError, GateReport, GateRun, run_gates};
+use crate::mirror::{Mirror, MirrorError, Mirrored, Standing};
 use crate::names::{self, REMOTE};
-use crate::ports::{Changed, Host, PortError, Runner, StopRequest, TakeIn, Workspace, below};
+use crate::ports::{
+    Changed, Host, JournalMirror, MirrorState, PortError, Runner, StopRequest, TakeIn, Workspace,
+    below,
+};
 
 /// The engine's bare repository, below the state directory.
 pub const REPO_DIR: &str = "repo";
@@ -472,6 +476,82 @@ impl Workspace for GitWorkspace {
                 .delete_remote_branch(&self.repo, REMOTE, &names::revert_branch(iter)),
         )?;
         Ok(())
+    }
+}
+
+/// The copy of the journal at the campaign's remote, through git.
+#[derive(Debug)]
+pub struct GitMirror {
+    git: Arc<Git>,
+    repo: PathBuf,
+    ledger: PathBuf,
+    scratch: PathBuf,
+}
+
+impl GitMirror {
+    /// The mirror of the journal in `ledger`, pushed from the engine's
+    /// repository in `repo`. `scratch` is a directory for files that live
+    /// for one call.
+    #[must_use]
+    pub fn new(
+        git: Arc<Git>,
+        repo: impl Into<PathBuf>,
+        ledger: impl Into<PathBuf>,
+        scratch: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            git,
+            repo: repo.into(),
+            ledger: ledger.into(),
+            scratch: scratch.into(),
+        }
+    }
+
+    /// The mirror on `branch`, for what this module does not pass on:
+    /// reading a journal back.
+    #[must_use]
+    pub fn on<'a>(&'a self, branch: &'a str, known_secrets: &'a [&'a [u8]]) -> Mirror<'a> {
+        Mirror {
+            git: &self.git,
+            repo: &self.repo,
+            remote: REMOTE,
+            branch,
+            ledger: &self.ledger,
+            scratch: &self.scratch,
+            known_secrets,
+        }
+    }
+}
+
+/// What a failure of the mirror is to the engine.
+#[must_use]
+pub fn mirror_error(error: &MirrorError) -> PortError {
+    PortError {
+        interrupted: matches!(error, MirrorError::Git(git) if git.is_interruption()),
+        ..PortError::from_error(error)
+    }
+}
+
+impl JournalMirror for GitMirror {
+    fn look(&self, branch: &str) -> Result<MirrorState, PortError> {
+        match self.on(branch, &[]).look() {
+            Ok(Standing::Absent) => Ok(MirrorState::Follows { head_seq: 0 }),
+            Ok(Standing::Ours { head, .. }) => Ok(MirrorState::Follows {
+                head_seq: head.map_or(0, |head| head.seq),
+            }),
+            Ok(Standing::Diverged { detail }) => Ok(MirrorState::Diverged { detail }),
+            Err(error) => Err(mirror_error(&error)),
+        }
+    }
+
+    fn publish(&self, branch: &str, known_secrets: &[&[u8]]) -> Result<MirrorState, PortError> {
+        match self.on(branch, known_secrets).publish() {
+            Ok(Mirrored::UpToDate { head_seq } | Mirrored::Published { head_seq, .. }) => {
+                Ok(MirrorState::Follows { head_seq })
+            }
+            Ok(Mirrored::Diverged { detail }) => Ok(MirrorState::Diverged { detail }),
+            Err(error) => Err(mirror_error(&error)),
+        }
     }
 }
 

@@ -254,6 +254,21 @@ pub enum Event {
         /// Sequence number the journal ended at when the loss was accepted.
         head_seq: u64,
     },
+    /// The journal up to here was brought back from its mirror, the copy
+    /// the engine keeps on a branch at the remote.
+    ///
+    /// Nothing else a state directory holds comes back with it. From here
+    /// on the engine works where none of the working trees, local branches
+    /// and output files exist that the records before this one speak of.
+    #[serde(rename = "ledger.restored")]
+    LedgerRestored {
+        /// The branch the journal was read from.
+        branch: String,
+        /// The commit of that branch, in hexadecimal.
+        commit: String,
+        /// Sequence number the journal ended at in that commit.
+        head_seq: u64,
+    },
 }
 
 /// For `skip_serializing_if`, which passes a reference.
@@ -419,7 +434,7 @@ pub enum EventCodecError {
 }
 
 /// Every kind string, in declaration order.
-const KINDS: [&str; 21] = [
+const KINDS: [&str; 22] = [
     "campaign.created",
     "campaign.paused",
     "campaign.resumed",
@@ -441,6 +456,7 @@ const KINDS: [&str; 21] = [
     "budget.charged",
     "campaign.attached",
     "phase.suspended",
+    "ledger.restored",
 ];
 
 impl Event {
@@ -469,6 +485,7 @@ impl Event {
             Self::BudgetCharged { .. } => KINDS[18],
             Self::CampaignAttached { .. } => KINDS[19],
             Self::PhaseSuspended { .. } => KINDS[20],
+            Self::LedgerRestored { .. } => KINDS[21],
         }
     }
 
@@ -490,6 +507,27 @@ impl Event {
             self.kind(),
             data.unwrap_or_else(|| Value::Object(serde_json::Map::new())),
         ))
+    }
+
+    /// The event with every text that holds something shaped like a
+    /// credential replaced (see [`scrub_secrets`](crate::scrub_secrets)),
+    /// or `None` when it holds none, which is the usual case.
+    ///
+    /// The journal is read by people, kept in backups and, when the
+    /// campaign says so, copied to the remote. What an agent or a tool
+    /// printed in a moment of failure must not travel that way.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the event cannot be put together again
+    /// without the text, which no event of this version can trigger. The
+    /// caller must not record the event as it was then.
+    pub fn scrubbed(&self, known: &[&[u8]]) -> Result<Option<Self>, EventCodecError> {
+        let (kind, mut data) = self.to_parts()?;
+        if crate::secrets::scrub_secrets(&mut data, known) == 0 {
+            return Ok(None);
+        }
+        Self::from_parts(kind, data).map(Some)
     }
 
     /// Rebuilds an event from the `(kind, data)` pair stored in the ledger.
@@ -725,6 +763,19 @@ mod tests {
                 json!({"known_seq": 12, "known_hash": "ab".repeat(32), "head_seq": 9}),
             ),
             (
+                Event::LedgerRestored {
+                    branch: "treadmill/ledger".into(),
+                    commit: "cd".repeat(20),
+                    head_seq: 63,
+                },
+                "ledger.restored",
+                json!({
+                    "branch": "treadmill/ledger",
+                    "commit": "cd".repeat(20),
+                    "head_seq": 63,
+                }),
+            ),
+            (
                 Event::BudgetCharged {
                     iter: Some(7),
                     phase: Some(Phase::Build),
@@ -854,6 +905,48 @@ mod tests {
                 key: "k".into(),
                 result: Value::Null,
             }
+        );
+    }
+
+    #[test]
+    fn a_credential_in_a_record_is_replaced_and_the_record_stays_what_it_was() {
+        // Put together here: nothing in this file has the shape of a
+        // credential.
+        let secret = format!("ghp_{}", "a".repeat(36));
+        // No sample holds a credential, so none is touched.
+        for (event, _, _) in samples() {
+            assert_eq!(event.scrubbed(&[]).unwrap(), None, "{event:?}");
+        }
+
+        let event = Event::StepDone {
+            iter: 4,
+            key: "build.agent.1".to_owned(),
+            result: json!({"status": "failed", "reason": format!("rejected: {secret}")}),
+        };
+        assert_eq!(
+            event.scrubbed(&[]).unwrap(),
+            Some(Event::StepDone {
+                iter: 4,
+                key: "build.agent.1".to_owned(),
+                result: json!({"status": "failed", "reason": crate::REMOVED_SECRET}),
+            })
+        );
+
+        // A value the engine was trusted with has no shape to go by.
+        let known = "0123456789abcdef-no-shape";
+        let event = Event::StepFailed {
+            iter: 4,
+            key: "feedback.push".to_owned(),
+            error: format!("the remote said: {known}"),
+        };
+        assert_eq!(event.scrubbed(&[]).unwrap(), None);
+        assert_eq!(
+            event.scrubbed(&[known.as_bytes()]).unwrap(),
+            Some(Event::StepFailed {
+                iter: 4,
+                key: "feedback.push".to_owned(),
+                error: crate::REMOVED_SECRET.to_owned(),
+            })
         );
     }
 

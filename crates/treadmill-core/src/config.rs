@@ -101,6 +101,53 @@ pub struct Config {
     pub forge: ForgeConfig,
     /// What is merged without a person, and what is not.
     pub merge: MergeConfig,
+    /// Where a copy of the journal is kept.
+    pub ledger: LedgerConfig,
+}
+
+/// The branch a journal is mirrored to when the file names no other.
+pub const DEFAULT_MIRROR_BRANCH: &str = "treadmill/ledger";
+
+/// The prefix of every branch the engine makes. The mirror branch has to
+/// be one of them: the engine writes to no branch outside its own.
+pub const ENGINE_BRANCH_PREFIX: &str = "treadmill/";
+
+/// Where a copy of the campaign's journal is kept besides the state
+/// directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LedgerConfig {
+    /// The branch at the remote that mirrors the journal. `None` when the
+    /// journal is not mirrored.
+    pub mirror_branch: Option<String>,
+}
+
+/// Whether `name` can be the branch a journal is mirrored to: a plain
+/// branch name under the engine's prefix that no iteration will ever use
+/// for its work or for undoing a merge.
+#[must_use]
+pub fn is_valid_mirror_branch(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(ENGINE_BRANCH_PREFIX) else {
+        return false;
+    };
+    let plain = !rest.is_empty()
+        && rest.len() <= 100
+        && rest.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && !part.ends_with(".lock")
+                && !part.contains("..")
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        });
+    // `treadmill/i000007` is an iteration's branch and
+    // `treadmill/revert-i000007` the one that undoes its merge.
+    let an_iterations = rest
+        .strip_prefix("revert-i")
+        .or_else(|| rest.strip_prefix('i'))
+        .is_some_and(|number| number.starts_with(|c: char| c.is_ascii_digit()));
+    plain && !an_iterations
 }
 
 /// The name of the environment variable the forge's token is read from
@@ -514,6 +561,43 @@ struct RawConfig {
     forge: RawForge,
     #[serde(default)]
     merge: RawMerge,
+    #[serde(default)]
+    ledger: RawLedger,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLedger {
+    mirror: Option<String>,
+    mirror_branch: Option<String>,
+}
+
+impl RawLedger {
+    fn check(self, problems: &mut Problems) -> LedgerConfig {
+        let on = match self.mirror.as_deref() {
+            None | Some("none") => false,
+            Some("branch") => true,
+            Some(_) => {
+                problems.add("ledger.mirror", "must be \"none\" or \"branch\"");
+                false
+            }
+        };
+        let branch = self
+            .mirror_branch
+            .unwrap_or_else(|| DEFAULT_MIRROR_BRANCH.to_owned());
+        if !is_valid_mirror_branch(&branch) {
+            problems.add(
+                "ledger.mirror_branch",
+                format!(
+                    "must be a branch under {ENGINE_BRANCH_PREFIX} that no iteration uses, \
+                     such as {DEFAULT_MIRROR_BRANCH:?}: the engine writes to no other branch"
+                ),
+            );
+        }
+        LedgerConfig {
+            mirror_branch: on.then_some(branch),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -762,6 +846,7 @@ impl RawConfig {
         let (executors, phases) = executor::check(self.executors, self.phases, problems);
         let forge = self.forge.check(problems);
         let merge = self.merge.check(forge.kind(), problems);
+        let ledger = self.ledger.check(problems);
         // Merging unattended needs something that can say no.
         if merge.mode == MergeMode::Auto && !gates.iter().any(|gate| gate.required) {
             problems.add(
@@ -784,6 +869,7 @@ impl RawConfig {
             phases,
             forge,
             merge,
+            ledger,
         }
     }
 }
@@ -1760,6 +1846,85 @@ mod tests {
 
     fn parse(text: &str) -> Config {
         Config::from_toml_str(text).unwrap_or_else(|error| panic!("rejected:\n{error}"))
+    }
+
+    #[test]
+    fn the_journal_is_mirrored_only_when_the_file_asks_for_it() {
+        let mirror = |extra: &str| {
+            Config::from_toml_str(&format!("{MINIMAL}{extra}"))
+                .unwrap()
+                .ledger
+                .mirror_branch
+        };
+        assert_eq!(mirror(""), None);
+        assert_eq!(mirror("[ledger]\nmirror = \"none\"\n"), None);
+        assert_eq!(
+            mirror("[ledger]\nmirror = \"branch\"\n").as_deref(),
+            Some("treadmill/ledger")
+        );
+        assert_eq!(
+            mirror("[ledger]\nmirror = \"branch\"\nmirror_branch = \"treadmill/journal-2\"\n")
+                .as_deref(),
+            Some("treadmill/journal-2")
+        );
+        // A name alone switches nothing on, and is looked at all the same.
+        assert_eq!(
+            mirror("[ledger]\nmirror_branch = \"treadmill/journal\"\n"),
+            None
+        );
+        assert_problem(
+            "[ledger]\nmirror_branch = \"main\"\n",
+            "ledger.mirror_branch",
+            "under treadmill/",
+        );
+        assert_problem(
+            "[ledger]\nmirror = \"tag\"\n",
+            "ledger.mirror",
+            "\"none\" or \"branch\"",
+        );
+        // The draft's `segment_max` is not a key yet.
+        let unknown = Config::from_toml_str(&format!(
+            "{MINIMAL}[ledger]\nmirror = \"branch\"\nsegment_max = \"16MiB\"\n"
+        ));
+        assert!(
+            matches!(&unknown, Err(ConfigError::Syntax(text)) if text.contains("segment_max")),
+            "{unknown:?}"
+        );
+    }
+
+    #[test]
+    fn a_mirror_branch_is_the_engines_and_no_iterations() {
+        for good in [
+            "treadmill/ledger",
+            "treadmill/journal-2",
+            "treadmill/mirror/demo",
+            "treadmill/index",
+            "treadmill/reverts",
+        ] {
+            assert!(is_valid_mirror_branch(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "ledger",
+            "main",
+            "treadmill/",
+            "treadmill//ledger",
+            "treadmill/i000007",
+            "treadmill/i7-notes",
+            "treadmill/revert-i000007",
+            "treadmill/led ger",
+            "treadmill/ledger.lock",
+            "treadmill/.ledger",
+            "treadmill/a..b",
+            "treadmill/ledger~1",
+            "other/treadmill/ledger",
+        ] {
+            assert!(!is_valid_mirror_branch(bad), "{bad:?}");
+        }
+        assert!(!is_valid_mirror_branch(&format!(
+            "treadmill/{}",
+            "a".repeat(101)
+        )));
     }
 
     /// The problems of a configuration made of the minimal one plus `extra`.

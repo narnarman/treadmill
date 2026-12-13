@@ -1660,3 +1660,210 @@ fn a_push_that_loses_a_race_is_told_apart_from_other_refusals() {
     }
     assert_eq!(fixture.origin_branch(BRANCH), None);
 }
+
+// ---------------------------------------------------------------------------
+// Files kept on a branch without a working tree.
+// ---------------------------------------------------------------------------
+
+const KEPT: &str = "treadmill/ledger";
+
+/// Writes `content` to a file outside every repository and stores it.
+fn stored(fixture: &Fixture, name: &str, content: &[u8]) -> (String, Oid) {
+    let dir = fixture.dir.path().join("files");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(name);
+    fs::write(&file, content).unwrap();
+    let blob = fixture.git.store_file(&fixture.repo(), &file).unwrap();
+    (name.to_owned(), blob)
+}
+
+#[test]
+fn files_are_kept_on_a_branch_without_a_working_tree() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.base();
+
+    // Bytes that a conversion of line ends or of encoding would change.
+    let first = b"{\"seq\":1}\r\n{\"seq\":2}\n\xff\x00 no end of line";
+    let one = stored(&fixture, "journal-1.jsonl", first);
+    let two = stored(&fixture, "journal-2.jsonl", b"");
+    // The same content is the same object, whatever the file is called.
+    assert_eq!(stored(&fixture, "copy", first).1, one.1);
+
+    let files = [two.clone(), one.clone()];
+    let start = fixture
+        .git
+        .commit_files(&repo, &files, None, "Mirror the journal\n")
+        .unwrap();
+    let kept = fixture.git.stored_files(&repo, &start).unwrap();
+    assert_eq!(
+        kept.iter()
+            .map(|file| (file.name.as_str(), &file.blob, file.size))
+            .collect::<Vec<_>>(),
+        [
+            ("journal-1.jsonl", &one.1, first.len() as u64),
+            ("journal-2.jsonl", &two.1, 0),
+        ]
+    );
+    assert_eq!(fixture.git.stored_content(&repo, &one.1).unwrap(), first);
+
+    // The commit starts a history of its own, apart from the code.
+    assert_eq!(fixture.git.parents(&repo, &start).unwrap(), []);
+    assert_eq!(
+        fixture.raw(&repo, &["log", "-1", "--format=%s", start.as_str()]),
+        "Mirror the journal"
+    );
+
+    // Nothing has moved yet. The branch of the remote is made, and a second
+    // push of the same commit sends nothing.
+    assert_eq!(fixture.origin_branch(KEPT), None);
+    let push = |commit: &Oid| {
+        fixture
+            .git
+            .advance_remote_branch(&repo, "origin", KEPT, commit)
+    };
+    assert_eq!(push(&start).unwrap(), Pushed::Updated);
+    assert_eq!(push(&start).unwrap(), Pushed::UpToDate);
+    assert_eq!(fixture.origin_branch(KEPT), Some(start.clone()));
+    // No local branch was needed for it.
+    assert_eq!(fixture.git.branch_head(&repo, KEPT).unwrap(), None);
+
+    // The first file grows and a third appears; the commit follows the
+    // first one.
+    let mut longer = first.to_vec();
+    longer.extend_from_slice(b"\n{\"seq\":3}\n");
+    let grown = stored(&fixture, "journal-1.jsonl", &longer);
+    let three = stored(&fixture, "journal-3.jsonl", b"{\"seq\":4}\n");
+    let next = fixture
+        .git
+        .commit_files(
+            &repo,
+            &[grown.clone(), two.clone(), three],
+            Some(&start),
+            "Mirror the journal\n",
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.git.parents(&repo, &next).unwrap(),
+        std::slice::from_ref(&start)
+    );
+    assert_eq!(push(&next).unwrap(), Pushed::Updated);
+
+    // Another repository gets all of it from the remote, byte for byte.
+    let other = fixture.dir.path().join("other-repo");
+    fixture
+        .git
+        .ensure_repository(&other, "origin", fixture.origin().to_str().unwrap())
+        .unwrap();
+    let there = fixture
+        .git
+        .fetch_branch(&other, "origin", KEPT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(there, next);
+    let files = fixture.git.stored_files(&other, &there).unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].blob, grown.1);
+    assert_eq!(
+        fixture.git.stored_content(&other, &files[0].blob).unwrap(),
+        longer
+    );
+    // No working tree was involved on the way.
+    assert!(!fixture.dir.path().join("worktrees").exists());
+}
+
+#[test]
+fn a_branch_of_kept_files_moves_forward_or_not_at_all() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.base();
+    let commit = |content: &[u8], parent: Option<&Oid>| {
+        fixture
+            .git
+            .commit_files(
+                &repo,
+                &[stored(&fixture, "journal-1.jsonl", content)],
+                parent,
+                "Mirror\n",
+            )
+            .unwrap()
+    };
+
+    let ours = commit(b"ours\n", None);
+    fixture
+        .git
+        .advance_remote_branch(&repo, "origin", KEPT, &ours)
+        .unwrap();
+
+    // A commit that does not contain the one the branch is at: what is at
+    // the remote is not dropped for it.
+    let theirs = commit(b"theirs\n", None);
+    let error = fixture
+        .git
+        .advance_remote_branch(&repo, "origin", KEPT, &theirs)
+        .unwrap_err();
+    assert!(matches!(error, Error::NonFastForward { .. }), "{error}");
+    assert_eq!(fixture.origin_branch(KEPT), Some(ours.clone()));
+
+    // One that follows it goes through.
+    let more = commit(b"ours\nand more\n", Some(&ours));
+    assert_eq!(
+        fixture
+            .git
+            .advance_remote_branch(&repo, "origin", KEPT, &more)
+            .unwrap(),
+        Pushed::Updated
+    );
+    assert_eq!(fixture.origin_branch(KEPT), Some(more));
+}
+
+#[test]
+fn a_commit_that_holds_more_than_plain_files_is_not_read_as_kept_files() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+
+    // The code: it has a file whose name starts with a dot.
+    let base = fixture.base();
+    let error = fixture.git.stored_files(&repo, &base).unwrap_err();
+    assert!(matches!(error, Error::Unexpected { .. }), "{error}");
+
+    // A directory, in a commit that has nothing else wrong with it.
+    let seed = fixture.seed();
+    fixture.raw(&seed, &["checkout", "--quiet", "--orphan", "odd"]);
+    fixture.raw(&seed, &["rm", "--quiet", "-rf", "."]);
+    write(&seed, "plain.txt", "plain\n");
+    write(&seed, "dir/inner.txt", "inner\n");
+    fixture.raw(&seed, &["add", "--all"]);
+    fixture.raw(&seed, &["commit", "--quiet", "-m", "Odd"]);
+    fixture.raw(&seed, &["push", "--quiet", "origin", "odd:treadmill/odd"]);
+    let odd = fixture
+        .git
+        .fetch_branch(&repo, "origin", "treadmill/odd")
+        .unwrap()
+        .unwrap();
+    let error = fixture.git.stored_files(&repo, &odd).unwrap_err();
+    assert!(matches!(error, Error::Unexpected { .. }), "{error}");
+
+    // Names that are not plain never get into a commit made here.
+    let (_, blob) = stored(&fixture, "plain", b"x\n");
+    for names in [
+        vec!["a/b"],
+        vec![".git"],
+        vec!["-x"],
+        vec!["a\tb"],
+        vec!["twice", "twice"],
+    ] {
+        let files: Vec<(String, Oid)> = names
+            .iter()
+            .map(|name| ((*name).to_owned(), blob.clone()))
+            .collect();
+        let error = fixture
+            .git
+            .commit_files(&repo, &files, None, "Mirror\n")
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "{names:?}: {error}"
+        );
+    }
+}
