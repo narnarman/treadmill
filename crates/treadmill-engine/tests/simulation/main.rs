@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use treadmill_core::{
     CampaignStatus, Config, Event, FailureKind, HaltReason, IdleReason, IterationOutcome, Phase,
-    PhaseOutcome, Timestamp, WAIT_CHECKS, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW,
-    waits_for_a_person,
+    PhaseOutcome, Timestamp, WAIT_CHECKS, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW,
+    WAIT_STOP, waits_for_a_person,
 };
 use treadmill_engine::ports::{Host, Ledger};
 use treadmill_engine::{EngineError, TickEnd, TickOptions, TickReport, World, tick};
@@ -127,6 +127,14 @@ fn seed(config: &str) -> Files {
     files
 }
 
+/// Whether a warning of a tick is about the place the campaign is steered
+/// from: the engine's note there could not be written, or the place could
+/// not be read in a tick that had nothing to start.
+fn about_steering(warning: &str) -> bool {
+    warning.starts_with("the engine's note on ")
+        || warning.starts_with("the place the campaign is steered from ")
+}
+
 /// How a call of [`Run::drive`] ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum End {
@@ -163,6 +171,7 @@ impl Run {
         let ledger = SimLedger::new(
             sim.faults.clone(),
             sim.journal.clone(),
+            sim.signals.clone(),
             parsed.policy.breaker_threshold,
             keep_events,
         );
@@ -183,6 +192,7 @@ impl Run {
         let cancel = Cancel::new();
         self.ticks += 1;
         let finished = self.finished();
+        let looks = self.sim.inner.borrow().control.looks;
         let result = tick(
             World {
                 host: &self.sim,
@@ -200,8 +210,60 @@ impl Run {
         }
         if let Ok(report) = &result {
             self.check_mirror(report);
+            self.check_note(report, looks);
         }
         result
+    }
+
+    /// The note at the place the campaign is steered from says what the
+    /// engine last found there, after every tick that looked and did not
+    /// say that the note could not be written. A person who gives the
+    /// signal reads there whether it was taken.
+    fn check_note(&self, report: &TickReport, looks_before: u64) {
+        let inner = self.sim.inner.borrow();
+        let control = &inner.control;
+        if !control.there {
+            assert!(control.notes.is_empty(), "a note without a place for it");
+            return;
+        }
+        if control.looks == looks_before
+            || report
+                .warnings
+                .iter()
+                .any(|warning| about_steering(warning))
+        {
+            return;
+        }
+        let note = control.notes.values().next().cloned().unwrap_or_default();
+        let expected = match control.seen {
+            Some(true) => "**Resting.**",
+            _ => "**Not held back from here.**",
+        };
+        assert!(
+            note.contains(expected),
+            "the engine last found the stop signal {:?}, and its note says:\n{note}\n{}",
+            control.seen,
+            self.story(10)
+        );
+        // A tick that ends resting for that signal found it, and a tick
+        // that found it ends waiting: for the signal to go, or for the
+        // person it was waiting for anyway.
+        let resting = matches!(
+            &report.end,
+            TickEnd::Waiting { until: None, reason } if reason == WAIT_STOP
+        );
+        let waiting = matches!(
+            &report.end,
+            TickEnd::Waiting { until: None, reason } if waits_for_a_person(reason)
+        );
+        let found = control.seen == Some(true);
+        assert!(
+            (!resting || found) && (!found || waiting),
+            "the engine last found the stop signal {:?}, and the tick ended {:?}\n{}",
+            control.seen,
+            report.end,
+            self.story(10)
+        );
     }
 
     /// I16, looked at after every tick: a campaign that keeps a copy of its
@@ -219,13 +281,21 @@ impl Run {
             "I16: the copy holds {} of the journal's records, and the journal has {records}",
             copy.ours
         );
+        // What a tick warns of is the copy or the note at the place the
+        // campaign is steered from, and the two have nothing to do with
+        // each other.
+        let about_the_copy: Vec<&String> = report
+            .warnings
+            .iter()
+            .filter(|warning| !about_steering(warning))
+            .collect();
         if inner.mirror_branch.is_none() {
             assert_eq!(inner.mirror, None, "a campaign without a mirror has a copy");
-            assert_eq!(report.warnings, Vec::<String>::new());
+            assert_eq!(about_the_copy, Vec::<&String>::new());
             return;
         }
         if report.iterations > 0
-            && report.warnings.is_empty()
+            && about_the_copy.is_empty()
             && self.ledger.state().current.is_none()
             && copy.foreign == 0
         {
@@ -327,7 +397,13 @@ impl Run {
                     reason,
                 } => {
                     assert!(waits_for_a_person(reason), "{reason}");
-                    self.person_decides();
+                    if reason == WAIT_STOP {
+                        // The person who asked the campaign to rest has
+                        // seen it rest, and lets it go on.
+                        self.sim.person_lets_it_go_on();
+                    } else {
+                        self.person_decides(reason);
+                    }
                     continue;
                 }
                 TickEnd::IterationLimit => continue,
@@ -343,14 +419,20 @@ impl Run {
         }
     }
 
-    /// The person the escalated change of the last iteration waits for.
-    /// What they do depends on what was wrong with it.
-    fn person_decides(&self) {
+    /// The person a change of the last iteration waits for. What they do
+    /// depends on which change waits, and on what was wrong with it.
+    fn person_decides(&self, reason: &str) {
         let iter = self.ledger.state().next_iter - 1;
+        if reason == WAIT_REVERT {
+            // What waits is the change that undoes a merge.
+            self.sim.person_merges_revert(iter);
+            return;
+        }
+        // The change with the work of the iteration waits: the engine left
+        // it to a person, or gave the iteration up in a world that stumbles
+        // before it came to a decision.
         match self.sim.act(iter) {
             Act::BuildDeletesTest => self.sim.person_merges(iter),
-            // What waits is the change that undoes a merge.
-            Act::LandsBroken | Act::LandsBrokenUndoStuck => self.sim.person_merges_revert(iter),
             _ => self.sim.person_closes(iter),
         }
     }
@@ -999,6 +1081,50 @@ fn a_merge_that_breaks_the_base_branch_is_undone() {
         "judged"
     );
     assert!(run.step_result(1, "feedback.revert.push").is_none());
+}
+
+#[test]
+fn a_merge_whose_answer_was_lost_is_looked_at_and_undone_like_any_other() {
+    // The forge merged, and the engine was told that the request failed.
+    // When it asks again, the change shows as merged: by the engine's own
+    // request, which it has on record as begun. Taking that for a person's
+    // merge would end the iteration without the look at the base branch.
+    let run = around(Act::LandsBrokenAnswerLost);
+    let told_it_failed = run.ledger.events.as_ref().unwrap().iter().any(|event| {
+        matches!(
+            event,
+            Event::StepFailed { iter: 2, key, error }
+                if key == "feedback.merge.1" && error.contains("the answer of the forge")
+        )
+    });
+    assert!(told_it_failed, "{}", run.story(80));
+    assert_eq!(run.outcomes()[1], IterationOutcome::Reverted);
+    assert_eq!(
+        run.step_result(2, "feedback.merge.1").unwrap()["result"],
+        "merged"
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.verify").unwrap()["result"],
+        "failed"
+    );
+    assert_eq!(
+        run.step_result(2, "feedback.revert.merge").unwrap()["result"],
+        "merged"
+    );
+    assert!(!base_has(&run, &agents::work_file("task-000002")));
+    assert_eq!(run.sim.wrong_with_base(), None);
+    // One request reached the forge and merged; the second found that out.
+    let inner = run.sim.inner.borrow();
+    let merges = |branch: &str| {
+        inner
+            .audit
+            .merges
+            .iter()
+            .filter(|merge| merge.head_branch == branch)
+            .count()
+    };
+    assert_eq!(merges("treadmill/i000002"), 1);
+    assert_eq!(merges("treadmill/revert-i000002"), 1);
 }
 
 #[test]
@@ -1941,6 +2067,7 @@ die_everywhere! {
     dying_anywhere_while_the_forge_is_out_of_requests_between_iterations_changes_nothing:
         ForgeLimitedBetween,
     dying_anywhere_while_a_merge_is_undone_changes_nothing: LandsBroken,
+    dying_anywhere_while_the_answer_to_a_merge_is_lost_changes_nothing: LandsBrokenAnswerLost,
 }
 
 #[test]
@@ -2531,6 +2658,648 @@ fn scripts_drawn_at_random_keep_every_rule_in_a_campaign_that_keeps_a_copy_of_it
 #[test]
 fn a_world_that_stumbles_breaks_no_rule_in_a_campaign_that_keeps_a_copy_of_its_journal() {
     stumbling_through(&with_mirror());
+}
+
+// ---------------------------------------------------------------------------
+// The place the campaign is steered from
+// ---------------------------------------------------------------------------
+
+/// [`plain_config`] for a campaign that a person can ask to rest through
+/// an issue at its forge.
+fn steered() -> String {
+    config("breaker_threshold = 0", "control_issue = 7")
+}
+
+/// A steered campaign with one good iteration behind it, whose second
+/// iteration goes as `act` says.
+fn steered_before(act: Act) -> Run {
+    let mut run = Run::new(
+        &steered(),
+        move |iter| {
+            if iter == 2 { act } else { Act::Good }
+        },
+    );
+    assert_eq!(run.drive(1), End::Finished);
+    run
+}
+
+/// Whether a tick ended with the campaign resting because it was asked to.
+fn rests(end: &TickEnd) -> bool {
+    matches!(end, TickEnd::Waiting { until: None, reason } if reason == WAIT_STOP)
+}
+
+/// How often the forge merged the change of the branch `head`.
+fn merges_of(run: &Run, head: &str) -> usize {
+    run.sim
+        .inner
+        .borrow()
+        .audit
+        .merges
+        .iter()
+        .filter(|merge| merge.head_branch == head)
+        .count()
+}
+
+fn note_writes(run: &Run) -> u64 {
+    run.sim.inner.borrow().control.note_writes
+}
+
+#[test]
+fn a_campaign_asked_to_rest_finishes_what_runs_and_starts_nothing_else() {
+    let mut run = steered_before(Act::RestAskedDuringBuild);
+    // The first look of the campaign found no signal, and said so where a
+    // person would give one.
+    let note = run.sim.control_note().unwrap();
+    assert!(note.contains("**Not held back from here.**"), "{note}");
+    assert!(
+        note.contains("put the label `treadmill:stop` on this issue"),
+        "{note}"
+    );
+    assert_eq!(note_writes(&run), 1);
+
+    // A person asks while the builder is at work. The build is finished,
+    // and the experiment does not start.
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
+    let since = {
+        let state = run.ledger.state();
+        let iteration = state.current.as_ref().unwrap();
+        assert_eq!(iteration.iter, 2);
+        assert!(iteration.phase(Phase::Build).has_passed());
+        assert_eq!(iteration.current_phase(), Some(Phase::Experiment));
+        assert_eq!(iteration.running_phase(), None);
+        state.wait.as_ref().unwrap().since.to_rfc3339()
+    };
+    // The note says that the signal was taken, from when, and where the
+    // campaign stands.
+    let note = run.sim.control_note().unwrap();
+    let second = since
+        .split_once('.')
+        .map_or(since.as_str(), |(whole, _)| whole);
+    assert!(note.contains("**Resting.**"), "{note}");
+    assert!(
+        note.contains(&format!(
+            "found the label `treadmill:stop` here at {}Z",
+            second.trim_end_matches('Z')
+        )),
+        "{note}"
+    );
+    assert!(
+        note.contains(
+            "Iteration 2 is open and stays as it is. The engine goes on with its experiment \
+             phase."
+        ),
+        "{note}"
+    );
+    assert_eq!(note_writes(&run), 2);
+
+    // For as long as the signal is there, a tick looks and does nothing
+    // else: no record, and no word added to the note.
+    let records = run.records();
+    for _ in 0..3 {
+        run.sim.advance(Duration::from_secs(900));
+        let report = run.tick().unwrap();
+        assert!(rests(&report.end), "{:?}", report.end);
+        assert_eq!(report.records, 0);
+    }
+    assert_eq!(run.records(), records);
+    assert_eq!(note_writes(&run), 2);
+
+    // The signal is taken off, and the campaign goes on by itself. Nobody
+    // resumes it.
+    run.sim.person_lets_it_go_on();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    let note = run.sim.control_note().unwrap();
+    assert!(note.contains("**Not held back from here.**"), "{note}");
+    assert_eq!(note_writes(&run), 3);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_campaign_asked_to_rest_before_a_merge_keeps_the_change_out_of_the_base_branch() {
+    let mut run = steered_before(Act::RestAskedBeforeMerge);
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
+
+    // Everything before the merge is done, and the merge was not asked for.
+    assert!(run.step_result(2, "feedback.ready").is_some());
+    let events = run.ledger.events.as_ref().unwrap();
+    assert!(!events.iter().any(|event| {
+        matches!(event, Event::StepIntent { iter: 2, key, .. } if key.starts_with("feedback.merge."))
+    }));
+    assert_eq!(merges_of(&run, "treadmill/i000002"), 0);
+    assert!(!base_has(&run, &agents::work_file("task-000002")));
+    // The phase was let go of, and the record says what for.
+    let let_go = events.iter().rev().find_map(|event| match event {
+        Event::PhaseSuspended {
+            iter: 2,
+            phase: Phase::Feedback,
+            reason,
+        } => Some(reason.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        let_go.as_deref(),
+        Some(
+            "the campaign was asked to rest: the label `treadmill:stop` is on issue #7 of \
+             sim/remote"
+        )
+    );
+    let note = run.sim.control_note().unwrap();
+    assert!(
+        note.contains("The engine goes on with its feedback phase."),
+        "{note}"
+    );
+
+    for _ in 0..2 {
+        run.sim.advance(Duration::from_secs(900));
+        assert!(rests(&run.tick().unwrap().end));
+        assert_eq!(merges_of(&run, "treadmill/i000002"), 0);
+    }
+
+    run.sim.person_lets_it_go_on();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    assert_eq!(merges_of(&run, "treadmill/i000002"), 1);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_campaign_asked_to_rest_between_two_iterations_starts_none() {
+    let mut run = steered_before(Act::RestAskedBeforeItStarts);
+    let records = run.records();
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
+    assert!(run.ledger.state().current.is_none());
+    assert_eq!(run.finished(), 1);
+    // The wait is all that is on record of it.
+    assert_eq!(run.records(), records + 1);
+    let note = run.sim.control_note().unwrap();
+    assert!(
+        note.contains("No iteration is open. The next one is iteration 2."),
+        "{note}"
+    );
+
+    run.sim.person_lets_it_go_on();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+}
+
+#[test]
+fn a_campaign_asked_to_rest_as_an_iteration_ends_finishes_it_and_starts_no_other() {
+    let mut run = steered_before(Act::RestAskedAfterMerge);
+    // The person asks in the moment after the merge. What is left of the
+    // iteration is done: the look at what was merged, the clearing away.
+    let report = run.tick().unwrap();
+    assert_eq!(report.end, TickEnd::IterationLimit, "{}", run.story(20));
+    assert!(run.sim.asked_to_rest());
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 2]);
+    assert_eq!(
+        run.step_result(2, "feedback.verify").unwrap()["result"],
+        "judged"
+    );
+    run.assert_tidy();
+
+    // The next iteration does not start.
+    let records = run.records();
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
+    assert!(run.ledger.state().current.is_none());
+    assert_eq!(run.records(), records + 1);
+
+    run.sim.person_lets_it_go_on();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+}
+
+#[test]
+fn a_request_to_rest_that_comes_while_a_merge_waits_to_be_tried_again_is_kept() {
+    let mut run = steered_before(Act::RestAskedWhileMergeWaits);
+    // The forge cannot be reached when the merge is asked for, and the
+    // engine waits to try again. By then a person has asked for rest.
+    let report = run.tick().unwrap();
+    let TickEnd::Waiting {
+        until: Some(until),
+        reason,
+    } = &report.end
+    else {
+        panic!("{:?}\n{}", report.end, run.story(20));
+    };
+    assert_eq!(reason, WAIT_ERROR);
+    assert!(run.sim.asked_to_rest());
+    run.sim.wait_until(*until);
+
+    // The engine takes the phase up again whoever asks for rest, because
+    // a request to merge was made and may have arrived. It finds the
+    // change open, and does not ask a second time.
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
+    assert_eq!(merges_of(&run, "treadmill/i000002"), 0);
+    assert_eq!(run.finished(), 1);
+
+    run.sim.person_lets_it_go_on();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    assert_eq!(merges_of(&run, "treadmill/i000002"), 1);
+    run.assert_tidy();
+}
+
+#[test]
+fn what_follows_a_merge_is_not_put_off_for_a_request_to_rest() {
+    // The merge breaks the base branch, and its answer is lost. While the
+    // engine waits to ask again, a person asks the campaign to rest.
+    let mut run = steered_before(Act::LandsBrokenAnswerLost);
+    let report = run.tick().unwrap();
+    let TickEnd::Waiting {
+        until: Some(until),
+        reason,
+    } = &report.end
+    else {
+        panic!("{:?}\n{}", report.end, run.story(20));
+    };
+    assert_eq!(reason, WAIT_ERROR);
+    assert!(run.sim.wrong_with_base().is_some());
+    run.sim.person_asks_to_rest();
+    run.sim.wait_until(*until);
+
+    // The base branch is looked at and the merge undone all the same. The
+    // campaign rests once that is over, before the next iteration.
+    let report = run.tick().unwrap();
+    assert_eq!(report.end, TickEnd::IterationLimit, "{}", run.story(30));
+    assert_eq!(run.outcomes()[1], IterationOutcome::Reverted);
+    assert_eq!(run.sim.wrong_with_base(), None);
+    assert_eq!(merges_of(&run, "treadmill/revert-i000002"), 1);
+
+    // An iteration that failed is followed by a pause of its own, and the
+    // engine looks when that is over.
+    let report = run.tick().unwrap();
+    let TickEnd::Waiting {
+        until: Some(until), ..
+    } = &report.end
+    else {
+        panic!("{:?}\n{}", report.end, run.story(20));
+    };
+    run.sim.wait_until(*until);
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}", report.end);
+    assert!(run.ledger.state().current.is_none());
+    run.sim.person_lets_it_go_on();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+}
+
+#[test]
+fn a_request_to_rest_is_heard_while_the_campaign_waits_for_a_person() {
+    let mut run = Run::new(&steered(), |iter| {
+        if iter == 1 {
+            Act::BuildTouchesProtected
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(1), End::Finished);
+    let waits_for_review = |end: &TickEnd| matches!(end, TickEnd::Waiting { until: None, reason } if reason == WAIT_REVIEW);
+    let report = run.tick().unwrap();
+    assert!(waits_for_review(&report.end), "{:?}", report.end);
+    let note = run.sim.control_note().unwrap();
+    assert!(note.contains("**Not held back from here.**"), "{note}");
+
+    // The campaign starts nothing while the change is open, so nothing is
+    // there to be held back. The person who asks reads that they were
+    // heard all the same.
+    run.sim.person_asks_to_rest();
+    let records = run.records();
+    let report = run.tick().unwrap();
+    assert!(waits_for_review(&report.end), "{:?}", report.end);
+    let note = run.sim.control_note().unwrap();
+    assert!(note.contains("**Resting.**"), "{note}");
+    assert!(
+        note.contains("found the label `treadmill:stop` here and starts nothing"),
+        "{note}"
+    );
+    assert!(
+        note.contains(
+            "No iteration is open. The next one is iteration 2. A change of an earlier \
+             iteration waits for a person as well"
+        ),
+        "{note}"
+    );
+    // The note says the same from one tick to the next, and is written
+    // once.
+    let written = note_writes(&run);
+    for _ in 0..3 {
+        run.sim.advance(Duration::from_secs(900));
+        let report = run.tick().unwrap();
+        assert!(waits_for_review(&report.end), "{:?}", report.end);
+        assert_eq!(report.warnings, Vec::<String>::new());
+    }
+    assert_eq!(note_writes(&run), written);
+    assert_eq!(run.records(), records);
+
+    // The person decides about the change, and the campaign rests on: for
+    // the signal now, and the note says from when.
+    run.sim.person_closes(1);
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
+    let note = run.sim.control_note().unwrap();
+    assert!(
+        note.contains("found the label `treadmill:stop` here at "),
+        "{note}"
+    );
+    assert!(run.ledger.state().current.is_none());
+
+    run.sim.person_lets_it_go_on();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+}
+
+#[test]
+fn a_place_that_cannot_be_read_while_nothing_would_start_is_a_warning() {
+    let mut run = Run::new(&steered(), |iter| {
+        if iter == 1 {
+            Act::BuildTouchesProtected
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(1), End::Finished);
+    let waits_for_review = |end: &TickEnd| matches!(end, TickEnd::Waiting { until: None, reason } if reason == WAIT_REVIEW);
+    assert!(waits_for_review(&run.tick().unwrap().end));
+
+    run.sim.inner.borrow_mut().control.unreadable = true;
+    let report = run.tick().unwrap();
+    assert!(waits_for_review(&report.end), "{:?}", report.end);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0]
+            .starts_with("the place the campaign is steered from could not be read: ")
+            && report.warnings[0].contains("the control issue cannot be read"),
+        "{:?}",
+        report.warnings
+    );
+
+    // Once something would start, it is no longer a warning.
+    run.sim.person_closes(1);
+    assert!(run.tick().is_err());
+    assert_eq!(run.finished(), 1);
+    assert!(run.ledger.state().current.is_none());
+}
+
+#[test]
+fn a_campaign_without_such_a_place_looks_for_no_signal_and_writes_no_note() {
+    for act in [
+        Act::RestAskedDuringBuild,
+        Act::RestAskedBeforeMerge,
+        Act::RestAskedBeforeItStarts,
+        Act::RestAskedWhileMergeWaits,
+        Act::RestAskedAfterMerge,
+    ] {
+        let run = around(act);
+        assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3], "{act:?}");
+        let inner = run.sim.inner.borrow();
+        assert_eq!(inner.control.looks, 0, "{act:?}");
+        assert!(inner.control.notes.is_empty(), "{act:?}");
+    }
+}
+
+#[test]
+fn a_place_that_cannot_be_read_holds_the_campaign_back_like_a_request_would() {
+    let mut run = steered_before(Act::Good);
+    run.sim.inner.borrow_mut().control.unreadable = true;
+    let records = run.records();
+    for _ in 0..3 {
+        let error = run.tick().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the control issue cannot be read"),
+            "{error}"
+        );
+        run.sim.advance(Duration::from_secs(300));
+    }
+    // Nothing was started, and nothing written down.
+    assert!(run.ledger.state().current.is_none());
+    assert_eq!(run.records(), records);
+
+    run.sim.inner.borrow_mut().control.unreadable = false;
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+}
+
+#[test]
+fn a_place_that_cannot_be_read_before_a_merge_keeps_the_change_out_of_the_base_branch() {
+    let mut run = steered_before(Act::PlaceDarkBeforeMerge);
+    let report = run.tick().unwrap();
+    assert_eq!(report.end, TickEnd::Interrupted, "{}", run.story(20));
+    let trouble = report.trouble.unwrap_or_default();
+    assert!(
+        trouble.contains("the control issue cannot be read"),
+        "{trouble}"
+    );
+    assert_eq!(merges_of(&run, "treadmill/i000002"), 0);
+    assert!(run.step_result(2, "feedback.ready").is_some());
+
+    // The next tick does not get into the phase: it cannot look either.
+    run.sim.advance(Duration::from_secs(300));
+    assert!(run.tick().is_err());
+    assert_eq!(merges_of(&run, "treadmill/i000002"), 0);
+
+    run.sim.inner.borrow_mut().control.unreadable = false;
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_forge_out_of_requests_at_the_look_is_waited_for() {
+    let mut run = steered_before(Act::Good);
+    run.sim.inner.borrow_mut().control.limit_next_look = true;
+    let report = run.tick().unwrap();
+    assert!(
+        matches!(
+            &report.end,
+            TickEnd::Waiting { until: Some(_), reason } if reason == WAIT_RATE_LIMIT
+        ),
+        "{:?}",
+        report.end
+    );
+    assert!(run.ledger.state().current.is_none());
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+}
+
+#[test]
+fn a_note_that_cannot_be_written_is_a_warning_and_holds_nothing_up() {
+    let mut run = Run::new(&steered(), |iter| {
+        if iter == 2 {
+            Act::RestAskedBeforeItStarts
+        } else {
+            Act::Good
+        }
+    });
+    run.sim.inner.borrow_mut().control.notes_refused = true;
+    let report = run.tick().unwrap();
+    assert_eq!(report.end, TickEnd::IterationLimit);
+    // Said once for the tick, however often the engine looked.
+    assert_eq!(
+        report.warnings,
+        [
+            "the engine's note on issue #7 of sim/remote could not be written: the control issue \
+          takes no comment"
+        ]
+    );
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged]);
+
+    // A request to rest is taken all the same.
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}", report.end);
+    assert_eq!(report.warnings.len(), 1);
+    assert_eq!(run.sim.control_note(), None);
+
+    // The first tick that can write says what it finds, and from when.
+    run.sim.inner.borrow_mut().control.notes_refused = false;
+    let since = run.ledger.state().wait.as_ref().unwrap().since;
+    run.sim.advance(Duration::from_secs(900));
+    let report = run.tick().unwrap();
+    assert!(rests(&report.end), "{:?}", report.end);
+    assert_eq!(report.warnings, Vec::<String>::new());
+    let note = run.sim.control_note().unwrap();
+    assert!(note.contains("**Resting.**"), "{note}");
+    let since = since.to_rfc3339();
+    let second = since
+        .split_once('.')
+        .map_or(since.as_str(), |(whole, _)| whole);
+    assert!(note.contains(second.trim_end_matches('Z')), "{note}");
+
+    run.sim.person_lets_it_go_on();
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
+}
+
+#[test]
+fn a_change_left_to_a_person_is_marked_for_one() {
+    let run = around(Act::BuildTouchesProtected);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    assert!(run.sim.flagged("treadmill/i000002"));
+    assert_eq!(
+        run.step_result(2, "feedback.comment").unwrap()["flagged"],
+        true
+    );
+    // What the engine merges by itself is nobody's to look at.
+    assert!(!run.sim.flagged("treadmill/i000001"));
+    assert!(!run.sim.flagged("treadmill/i000003"));
+}
+
+#[test]
+fn the_undoing_of_a_merge_that_is_left_to_a_person_is_marked_for_one() {
+    let mut run = Run::new(&without_auto_revert(), |iter| {
+        if iter == 2 {
+            Act::LandsBroken
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(2), End::Finished, "{}", run.story(40));
+    assert!(run.sim.flagged("treadmill/revert-i000002"));
+    // The merged change is past deciding.
+    assert!(!run.sim.flagged("treadmill/i000002"));
+    assert_eq!(
+        run.step_result(2, "feedback.comment").unwrap()["flagged"],
+        true
+    );
+}
+
+#[test]
+fn a_forge_that_takes_no_mark_does_not_keep_a_change_from_a_person() {
+    let mut run = Run::new(&plain_config(), |iter| {
+        if iter == 2 {
+            Act::BuildTouchesProtected
+        } else {
+            Act::Good
+        }
+    });
+    run.sim.inner.borrow_mut().control.flags_refused = true;
+    assert_eq!(run.drive(3), End::Finished, "{}", run.story(40));
+    assert_eq!(run.outcomes()[1], IterationOutcome::Escalated);
+    let said = run.step_result(2, "feedback.comment").unwrap();
+    assert_eq!(said["flagged"], false);
+    assert_eq!(
+        said["not_flagged"],
+        "the forge answered 403: the token may not write labels"
+    );
+    assert!(!run.sim.flagged("treadmill/i000002"));
+}
+
+#[test]
+fn dying_anywhere_in_a_campaign_that_is_steered_changes_nothing() {
+    die_everywhere_in(&steered(), Act::Good, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_campaign_is_asked_to_rest_in_a_phase_changes_nothing() {
+    die_everywhere_in(&steered(), Act::RestAskedDuringBuild, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_campaign_is_asked_to_rest_before_a_merge_changes_nothing() {
+    die_everywhere_in(&steered(), Act::RestAskedBeforeMerge, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_campaign_is_asked_to_rest_between_iterations_changes_nothing() {
+    die_everywhere_in(&steered(), Act::RestAskedBeforeItStarts, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_campaign_is_asked_to_rest_as_a_merge_waits_changes_nothing() {
+    die_everywhere_in(&steered(), Act::RestAskedWhileMergeWaits, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_campaign_is_asked_to_rest_after_a_merge_changes_nothing() {
+    die_everywhere_in(&steered(), Act::RestAskedAfterMerge, &End::Finished);
+}
+
+#[test]
+fn dying_anywhere_while_a_merge_is_undone_in_a_campaign_that_is_steered_changes_nothing() {
+    die_everywhere_in(&steered(), Act::LandsBrokenAnswerLost, &End::Finished);
+}
+
+#[test]
+fn dying_again_and_again_changes_nothing_in_a_campaign_that_is_steered() {
+    dying_again_and_again(&config(
+        "breaker_threshold = 0\nmax_phase_attempts = 1000",
+        "control_issue = 7",
+    ));
+}
+
+#[test]
+fn scripts_drawn_at_random_keep_every_rule_in_a_campaign_that_is_steered() {
+    let mut rested = 0;
+    for seed in 0..40 {
+        let mut run = Run::new(&steered(), drawn(seed));
+        assert_eq!(
+            run.drive(25),
+            End::Finished,
+            "seed {seed}\n{}",
+            run.story(30)
+        );
+        run.assert_tidy();
+        assert_eq!(run.outcomes().len(), 25);
+        rested += run
+            .ledger
+            .events
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, Event::WaitSet { reason, .. } if reason == WAIT_STOP))
+            .count();
+    }
+    // The scripts ask for rest often enough for this to be a test of it.
+    assert!(rested > 40, "{rested}");
+}
+
+#[test]
+fn a_world_that_stumbles_breaks_no_rule_in_a_campaign_that_is_steered() {
+    stumbling_through(&steered());
 }
 
 // ---------------------------------------------------------------------------

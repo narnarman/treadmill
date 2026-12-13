@@ -45,8 +45,8 @@ use treadmill_engine::ports::{
     StopRequest, TakeIn, Workspace,
 };
 use treadmill_forge::{
-    Change, ChangeId, ChangeSpec, ChangeState, CheckState, CheckSummary, ControlSignals, Forge,
-    ForgeError, MergeRequest, MergeResult, Oid,
+    Change, ChangeId, ChangeSpec, ChangeState, CheckState, CheckSummary, ControlPlace,
+    ControlSignals, Forge, ForgeError, MergeRequest, MergeResult, Oid,
 };
 use treadmill_proc::Cancel;
 
@@ -153,12 +153,24 @@ pub(crate) struct JournalView {
     pub(crate) records: Cell<u64>,
     /// Whether the last of them leaves an iteration open.
     pub(crate) open: Cell<bool>,
+    /// The number the next iteration gets.
+    pub(crate) next_iter: Cell<u64>,
+}
+
+/// What people ask of the campaign through the forge, as it is at this
+/// moment. The ledger's checker reads it: nothing may start while it says
+/// that the campaign is to rest.
+#[derive(Default)]
+pub(crate) struct Signals {
+    /// The stop signal is on the place the campaign is steered from.
+    pub(crate) stop: Cell<bool>,
 }
 
 /// A ledger in memory. It dies with the world.
 pub(crate) struct SimLedger {
     faults: Rc<Faults>,
     view: Rc<JournalView>,
+    signals: Rc<Signals>,
     state: CampaignState,
     checker: Checker,
     /// Every event recorded, when the test wants them kept.
@@ -174,12 +186,14 @@ impl SimLedger {
     pub(crate) fn new(
         faults: Rc<Faults>,
         view: Rc<JournalView>,
+        signals: Rc<Signals>,
         breaker_threshold: u32,
         keep_events: bool,
     ) -> Self {
         let mut ledger = Self {
             faults,
             view,
+            signals,
             state: CampaignState::new(),
             checker: Checker::new(breaker_threshold),
             events: keep_events.then(Vec::new),
@@ -207,6 +221,7 @@ impl SimLedger {
     fn written(&self) {
         self.view.records.set(self.view.records.get() + 1);
         self.view.open.set(self.state.current.is_some());
+        self.view.next_iter.set(self.state.next_iter);
     }
 
     /// The events that were kept, each with the time it was recorded.
@@ -220,7 +235,8 @@ impl SimLedger {
 
     /// An operator's command, written straight into the ledger.
     pub(crate) fn operator(&mut self, now: Timestamp, event: &Event) {
-        self.checker.observe(&self.state, event);
+        self.checker
+            .observe(&self.state, event, self.signals.stop.get());
         self.state.apply(now, event).unwrap();
         self.written();
     }
@@ -234,7 +250,8 @@ impl Ledger for SimLedger {
     fn record(&mut self, now: Timestamp, event: &Event) -> Result<(), RecordError> {
         let storage = |error: PortError| RecordError::Storage(error.message.into());
         self.faults.point().map_err(storage)?;
-        self.checker.observe(&self.state, event);
+        self.checker
+            .observe(&self.state, event, self.signals.stop.get());
         self.state
             .apply(now, event)
             .map_err(|error| RecordError::Refused {
@@ -417,6 +434,33 @@ struct SimChange {
     pin: Option<Oid>,
     comments: BTreeMap<String, String>,
     held: bool,
+    /// The engine marked it as left to a person.
+    flagged: bool,
+}
+
+/// The place at the forge the campaign is steered from: its control issue.
+/// Whether the stop signal is on it is in [`Signals`].
+#[derive(Default)]
+pub(crate) struct Control {
+    /// The campaign has such a place: its configuration names one.
+    pub(crate) there: bool,
+    /// What the engine was told when it last looked.
+    pub(crate) seen: Option<bool>,
+    /// How often the engine has looked.
+    pub(crate) looks: u64,
+    /// The engine's notes there, by marker.
+    pub(crate) notes: BTreeMap<String, String>,
+    /// How often a note was written or replaced.
+    pub(crate) note_writes: u64,
+    /// The place cannot be read: every look fails.
+    pub(crate) unreadable: bool,
+    /// Nothing can be written there.
+    pub(crate) notes_refused: bool,
+    /// The next look finds the forge out of requests.
+    pub(crate) limit_next_look: bool,
+    /// The forge lets the engine mark no change as left to a person: its
+    /// token may not write labels.
+    pub(crate) flags_refused: bool,
 }
 
 /// The copy of the journal on its branch at the remote.
@@ -443,6 +487,9 @@ pub(crate) struct Inner {
     pub(crate) worktrees: BTreeMap<u64, Files>,
 
     changes: BTreeMap<String, SimChange>,
+
+    /// The place the campaign is steered from at the forge.
+    pub(crate) control: Control,
 
     /// The copy of the journal at the remote, once there is one.
     pub(crate) mirror: Option<JournalCopy>,
@@ -674,6 +721,7 @@ impl Inner {
             },
             head_commit: self.remote.get(head).cloned(),
             held: change.held,
+            flagged: change.flagged,
             url: None,
         })
     }
@@ -862,6 +910,8 @@ pub(crate) struct Sim {
     pub(crate) faults: Rc<Faults>,
     /// What the ledger of the campaign shows of itself.
     pub(crate) journal: Rc<JournalView>,
+    /// What people ask of the campaign through the forge.
+    pub(crate) signals: Rc<Signals>,
     clock: Cell<i64>,
     pub(crate) inner: RefCell<Inner>,
     /// What the agents do in each iteration.
@@ -888,6 +938,13 @@ impl Sim {
                 .collect(),
             metrics: config.metrics.clone(),
             mirror_branch: config.ledger.mirror_branch.clone(),
+            control: Control {
+                there: matches!(
+                    &config.forge,
+                    ForgeConfig::Github(github) if github.control_issue.is_some()
+                ),
+                ..Control::default()
+            },
             ..Inner::default()
         };
         let tree = inner.store_tree(seed.clone());
@@ -896,6 +953,7 @@ impl Sim {
         Self {
             faults: Rc::new(Faults::default()),
             journal: Rc::new(JournalView::default()),
+            signals: Rc::new(Signals::default()),
             // A round date, so that times in failures are readable.
             clock: Cell::new(1_800_000_000_000_000),
             inner: RefCell::new(inner),
@@ -1007,6 +1065,71 @@ impl Sim {
     }
 
     // -- People ------------------------------------------------------------
+
+    /// Somebody puts the stop signal on the place the campaign is steered
+    /// from. A campaign without such a place is not listening, and nothing
+    /// is put anywhere.
+    pub(crate) fn person_asks_to_rest(&self) {
+        if self.inner.borrow().control.there {
+            self.signals.stop.set(true);
+        }
+    }
+
+    /// Somebody takes the stop signal off again.
+    pub(crate) fn person_lets_it_go_on(&self) {
+        self.signals.stop.set(false);
+    }
+
+    /// Whether the stop signal is on the place the campaign is steered
+    /// from.
+    pub(crate) fn asked_to_rest(&self) -> bool {
+        self.signals.stop.get()
+    }
+
+    /// The same request, made once for the iteration `iter` at the moment
+    /// `what` names.
+    pub(crate) fn person_asks_to_rest_once(&self, iter: u64, what: &'static str) {
+        if self.inner.borrow_mut().happened.insert((iter, what)) {
+            self.person_asks_to_rest();
+        }
+    }
+
+    /// The person who asks the campaign to rest between two iterations,
+    /// when the script of the iteration that would start next says so. It
+    /// happens once, at the moment the engine looks.
+    fn asked_before_the_next_iteration(&self) {
+        let next = self.journal.next_iter.get();
+        if !self.journal.open.get() && self.act(next) == Act::RestAskedBeforeItStarts {
+            self.person_asks_to_rest_once(next, "asked to rest before it started");
+        }
+    }
+
+    /// The engine's note at the place the campaign is steered from.
+    pub(crate) fn control_note(&self) -> Option<String> {
+        let inner = self.inner.borrow();
+        assert!(inner.control.notes.len() <= 1, "one campaign, one note");
+        inner.control.notes.values().next().cloned()
+    }
+
+    /// The place the campaign is steered from stops answering, once for
+    /// the iteration `iter`. Whoever repairs it clears
+    /// [`Control::unreadable`].
+    pub(crate) fn place_goes_dark_once(&self, iter: u64) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.happened.insert((iter, "the place went dark")) {
+            inner.control.unreadable = true;
+        }
+    }
+
+    /// Whether the engine marked the change of the branch `head` as left
+    /// to a person.
+    pub(crate) fn flagged(&self, head: &str) -> bool {
+        self.inner
+            .borrow()
+            .changes
+            .get(head)
+            .is_some_and(|change| change.flagged)
+    }
 
     /// Somebody restores the journal from its copy on another machine and
     /// goes on with the campaign there: the copy now holds a record this
@@ -1196,8 +1319,8 @@ impl Sim {
         for (head, change) in &inner.changes {
             let _ = writeln!(
                 text,
-                "change {head} {:?} draft={} held={}",
-                change.standing, change.draft, change.held
+                "change {head} {:?} draft={} held={} flagged={}",
+                change.standing, change.draft, change.held, change.flagged
             );
             for (marker, body) in &change.comments {
                 let _ = writeln!(
@@ -1206,6 +1329,14 @@ impl Sim {
                     Blob::new(body.as_bytes()).hash
                 );
             }
+        }
+        let _ = writeln!(text, "asked to rest: {}", self.signals.stop.get());
+        for (marker, body) in &inner.control.notes {
+            let _ = writeln!(
+                text,
+                "note {marker} {:016x}",
+                Blob::new(body.as_bytes()).hash
+            );
         }
         for (head, count) in &inner.audit.changes_opened {
             let _ = writeln!(text, "opened {head} x{count}");
@@ -1719,24 +1850,35 @@ impl Sim {
     }
 
     /// The forge that cannot be reached once, when the script of the
-    /// iteration says so, and the person who puts the change on hold while
-    /// the engine waits to try again.
+    /// iteration says so, and the person who puts the change on hold, or
+    /// asks the campaign to rest, while the engine waits to try again.
     fn unreachable_once_and_then_held(&self, head: &str) -> Result<(), PortError> {
         let Some(iter) = iteration_of(head) else {
             return Ok(());
         };
-        if self.act(iter) != Act::HeldWhileMergeWaits {
+        let act = self.act(iter);
+        if !matches!(
+            act,
+            Act::HeldWhileMergeWaits | Act::RestAskedWhileMergeWaits
+        ) {
             return Ok(());
         }
-        let mut inner = self.inner.borrow_mut();
-        if !inner
-            .happened
-            .insert((iter, "merge could not reach the forge"))
         {
-            return Ok(());
+            let mut inner = self.inner.borrow_mut();
+            if !inner
+                .happened
+                .insert((iter, "merge could not reach the forge"))
+            {
+                return Ok(());
+            }
+            if act == Act::HeldWhileMergeWaits
+                && let Some(change) = inner.changes.get_mut(head)
+            {
+                change.held = true;
+            }
         }
-        if let Some(change) = inner.changes.get_mut(head) {
-            change.held = true;
+        if act == Act::RestAskedWhileMergeWaits {
+            self.person_asks_to_rest();
         }
         Err(PortError::new("the forge could not be reached"))
     }
@@ -1884,6 +2026,7 @@ impl Forge for Sim {
                     pin: None,
                     comments: BTreeMap::new(),
                     held,
+                    flagged: false,
                 },
             );
             inner
@@ -2058,6 +2201,26 @@ impl Forge for Sim {
             Ok(())
         })
         .map_err(forge_error)?;
+        // Somebody sees the merge and asks the campaign to rest.
+        if let Some(iter) =
+            iteration_of(head_branch).filter(|iter| self.act(*iter) == Act::RestAskedAfterMerge)
+        {
+            self.person_asks_to_rest_once(iter, "asked to rest after the merge");
+        }
+        // The merge is in place, and the engine does not get to hear it.
+        let lost = iteration_of(head_branch).is_some_and(|iter| {
+            self.act(iter) == Act::LandsBrokenAnswerLost
+                && self
+                    .inner
+                    .borrow_mut()
+                    .happened
+                    .insert((iter, "the answer to the merge was lost"))
+        });
+        if lost {
+            return Err(forge_error(PortError::new(
+                "the answer of the forge to the merge was lost",
+            )));
+        }
         Ok(MergeResult::Merged {
             commit: Some(commit),
         })
@@ -2098,8 +2261,74 @@ impl Forge for Sim {
         .map_err(forge_error)
     }
 
+    fn flag(&self, id: &ChangeId) -> Result<(), ForgeError> {
+        self.faults.alive().map_err(forge_error)?;
+        if self.inner.borrow().control.flags_refused {
+            return Err(ForgeError::Refused {
+                status: 403,
+                reason: "the token may not write labels".to_owned(),
+            });
+        }
+        self.effect(|inner| {
+            let Some(change) = inner.changes.get_mut(id.as_str()) else {
+                return Err(PortError::new(format!("there is no change {id}")));
+            };
+            change.flagged = true;
+            Ok(())
+        })
+        .map_err(forge_error)
+    }
+
     fn control_signals(&self) -> Result<ControlSignals, ForgeError> {
-        Ok(ControlSignals::default())
+        self.faults.alive().map_err(forge_error)?;
+        if !self.inner.borrow().control.there {
+            return Ok(ControlSignals::default());
+        }
+        self.asked_before_the_next_iteration();
+        let stop = self.signals.stop.get();
+        self.look(|inner| {
+            if inner.control.unreadable {
+                return Err(PortError::new("the control issue cannot be read"));
+            }
+            Ok(())
+        })
+        .map_err(forge_error)?;
+        let mut inner = self.inner.borrow_mut();
+        if std::mem::take(&mut inner.control.limit_next_look) {
+            return Err(ForgeError::RateLimited {
+                retry_after: Some(LIMITED_FOR),
+                reset_at: None,
+            });
+        }
+        inner.control.looks += 1;
+        inner.control.seen = Some(stop);
+        Ok(ControlSignals {
+            stop,
+            place: Some(ControlPlace {
+                name: "issue #7 of sim/remote".to_owned(),
+                stop_signal: "the label `treadmill:stop`".to_owned(),
+            }),
+        })
+    }
+
+    fn note_control(&self, marker: &str, body: &str) -> Result<(), ForgeError> {
+        if !self.inner.borrow().control.there {
+            return Ok(());
+        }
+        self.effect(|inner| {
+            if inner.control.notes_refused {
+                return Err(PortError::new("the control issue takes no comment"));
+            }
+            if inner.control.notes.get(marker).map(String::as_str) != Some(body) {
+                inner
+                    .control
+                    .notes
+                    .insert(marker.to_owned(), body.to_owned());
+                inner.control.note_writes += 1;
+            }
+            Ok(())
+        })
+        .map_err(forge_error)
     }
 }
 
@@ -2209,6 +2438,12 @@ impl Sim {
                 changed.path
             );
         }
+        // I18: the engine looks before it asks for a merge, and asks for
+        // none while it is asked to rest.
+        assert!(
+            !self.signals.stop.get(),
+            "I18: iteration {iter} is being merged while the campaign is asked to rest"
+        );
         assert!(
             !inner.changes[head_branch].held,
             "iteration {iter} is being merged although a person holds the change"

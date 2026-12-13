@@ -17,6 +17,8 @@
 //!   feedback.ready       the change is no longer a draft
 //!   feedback.checks.<r>  the forge's own checks have passed on the head
 //!                        (only with `merge.require_ci`)
+//!   (a look at whether the campaign was asked to rest: see
+//!   `crate::steering`)
 //!   feedback.merge.<r>   the forge merges, or says why not
 //!   feedback.sync.<r>    the base branch moved: it is taken into the
 //!                        branch, and the next round judges the result
@@ -110,7 +112,9 @@ use treadmill_core::{
     MergeInput, Phase, PhaseOutcome, PhaseState, StepState, Timestamp, WAIT_CHECKS, evaluate,
     set_status,
 };
-use treadmill_forge::{ChangeId, ChangeSpec, ChangeState, CheckState, MergeRequest, MergeResult};
+use treadmill_forge::{
+    ChangeId, ChangeSpec, ChangeState, CheckState, ForgeError, MergeRequest, MergeResult,
+};
 use treadmill_git::Oid;
 
 use super::{
@@ -321,6 +325,15 @@ impl Run<'_> {
             || self.deciding_merge()
     }
 
+    /// Whether the engine has asked the forge to merge the change of the
+    /// open iteration, as far as the ledger can say: a merge of its own is
+    /// on record, or a request for one was begun and what became of it is
+    /// not. What follows from there is the look at what the merge left on
+    /// the base branch, and that is not put off for a request to rest.
+    pub(crate) fn merge_was_asked_for(&self) -> bool {
+        self.own_merge().is_some() || self.deciding_merge()
+    }
+
     /// Whether a request to merge the change was begun and what became of
     /// it is not on record.
     fn deciding_merge(&self) -> bool {
@@ -378,9 +391,30 @@ impl Run<'_> {
         self.step(iter, "feedback.comment", json!({}), |run| {
             run.forge()?
                 .upsert_comment(id, &names::marker(iter, "review"), &body)?;
-            Ok(json!({"reason": reason}))
+            let mut result = json!({"reason": reason});
+            run.flag(id, &mut result)?;
+            Ok(result)
         })?;
         Ok(Disposition::Escalated)
+    }
+
+    /// Marks a change that is left to a person, so that people find it
+    /// among the others, and notes in the result of the step whether that
+    /// worked. A forge that does not let the engine mark changes holds
+    /// nothing up: the comment says what there is to say. A forge that
+    /// cannot be reached fails the step like any other, and the step is
+    /// done again.
+    fn flag(&self, id: &ChangeId, result: &mut Value) -> Result<(), Flow> {
+        match self.forge()?.flag(id) {
+            Ok(()) => result["flagged"] = json!(true),
+            Err(ForgeError::Refused { status, reason }) => {
+                result["flagged"] = json!(false);
+                result["not_flagged"] =
+                    json!(clip(&format!("the forge answered {status}: {reason}"), 300));
+            }
+            Err(other) => return Err(other.into()),
+        }
+        Ok(())
     }
 
     /// The way of an iteration whose three phases passed.
@@ -835,18 +869,33 @@ impl Run<'_> {
                     }
                 }
             }
+            // The last moment at which a request to rest keeps the change
+            // out of the base branch. A merge that is on record is past
+            // that, and its step answers from the ledger.
+            let asked_before = self.step_state(&merge_key).is_some();
+            if !asked_before {
+                self.unless_asked_to_rest()?;
+            }
             let merged = self.step(iter, &merge_key, json!({"head": head.as_str()}), |run| {
                 // The policy looked at the hold once, and its answer is on
                 // record. This step can be done again much later, after a
                 // failure and a wait, and a person may have put the change
                 // on hold in between. A change that is merged already is
                 // past holding: the forge answers for it below.
-                let held_now = run
+                let open_now = run
                     .forge()?
                     .find_change(branch)?
-                    .is_some_and(|change| change.held && matches!(change.state, ChangeState::Open));
-                if held_now {
+                    .filter(|change| matches!(change.state, ChangeState::Open));
+                if open_now.as_ref().is_some_and(|change| change.held) {
                     return Ok(json!({"result": "held"}));
+                }
+                // The same goes for a request to rest. An engine that asks
+                // a second time, after it died or was told that the first
+                // request failed, asks only when the first one did not
+                // arrive: the change is open, and whoever wants the
+                // campaign to rest by now wants it kept out as well.
+                if asked_before && open_now.is_some() {
+                    run.unless_asked_to_rest()?;
                 }
                 let request = MergeRequest {
                     expected_head: head.clone(),
@@ -1383,7 +1432,9 @@ impl Run<'_> {
         self.step(iter, "feedback.comment", json!({}), |run| {
             run.forge()?
                 .upsert_comment(undoing, &names::marker(iter, "revert"), &body)?;
-            Ok(json!({"reason": reason}))
+            let mut result = json!({"reason": reason});
+            run.flag(undoing, &mut result)?;
+            Ok(result)
         })?;
         Ok(Disposition::Escalated)
     }
