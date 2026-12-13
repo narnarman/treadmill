@@ -2524,7 +2524,14 @@ fn an_undoing_the_engine_may_not_merge_waits_for_a_person_on_github() {
             "{said}"
         );
         assert!(said.contains("merge.auto_revert is off"), "{said}");
+        // The change that waits for a person carries the label for that,
+        // which the repository did not have before. The merged one does
+        // not.
+        assert_eq!(state.pulls[1].labels, ["treadmill:needs-human"]);
+        assert!(state.pulls[0].labels.is_empty());
+        assert_eq!(state.repository_labels, ["treadmill:needs-human"]);
     }
+    assert_eq!(bench.step(1, "feedback.comment")["flagged"], true);
     // The branch of the work is gone, merged as it is. The branch of the
     // undoing stays for the person.
     bench.assert_tidy(&[], &["treadmill/revert-i000001"]);
@@ -2570,6 +2577,168 @@ fn an_undoing_the_engine_may_not_merge_waits_for_a_person_on_github() {
     assert!(bench.on_base("src/task-000001.txt").is_none());
     assert!(bench.on_base("src/task-000002.txt").is_some());
     bench.assert_tidy(&[], &[]);
+}
+
+/// [`github_bench`] for a campaign that is steered from the issue `issue`.
+fn steered_bench(issue: u64) -> (Bench, hub::Hub) {
+    // The configuration ends with the [forge] table.
+    github_bench_with(|config| format!("{config}control_issue = {issue}\n"))
+}
+
+/// The engine's notes on the control issue of the stand-in.
+fn control_notes(hub: &hub::Hub) -> Vec<String> {
+    hub.state()
+        .comments
+        .iter()
+        .filter(|(number, _)| *number == hub::CONTROL_ISSUE)
+        .map(|(_, text)| text.clone())
+        .collect()
+}
+
+#[test]
+fn a_campaign_on_github_rests_while_its_control_issue_carries_the_stop_label() {
+    let (bench, hub) = steered_bench(hub::CONTROL_ISSUE);
+    let token = forge_token();
+    let env = [("TREADMILL_FORGE_TOKEN", token.as_str())];
+    let with_token = |args: &[&str]| {
+        let run = bench.run_with(&env, args);
+        assert_eq!(run.code, OK, "{args:?}: {}\n{}", run.stderr, run.stdout);
+        run.stdout
+    };
+    let stop = || "treadmill:stop".to_owned();
+
+    let doctor = with_token(&["doctor"]);
+    assert!(
+        doctor.contains(
+            "ok    steering    issue #100 (https://github.test/acme/widgets/issues/100): the \
+             label treadmill:stop on it makes the campaign rest"
+        ),
+        "{doctor}"
+    );
+
+    // Nobody has asked for anything. The first iteration is merged, and
+    // the engine has said on the issue how it can be asked. The label a
+    // person would pick is there to be picked.
+    with_token(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged"]);
+    let notes = control_notes(&hub);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].starts_with(
+            "<!-- treadmill:control:demo -->\n## Treadmill campaign `demo`\n\n**Not held back \
+             from here.**"
+        ),
+        "{}",
+        notes[0]
+    );
+    assert_eq!(hub.state().repository_labels, [stop()]);
+
+    // A person puts the label on the issue. The next tick starts nothing.
+    hub.state().issue_labels.push(stop());
+    let doctor = with_token(&["doctor"]);
+    assert!(
+        doctor.contains(
+            "warn  steering    issue #100 (https://github.test/acme/widgets/issues/100) \
+             carries the label treadmill:stop: the campaign rests"
+        ),
+        "{doctor}"
+    );
+    let tick = with_token(&["tick", "--max-iterations", "1"]);
+    assert!(
+        tick.contains(
+            "now:  resting, because a person asked for it at the forge: the stop signal is on \
+             the place the campaign is steered from ([forge] control_issue). The campaign goes \
+             on by itself at the first tick after the signal is taken off"
+        ),
+        "{tick}"
+    );
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert_eq!(bench.events("iteration.started").len(), 1);
+    assert_eq!(hub.state().pulls.len(), 1);
+    let status = bench.status();
+    assert_eq!(status["state"]["wait"]["reason"], "stop_signal", "{status}");
+    assert_eq!(status["state"]["wait"]["until"], Value::Null, "{status}");
+    let text = bench.ok(&["status"]).stdout;
+    assert!(
+        text.contains(
+            "waiting     for the stop signal to be taken off the place the campaign is steered \
+             from ([forge] control_issue)"
+        ),
+        "{text}"
+    );
+    // The same comment says that the request was taken, and from when.
+    let notes = control_notes(&hub);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let since = status["state"]["wait"]["since"].as_str().unwrap();
+    assert!(notes[0].contains("**Resting.**"), "{}", notes[0]);
+    assert!(
+        notes[0].contains(&format!(
+            "found the label `treadmill:stop` here at {}Z",
+            &since[..19]
+        )),
+        "{} / {since}",
+        notes[0]
+    );
+    assert!(
+        notes[0].contains("No iteration is open. The next one is iteration 2."),
+        "{}",
+        notes[0]
+    );
+
+    // For as long as the label is there, a tick looks and writes nothing.
+    let again = with_token(&["tick", "--max-iterations", "1"]);
+    assert!(again.contains("0 records written"), "{again}");
+    assert_eq!(control_notes(&hub), notes);
+
+    // The label is taken off, and the campaign goes on. Nobody resumes it.
+    hub.state().issue_labels.clear();
+    with_token(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged", "merged"]);
+    let notes = control_notes(&hub);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("**Not held back from here.**"),
+        "{}",
+        notes[0]
+    );
+    assert!(bench.events("campaign.resumed").is_empty());
+    bench.assert_tidy(&[], &[]);
+    bench.assert_ledger_is_sound();
+}
+
+#[test]
+fn a_control_issue_that_is_not_there_keeps_the_campaign_from_starting_anything() {
+    // The stand-in has no issue of this number.
+    let (bench, hub) = steered_bench(7);
+    let token = forge_token();
+    let env = [("TREADMILL_FORGE_TOKEN", token.as_str())];
+
+    let doctor = bench.run_with(&env, &["doctor"]);
+    assert_eq!(doctor.code, FAILURE, "{}", doctor.stdout);
+    assert!(
+        doctor
+            .stdout
+            .contains("FAIL  steering    the control issue #7 cannot be read: ")
+            && doctor.stdout.contains("forge.control_issue")
+            && doctor.stdout.contains(
+                "A tick starts nothing while it cannot find out whether the campaign was asked \
+                 to rest"
+            ),
+        "{}",
+        doctor.stdout
+    );
+
+    let tick = bench.run_with(&env, &["tick", "--max-iterations", "1"]);
+    assert_eq!(tick.code, FAILURE, "{}", tick.stdout);
+    assert!(
+        tick.stderr.contains("acme/widgets has no issue #7")
+            && tick.stderr.contains("forge.control_issue"),
+        "{}",
+        tick.stderr
+    );
+    assert!(bench.events("iteration.started").is_empty());
+    assert_eq!(bench.calls_of_any_agent(), 0);
+    assert!(hub.state().pulls.is_empty());
 }
 
 #[test]

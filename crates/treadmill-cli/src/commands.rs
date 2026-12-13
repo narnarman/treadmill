@@ -8,7 +8,7 @@ use treadmill_core::{
     Action, CampaignState, CampaignStatus, Event, HaltReason, IdleReason, Phase, PhaseOutcome,
     PhaseState, Policy, StepState, Timestamp, decide,
 };
-use treadmill_core::{Source, WAIT_REVERT, WAIT_REVIEW};
+use treadmill_core::{Source, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP};
 use treadmill_engine::control;
 use treadmill_engine::names;
 use treadmill_engine::ports::{StopAction, StopRequest};
@@ -563,6 +563,13 @@ fn describe_next(action: &Action) -> String {
         Action::Wait {
             until: None,
             reason,
+        } if reason == WAIT_STOP => {
+            "look whether the request to rest is still at the forge, and go on when it is not"
+                .to_owned()
+        }
+        Action::Wait {
+            until: None,
+            reason,
         } => format!("wait for {reason}"),
         Action::ClearWait => "end the wait: its deadline has passed".to_owned(),
         Action::StartWait { until, reason } => format!("wait until {until} ({reason})"),
@@ -684,6 +691,11 @@ fn render_status(
                          {iter} (branch {})",
                         names::revert_branch(iter)
                     )
+                }
+                None if wait.reason == WAIT_STOP => {
+                    "for the stop signal to be taken off the place the campaign is steered \
+                     from ([forge] control_issue); a person asked it to rest there"
+                        .to_owned()
                 }
                 None => format!("for {}", wait.reason),
             },
