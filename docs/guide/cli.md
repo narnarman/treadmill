@@ -1,4 +1,4 @@
-# CLI 안내 (M3 5부 기준)
+# CLI 안내 (M3 6부 기준)
 
 지금 쓸 수 있는 명령과 그 약속을 정리한다. 캠페인을 레포에 붙이고 `tick`을 부르면 엔진이 기획, 개발, 실험, 피드백을 한 바퀴씩 돌고, 통과한 변경을 병합하거나 사람에게 넘긴다. 포지는 둘이다. 한 기계 안에서 끝나는 `local`(기본값)과, 변경을 풀 리퀘스트로 여는 `github`이다([GitHub에서 돌리기](#github에서-돌리기)). 데몬과 systemd 유닛은 M4에서 들어온다.
 
@@ -138,6 +138,7 @@ a tick can run; look at the 1 warning
 | `forge` | 설정이 고른 포지를 여기서 쓸 수 있는지. `github`이면 curl이 있는지, 토큰 변수가 있는지, GitHub가 그 토큰을 받는지, 레포에 쓸 수 있는지, 레포가 squash 병합을 허용하는지 |
 | `git access` | (`github`, https 원격) git이 받아 오고 푸시할 때 토큰을 내는지, 이 기계의 git 설정에 맡기는지 |
 | `checks` | (`github`, `auto` 모드) 병합 전에 GitHub의 체크를 기다리는지, 얼마나 기다리는지 |
+| `steering` | (`github`) 캠페인을 쉬게 하는 이슈(`forge.control_issue`)가 있는지, 읽히는지. 그 이슈에 정지 라벨이 붙어 있으면 경고다. 읽지 못하면 실패다. 틱이 아무것도 시작하지 못할 것이기 때문이다 |
 | `mirror` | 저널의 사본을 두는지. 둔다면 그 브랜치가 저널의 몇 번 기록까지 갖고 있는지. 브랜치가 이 저널의 사본이 아니면 실패다. 다음 틱이 캠페인을 정지할 것이기 때문이다. 브랜치를 볼 수 없으면 경고다 |
 
 실패한 점검이 하나라도 있으면 종료 코드 1이다. 경고만 있으면 0이다. 에이전트 CLI의 버전과 옵션이 프리셋과 맞는지는 아직 보지 않는다. 프로그램이 있는지까지만 본다.
@@ -204,6 +205,7 @@ next        look whether a person has decided the change that is waiting
 
 - `engine`은 지금 틱이 일하고 있는지다. 일하고 있으면 그 프로세스 번호가 나온다.
 - `request`는 일하는 엔진이 아직 읽지 않은 멈춤 요청이 있을 때 나온다.
+- `waiting`이 `for the stop signal to be taken off the place the campaign is steered from`이면 GitHub의 제어 이슈에 정지 라벨이 붙어 있는 것이다. 라벨을 떼면 이어 간다([GitHub에서 캠페인 쉬게 하기](#github에서-캠페인-쉬게-하기)).
 - `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
 - 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못했거나 병합 뒤의 base를 검증하지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
 - 지금까지 쓴 시간, 토큰, 비용, 에이전트 호출 수는 `--json`의 `state.budget.total`에 있다. 호출 하나하나의 값은 원장의 `budget.charged` 기록에 있다.
@@ -454,7 +456,7 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 - 원장에서 그 이터레이션의 결과는 `escalated`로 남는다. 사람이 어떻게 정했는지는 포지의 변경 기록(`state`가 `merged`나 `closed`)에 있다.
 - 결정을 미루면서 캠페인도 세워 두려면 그대로 두면 된다. 틱은 기다리기만 한다.
 
-`github` 포지에서는 같은 일이 PR의 병합과 닫기가 된다. 넘긴 이유와 실험 결과는 PR의 코멘트에 있고, 받아들이려면 PR을 병합하고 물리치려면 닫는다. 병합 방식은 무엇이든 된다. 엔진은 다음 틱에 PR의 상태를 읽는다.
+`github` 포지에서는 같은 일이 PR의 병합과 닫기가 된다. 엔진은 넘긴 PR에 `treadmill:needs-human` 라벨을 달아 두므로 PR 목록에서 그 라벨로 걸러 볼 수 있다. 넘긴 이유와 실험 결과는 PR의 코멘트에 있고, 받아들이려면 PR을 병합하고 물리치려면 닫는다. 병합 방식은 무엇이든 된다. 엔진은 다음 틱에 PR의 상태를 읽는다.
 
 ### 의존성을 건드린 변경
 
@@ -607,7 +609,8 @@ metrics     playthrough.completion_rate: mean of 3 trials, higher is better, may
    | 권한 | 수준 | 쓰이는 곳 |
    |---|---|---|
    | Contents | 읽기와 쓰기 | 브랜치 푸시, base와의 비교, 병합 |
-   | Pull requests | 읽기와 쓰기 | PR 조회, 열기, 초안 해제, 닫기, 코멘트 |
+   | Pull requests | 읽기와 쓰기 | PR 조회, 열기, 초안 해제, 닫기, 코멘트, 사람에게 넘긴 PR의 라벨 |
+   | Issues | 읽기와 쓰기 | 제어 이슈를 쓸 때만([GitHub에서 캠페인 쉬게 하기](#github에서-캠페인-쉬게-하기)). 이슈 읽기, 엔진의 알림 글, 정지 라벨 만들기 |
    | Checks | 읽기 | 체크 런 조회(`merge.require_ci`) |
    | Commit statuses | 읽기 | 커밋 상태 조회(`merge.require_ci`) |
    | Metadata | 읽기 | 레포 조회(자동으로 붙는다) |
@@ -679,7 +682,8 @@ ok    git access  git presents the token in TREADMILL_FORGE_TOKEN to the remote
 | 직접 받아들이기, 물리치기 | PR을 병합하거나 닫는다 |
 | 의존성을 바꾸는 PR은 아예 받지 않게 | `merge.dependencies = "deny"`. 엔진이 그런 PR을 닫는다. 기본값(`review`)에서는 사람에게 넘긴다([의존성을 건드린 변경](#의존성을-건드린-변경)) |
 | 되돌리는 PR은 엔진이 병합하지 않게 | `merge.auto_revert = false`. 엔진은 PR을 열기만 하고 사람을 기다린다. PR 하나만 막으려면 그 PR에 `treadmill:hold` 라벨을 단다 |
-| 캠페인을 세우기 | `treadmill pause` 또는 `treadmill stop`. GitHub의 이슈나 라벨로 세우는 기능은 아직 없다 |
+| 캠페인을 세우기 | 엔진의 기계에서 `treadmill pause` 또는 `treadmill stop`. GitHub에서는 제어 이슈에 `treadmill:stop` 라벨을 단다([GitHub에서 캠페인 쉬게 하기](#github에서-캠페인-쉬게-하기)) |
+| 사람을 기다리는 PR만 골라 보기 | PR 목록을 `treadmill:needs-human` 라벨로 거른다. 엔진이 사람에게 넘기는 PR에 단다 |
 
 PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스로 병합하지 않는다. 엔진이 판정한 커밋이 아니기 때문이다. 사람에게 넘기고 기다린다.
 
@@ -693,12 +697,63 @@ PR의 브랜치에 사람이 커밋을 푸시하면 엔진은 그 PR을 스스�
 - **squash 커밋의 첫 줄을 바꾸지 않는다.** 엔진은 병합을 요청할 때 첫 줄을 `<제목> (iteration N)`으로 준다. 되돌릴 때는 base에 들어간 커밋의 첫 줄이 그것과 같은지로 자기 병합인지 알아본다. GitHub가 그 첫 줄을 그대로 쓰는지는 문서로만 확인했다. 실제와 다르면 엔진은 되돌리지 않고 캠페인을 세운다(안전한 쪽으로 틀린다).
 - **GitHub Actions 안에서 엔진을 돌릴 때.** 기본 `GITHUB_TOKEN`으로 연 PR은 워크플로를 발동하지 않는다. 체크가 생기지 않으므로 전용 토큰을 쓴다.
 
+### GitHub에서 캠페인 쉬게 하기
+
+엔진이 도는 기계에 들어가지 않고 캠페인을 쉬게 하는 방법이다.
+
+1. 레포에 이슈를 하나 만든다. 제목과 본문은 자유다. 엔진은 읽지 않는다.
+2. base 브랜치의 `treadmill.toml`에 그 번호를 적는다. 이 파일은 보호 경로라 사람이 병합해야 한다. 병합된 다음 이터레이션부터 쓰인다.
+
+   ```toml
+   [forge]
+   kind = "github"
+   control_issue = 12
+   ```
+
+3. `treadmill doctor`가 이렇게 말하면 된 것이다.
+
+   ```
+   ok    steering    issue #12 (https://github.com/owner/name/issues/12): the label treadmill:stop on it makes the campaign rest
+   ```
+
+다음 틱에 엔진이 그 이슈에 코멘트를 하나 단다. `Not held back from here.`로 시작하고, 어떻게 쉬게 하는지가 적혀 있다. 이때 `treadmill:stop` 라벨도 레포에 만들어 둔다.
+
+**쉬게 하기.** 그 이슈에 `treadmill:stop` 라벨을 붙인다. 엔진은 다음에 무언가를 시작하려는 때에 그것을 본다.
+
+| 엔진이 하던 일 | 일어나는 일 |
+|---|---|
+| 이터레이션 사이에서 쉬고 있었다 | 다음 이터레이션을 시작하지 않는다 |
+| 단계를 돌리고 있었다(에이전트, 게이트) | 그 단계는 끝까지 간다. 다음 단계를 시작하지 않는다 |
+| 변경을 병합하려던 참이었다 | 병합을 요청하지 않는다. PR은 열린 채로 남는다 |
+| 방금 병합했고 올라간 커밋을 보는 중이었다 | 끝까지 간다. 깨졌으면 되돌리기까지 한다. 그다음에 쉰다 |
+
+틱은 이렇게 말하고 0으로 끝난다.
+
+```
+now:  resting, because a person asked for it at the forge: the stop signal is on the place the campaign is steered from ([forge] control_issue). The campaign goes on by itself at the first tick after the signal is taken off
+```
+
+이슈의 코멘트는 `Resting.`으로 바뀌고, 언제부터인지와 캠페인이 서 있는 자리(열린 이터레이션, 다음 단계)가 적힌다. 라벨을 붙이고 틱이 한 번 돈 뒤에도 코멘트가 그대로면 엔진이 아직 보지 못한 것이다. 긴 단계가 돌고 있거나, 기한이 있는 대기 중이거나, 타이머가 꺼져 있다.
+
+**다시 가게 하기.** 라벨을 뗀다. 다음 틱이 하던 데서 이어 간다. `treadmill resume`은 필요 없다.
+
+알아 둘 것:
+
+- **돌고 있는 것은 끊지 않는다.** 당장 끊으려면 엔진의 기계에서 `treadmill stop`을 쓴다.
+- **라벨을 붙일 수 있는 사람은 뗄 수도 있다.** 레포의 triage 권한 이상이다. 라벨로 풀리면 안 되는 정지는 `treadmill pause`로 한다. 둘은 따로다. 일시정지한 캠페인은 라벨을 떼도 가지 않고, 라벨이 붙은 캠페인은 `resume`을 해도 가지 않는다.
+- **이슈를 읽지 못하면 엔진은 아무것도 시작하지 않는다.** 이슈를 지웠거나 다른 레포로 옮겼거나 토큰에 Issues 읽기가 없으면 틱이 종료 코드 1로 끝나고, 오류에 `forge.control_issue`가 적혀 있다. 이슈를 닫는 것은 괜찮다. 닫힌 이슈의 라벨도 읽는다.
+- **코멘트를 달지 못하면 경고만 낸다.** 틱의 출력에 `the engine's note on issue #12 of owner/name could not be written`이 나온다. 라벨을 보고 쉬는 것은 그대로다.
+- **코멘트로는 아무것도 시킬 수 없다.** 엔진은 그 이슈의 코멘트를 명령으로 읽지 않는다.
+- 이 기능도 실제 GitHub에서 돌려 본 적이 없다. 문서를 따라 만든 대역으로 시험했다.
+
 ### 첫 실행에서 봐 둘 것
 
 1. `doctor`의 `forge`가 `may write`로 끝나는가.
 2. 초안 PR이 열리고, 실험 코멘트가 하나만 달리고, 초안이 풀리는가.
 3. (`auto`) 체크를 기다리는 동안 틱이 0으로 끝나고, 체크가 끝난 뒤의 틱이 병합하는가. 병합 커밋이 하나이고 그 내용이 PR의 마지막 커밋과 같은가. 그 커밋의 첫 줄이 `<PR 제목> (iteration 1)`인가.
 4. 틱을 도중에 `Ctrl-C`로 끊고 다시 불러도 PR과 코멘트가 둘이 되지 않는가.
+5. (제어 이슈를 쓰면) 이슈에 엔진의 코멘트가 하나 달리는가. 레포의 라벨 목록에 `treadmill:stop`이 생기는가. 라벨을 붙인 뒤의 틱이 `resting`으로 끝나고 코멘트가 `Resting.`으로 바뀌는가. 라벨을 뗀 뒤의 틱이 이어 가는가.
+6. (`review` 모드이거나 변경이 사람에게 넘어가면) 그 PR에 `treadmill:needs-human` 라벨이 달리는가. 달리지 않았으면 저널의 `feedback.comment` 스텝 결과에 `not_flagged`로 GitHub의 말이 적혀 있다.
 
 어긋난 곳이 있으면 `<상태 디렉터리>/ledger/`의 저널에서 실패한 스텝(`step.failed`)의 사유를 함께 알려 주면 된다. 사유에는 GitHub가 한 말의 앞부분이 들어 있고 토큰은 들어 있지 않다.
 
