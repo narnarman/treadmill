@@ -300,17 +300,36 @@ impl Run<'_> {
     }
 
     /// Whether a step that decides the change was begun and not recorded
-    /// as done: an engine died while it merged or closed.
+    /// as done: an engine died while it closed or merged, or was told that
+    /// its request to merge failed.
     ///
     /// The change may show as merged or closed already. That is then the
     /// engine's own doing, not a person's, and the step has to be gone
     /// through again so that its result reaches the ledger. Looking at the
-    /// change first would take the engine's own act for somebody else's and
-    /// leave the record without the reason.
+    /// change first would take the engine's own act for somebody else's:
+    /// the record would be left without the reason, and a merge without
+    /// the look at what it left on the base branch.
+    ///
+    /// A request to merge that failed counts as begun, because a failure
+    /// says nothing about whether the request arrived: the forge may have
+    /// merged and its answer been lost on the way. A request to close that
+    /// failed does not. Whatever closed the change, the iteration ends the
+    /// same way, and going through the step again would fail for good on a
+    /// change a person merged in the meantime.
     fn deciding(&self) -> bool {
-        let begun = |key: &str| matches!(self.step_state(key), Some(StepState::Intent));
-        begun("feedback.close")
-            || (1..=MAX_MERGE_ROUNDS).any(|round| begun(&format!("feedback.merge.{round}")))
+        matches!(self.step_state("feedback.close"), Some(StepState::Intent))
+            || self.deciding_merge()
+    }
+
+    /// Whether a request to merge the change was begun and what became of
+    /// it is not on record.
+    fn deciding_merge(&self) -> bool {
+        (1..=MAX_MERGE_ROUNDS).any(|round| {
+            matches!(
+                self.step_state(&format!("feedback.merge.{round}")),
+                Some(StepState::Intent | StepState::Failed { .. })
+            )
+        })
     }
 
     /// What a person did to the change while the engine was not looking.
