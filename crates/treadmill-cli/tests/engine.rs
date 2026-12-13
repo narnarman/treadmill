@@ -2824,6 +2824,15 @@ fn records_on(bench: &Bench, branch: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The time of this machine in whole seconds, as git writes it into a
+/// commit.
+fn seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
 /// The machine of the bench is lost: its state directory is put aside, and
 /// the place where it was is empty. Returns where it went.
 fn lose_the_state(bench: &Bench) -> String {
@@ -3248,6 +3257,10 @@ fn what_a_lost_engine_left_at_the_remote_is_cleared_away_by_the_one_that_takes_o
     );
     assert_eq!(died.code, DIED, "{}\n{}", died.stdout, died.stderr);
     let left = bench.git(&remote, &["rev-parse", "treadmill/i000002"]);
+    let left_at: u64 = bench
+        .git(&remote, &["log", "-1", "--format=%ct", &left])
+        .parse()
+        .unwrap();
     let old = lose_the_state(&bench);
 
     // The copy ends where the first iteration ended: nothing of an
@@ -3301,6 +3314,17 @@ fn what_a_lost_engine_left_at_the_remote_is_cleared_away_by_the_one_that_takes_o
     // Another machine takes the campaign up from the engine's own copy and
     // does the second iteration itself. The branch the lost engine pushed
     // does not get in its way, and is not left lying around.
+    //
+    // The name of a commit is made of what is in it and of its time in
+    // whole seconds, and the stand-in agents do the same work every time.
+    // Two engines that do an iteration within the same second make the
+    // same commits, and then the branch at the remote is in nobody's way.
+    // So the second engine starts in a later second, as far as the clock
+    // of this machine can be trusted with that.
+    let later = Instant::now() + Duration::from_secs(2);
+    while seconds_now() <= left_at && Instant::now() < later {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     bench.ok(&["ledger", "restore", "--repo", repo]);
     bench.ok(&["resume"]);
     bench.ok(&["tick", "--max-iterations", "1"]);
@@ -3310,9 +3334,14 @@ fn what_a_lost_engine_left_at_the_remote_is_cleared_away_by_the_one_that_takes_o
         ["main", MIRROR, "treadmill/ledger-by-hand"]
     );
     assert!(bench.on_base("src/task-000002.txt").is_some());
-    // What was merged is the work of the engine that took over.
-    let merged = bench.step(2, "feedback.push");
-    assert_ne!(merged["commit"], left, "{merged}");
+    // What was merged is the work of the engine that took over: it called
+    // the agents for the whole iteration itself. Whether its commits have
+    // other names than the ones the lost engine left is not asked here.
+    // They have on a clock that runs forward, and the same work done in
+    // the same second is the same commit, whoever did it.
+    for phase in ["plan", "build"] {
+        assert_eq!(bench.calls(2, phase), 1, "{phase}");
+    }
     assert_eq!(records_on(&bench, MIRROR), bench.records());
     bench.ok(&["ledger", "verify"]);
 }
