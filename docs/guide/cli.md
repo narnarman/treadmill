@@ -973,8 +973,8 @@ now:  resting, because a person asked for it at the forge: the stop signal is on
 
 ```toml
 [executor.local]
-kind = "openai-compat"
-base_url = "http://127.0.0.1:11434/v1"   # Ollama의 기본 주소. llama-server는 보통 http://127.0.0.1:8080/v1
+preset = "ollama"                        # 또는 "llama-cpp", "vllm". 종류와 그 서버의 기본 주소를 준다
+# base_url = "http://127.0.0.1:11434/v1" # 다른 주소에 띄웠으면 적는다
 model = "서버가 아는 모델 이름"
 context_window = 32768                   # 서버에 올린 크기와 같게
 timeout = "60m"
@@ -983,15 +983,15 @@ run_allow = ["cargo"]                    # 모델이 띄워도 되는 프로그�
 
 순서는 이렇다.
 
-1. **서버를 띄우고 도구 호출이 되는지 본다.** 도구 호출을 하도록 학습된 모델이어야 한다. llama.cpp는 `--jinja`를 줘야 도구 호출을 한다. 컨텍스트 크기는 서버를 띄울 때 정한다.
-2. **`context_window`를 그 크기로 적는다.** Ollama는 넘치는 대화를 오류 없이 앞에서 잘라 낸다. 엔진은 서버가 센 토큰이 이 값에 닿는 것으로만 그것을 안다. 적지 않으면 `doctor`가 경고한다.
+1. **서버를 띄우고 도구 호출이 되는지 본다.** 도구 호출을 하도록 학습된 모델이어야 한다. llama.cpp는 `--jinja`를 줘야 도구 호출을 한다. vLLM은 `--enable-auto-tool-choice`와 모델에 맞는 `--tool-call-parser`가 있어야 한다. 컨텍스트 크기는 서버를 띄울 때 정한다. Ollama는 기계의 메모리를 보고 고르고(VRAM 24GiB 아래에서는 4k) `OLLAMA_CONTEXT_LENGTH`로 바꾼다. 지금 값은 `ollama ps`의 CONTEXT 열에 있다. 프리셋이 무엇을 주고 무엇을 당부하는지는 `crates/treadmill-core/presets/`의 파일에 주석으로 있다.
+2. **`context_window`를 그 크기로 적는다.** 엔진은 서버가 센 토큰이 이 값의 70%에 닿으면 오래된 도구 출력을 대화에서 뺀다. Ollama는 넘치는 대화를 오류 없이 잘라 내서, 엔진은 이 값으로만 그것을 안다. 적지 않으면 `doctor`가 경고한다.
 3. **`treadmill config check`와 `treadmill doctor`.** `doctor`는 서버에 모델 목록을 한 번 묻는다. 서버가 없거나 목록에 그 모델이 없으면 실패로 말한다.
 4. **`treadmill tick --max-iterations 1`.** 도는 중에는 `runs/i000001/build/build.1.stderr`에 질문마다 한 줄씩 적힌다. 끝나면 `build.1.stdout`에 대화 전체가 메시지 하나에 JSON 한 줄로 남는다.
 
 알아 둘 것이 있다.
 
 - **모델이 띄운 프로그램은 운영자의 권한으로 돈다.** `run_allow`는 샌드박스가 아니다(M6). 셸은 없다. `cargo test`는 되고 `cargo test | tail`은 안 된다. 허용한 프로그램이 할 수 있는 일은 모델도 시킬 수 있으니 `sh`, `python`, `git`처럼 무엇이든 되는 것은 넣지 않는다.
-- **작은 모델은 한 바퀴를 못 끝낼 수 있다.** 호출은 `max_turns`(기본 60), `max_tokens`, `timeout` 가운데 먼저 닿는 것에서 끝나고, 제자리를 돌면 한 번 말해 준 뒤 끝낸다. 긴 대화를 미리 줄이는 기능은 아직 없다. 컨텍스트가 차면 그 호출은 실패로 끝나고 다음 시도가 처음부터 다시 한다. 기획은 큰 모델에, 빌드는 로컬 모델에 맡기는 식으로 단계마다 실행기를 달리할 수 있다(`[phase.plan] executor = …`).
+- **작은 모델은 한 바퀴를 못 끝낼 수 있다.** 호출은 `max_turns`(기본 60), `max_tokens`, `timeout` 가운데 먼저 닿는 것에서 끝나고, 제자리를 돌면 한 번 말해 준 뒤 끝낸다. 대화가 컨텍스트를 채워 가면 엔진이 오래된 도구 출력부터 빼고(길이만 적은 표시가 남는다), 더 뺄 것이 없을 때 그 호출이 실패로 끝난다. 모델이 순서를 잃고 헤매면 `instructions = "detailed"`를 써 본다. 기획은 큰 모델에, 빌드는 로컬 모델에 맡기는 식으로 단계마다 실행기를 달리할 수 있다(`[phase.plan] executor = …`).
 - **느린 서버.** 서버가 `idle_timeout`(기본 10분) 동안 한 바이트도 보내지 않으면 그 질문을 끝내고 다시 묻는다. CPU에서 큰 컨텍스트를 읽는 모델이면 늘린다.
 - **다른 기계의 서버.** `https://`는 그대로 된다. 평문 `http://`는 이 기계의 주소만 받는다. 자기 네트워크의 다른 기계라면 `allow_plain_http = true`를 적는다. 프롬프트와 코드와 키가 그대로 지나간다는 뜻이다.
 - **키.** 키를 받는 서버는 `api_key_env = "변수 이름"`으로 적고, 엔진을 띄우는 환경에 그 변수를 둔다. 설정 파일에 키를 적지 않는다.

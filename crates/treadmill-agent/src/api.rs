@@ -35,7 +35,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use treadmill_core::{ApiConfig, ExecutorConfig, Timestamp};
+use treadmill_core::{ApiConfig, ExecutorConfig, Instructions, Timestamp};
 use treadmill_proc::{Cancel, End};
 
 use crate::chat::{ApiError, ApiErrorKind, ChatRequest, ReplyError, classify, parse_stream};
@@ -60,6 +60,19 @@ pub const SYSTEM_PROMPT: &str = "You are a software agent. You work in a directo
      check it. Paths are relative to the working directory. Answer every turn by calling a \
      function. When the task is done, or when you are sure it cannot be done, call `finish` \
      with a short summary of what you did and what is left.";
+
+/// What a model that asked for it is told on top of [`SYSTEM_PROMPT`]: the
+/// same way of working, one step to a line. Small models follow a list
+/// better than a paragraph.
+pub const DETAILED_STEPS: &str = "\n\nFollow these steps:\n\
+     1. Read the task. Use `list_dir` and `search` to find the files it is about.\n\
+     2. Read a file with `read_file` before you change it.\n\
+     3. Change one thing at a time, with `edit_file` for a part of a file and `write_file` for \
+     a new file. In `edit_file`, `old_text` must be copied exactly from the file.\n\
+     4. If a call fails, read the error and correct the call. Do not repeat a call that \
+     failed.\n\
+     5. Call exactly one function in every answer, with its arguments as one JSON object.\n\
+     6. When the task is done, call `finish`. Do not go on working after that.";
 
 /// One request to the server.
 #[derive(Clone, Copy)]
@@ -411,9 +424,13 @@ impl Executor for ApiExecutor<'_> {
             first_wait: self.first_wait,
             ..Limits::default()
         };
+        let system = match api.instructions {
+            Instructions::Short => SYSTEM_PROMPT.to_owned(),
+            Instructions::Detailed => format!("{SYSTEM_PROMPT}{DETAILED_STEPS}"),
+        };
         let opening = Opening {
             model: &api.model,
-            system: SYSTEM_PROMPT,
+            system: &system,
             prompt: request.prompt,
         };
 
@@ -426,11 +443,12 @@ impl Executor for ApiExecutor<'_> {
         // nothing below returns an error.
         let (status, end) = status_of(&session.stop, api, model.invalid.as_deref());
         model.log.line(&format!(
-            "ended as {} after {} turns, {} calls and {} questions: {}",
+            "ended as {} after {} turns, {} calls and {} questions, with room made {} times: {}",
             session.stop.name(),
             session.turns,
             session.calls,
             session.asks,
+            session.compactions,
             status.name()
         ));
         let output_bytes = write_transcript(&files.stdout, &session);

@@ -1,0 +1,19 @@
+# vLLM's OpenAI-compatible server.
+#
+# Checked against the documentation on the day below, not against a running
+# server. `treadmill doctor` asks the server for its models.
+#
+#   https://docs.vllm.ai/en/latest/features/tool_calling.html
+version = 1
+checked = "2026-12-24"
+
+[executor]
+kind = "openai-compat"
+# Where `vllm serve` listens unless it is told otherwise.
+base_url = "http://127.0.0.1:8000/v1"
+# `model` is yours to set: the name the server was started with.
+#
+# Start the server with `--enable-auto-tool-choice` and the
+# `--tool-call-parser` that fits the model: without them it refuses a
+# request that offers functions. Set `context_window` to the model's.
+idle_timeout = "10m"

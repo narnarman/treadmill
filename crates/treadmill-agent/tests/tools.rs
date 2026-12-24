@@ -737,3 +737,80 @@ fn a_file_too_large_to_hold_is_not_opened_for_reading_or_editing() {
         "x\n".repeat(501)
     );
 }
+
+#[test]
+fn a_search_in_a_working_tree_of_git_leaves_out_what_git_ignores() {
+    let bench = Bench::new();
+    let tree = bench.tree();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", bench.dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=A Person"])
+            .args(["-c", "user.email=person@example.invalid"])
+            .current_dir(&tree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for dir in ["src", "out", "target", "vendor/kept"] {
+        fs::create_dir_all(tree.join(dir)).unwrap();
+    }
+    fs::write(tree.join(".gitignore"), "out/\n*.log\n").unwrap();
+    fs::write(tree.join("src/lib.txt"), "the needle, tracked\n").unwrap();
+    fs::write(
+        tree.join("target/kept.txt"),
+        "the needle, tracked in target\n",
+    )
+    .unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "--message", "seed"]);
+    // After the commit: new and not ignored, ignored by directory, ignored
+    // by pattern, and tracked but gone.
+    fs::write(tree.join("src/new.txt"), "the needle, new\n").unwrap();
+    fs::write(tree.join("out/made.txt"), "the needle, made\n").unwrap();
+    fs::write(tree.join("src/run.log"), "the needle, logged\n").unwrap();
+    fs::write(tree.join("vendor/kept/dep.txt"), "the needle, vendored\n").unwrap();
+    fs::remove_file(tree.join("target/kept.txt")).unwrap();
+    fs::write(tree.join("target/built.txt"), "the needle, built\n").unwrap();
+
+    let found = bench.done("search", json!({"text": "needle"}));
+    assert_eq!(
+        found.lines().collect::<Vec<_>>(),
+        [
+            "src/lib.txt:1: the needle, tracked",
+            "src/new.txt:1: the needle, new",
+            // Not ignored, so it is looked at, although a walk would have
+            // passed a directory of this name by.
+            "target/built.txt:1: the needle, built",
+            "vendor/kept/dep.txt:1: the needle, vendored",
+        ]
+    );
+    // Below a directory, and for one file.
+    assert_eq!(
+        bench.done("search", json!({"text": "needle", "path": "src"})),
+        "src/lib.txt:1: the needle, tracked\nsrc/new.txt:1: the needle, new"
+    );
+    assert_eq!(
+        bench.done("search", json!({"text": "needle", "path": "out"})),
+        "nothing found"
+    );
+    // A file that is named is searched, ignored or not.
+    assert_eq!(
+        bench.done("search", json!({"text": "needle", "path": "src/run.log"})),
+        "src/run.log:1: the needle, logged"
+    );
+    // Nothing of the question to git is left in the scratch directory.
+    let left: Vec<_> = fs::read_dir(bench.dir.path().join("scratch"))
+        .unwrap()
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

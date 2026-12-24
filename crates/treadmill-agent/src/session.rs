@@ -159,6 +159,12 @@ pub struct Limits {
     /// The first wait after a failed attempt. It doubles with every
     /// further one, up to a minute.
     pub first_wait: Duration,
+    /// How full the context may get, in hundredths of
+    /// [`Limits::context_window`], before old results are taken out of the
+    /// conversation ([`compact`]). 100 or more switches that off.
+    pub compact_percent: u8,
+    /// How many of the latest results of calls are never taken out.
+    pub keep_results: usize,
 }
 
 impl Default for Limits {
@@ -174,6 +180,8 @@ impl Default for Limits {
             temperature: None,
             stream: true,
             first_wait: Duration::from_secs(2),
+            compact_percent: 70,
+            keep_results: 4,
         }
     }
 }
@@ -299,6 +307,9 @@ pub struct Session {
     pub messages: Vec<Message>,
     /// Whether the model was told once that it goes in circles.
     pub warned: bool,
+    /// How often old results were taken out of the conversation to make
+    /// room.
+    pub compactions: u32,
 }
 
 impl Session {
@@ -413,6 +424,93 @@ pub struct Opening<'a> {
     pub prompt: &'a str,
 }
 
+/// A result or an argument shorter than this is left as it is: taking it
+/// out would save less than the note that replaces it costs.
+const WORTH_REMOVING_BYTES: usize = 400;
+
+/// What stands in the place of a result that was taken out.
+fn removed_result(bytes: usize) -> String {
+    format!(
+        "[removed to make room: this result was {bytes} bytes long. Call the function again if \
+         you need it.]"
+    )
+}
+
+/// Makes a conversation shorter by taking out what the model needs least:
+/// the results of calls it made long ago, and the long texts it wrote into
+/// such calls. Returns how many bytes that saved; 0 when there was nothing
+/// left to take.
+///
+/// The results of the last `keep` calls stay, and so does everything a
+/// person or the engine said. A call keeps its name and its short
+/// arguments, and its arguments stay one JSON object, so the conversation
+/// reads to a server as it did before. What was taken out once is not
+/// looked at again, which is what makes repeated use come to an end.
+///
+/// The idea of dropping old tool output first, before anything is
+/// summarised, is common to agents that manage their own context; the
+/// code is this crate's.
+pub fn compact(messages: &mut [Message], keep: usize) -> usize {
+    let results = messages
+        .iter()
+        .filter(|message| matches!(message, Message::Tool { .. }))
+        .count();
+    let mut old = results.saturating_sub(keep);
+    let mut saved = 0;
+    // The calls an answer makes are answered right after it. An answer is
+    // old when its results are.
+    let mut index = 0;
+    while index < messages.len() && old > 0 {
+        let answered = messages[index + 1..]
+            .iter()
+            .take_while(|message| matches!(message, Message::Tool { .. }))
+            .count();
+        match &mut messages[index] {
+            Message::Assistant { tool_calls, .. } if answered > 0 && answered <= old => {
+                for call in tool_calls {
+                    saved += shorten_arguments(&mut call.arguments);
+                }
+            }
+            Message::Tool { content, .. } => {
+                old -= 1;
+                if content.len() >= WORTH_REMOVING_BYTES {
+                    let note = removed_result(content.len());
+                    saved += content.len() - note.len();
+                    *content = note;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    saved
+}
+
+/// Replaces the long texts in the arguments of a call by a note of their
+/// length. Arguments that are not a JSON object are left alone: the model
+/// was told about them when it wrote them.
+fn shorten_arguments(arguments: &mut String) -> usize {
+    let Ok(mut parsed) = parse_arguments(arguments) else {
+        return 0;
+    };
+    let mut changed = false;
+    for value in parsed.values_mut() {
+        if let Value::String(text) = value
+            && text.len() >= WORTH_REMOVING_BYTES
+        {
+            *text = format!("[removed to make room: {} bytes]", text.len());
+            changed = true;
+        }
+    }
+    if !changed {
+        return 0;
+    }
+    let shorter = Value::Object(parsed).to_string();
+    let saved = arguments.len().saturating_sub(shorter.len());
+    *arguments = shorter;
+    saved
+}
+
 /// Runs one session: the model is asked until one of the ways out is
 /// taken. See the module documentation.
 #[must_use]
@@ -443,14 +541,21 @@ pub fn run(
         usage: None,
         messages: Vec::new(),
         warned: false,
+        compactions: 0,
     };
     let mut watch = Watch::default();
     let mut failures = 0_u32;
     let threshold = usize::try_from(limits.repeat_threshold).unwrap_or(usize::MAX);
 
+    let mut make_room = false;
+
     let stop = 'session: loop {
         if cancel.is_cancelled() {
             break Stop::Cancelled;
+        }
+        if std::mem::take(&mut make_room) && compact(&mut request.messages, limits.keep_results) > 0
+        {
+            session.compactions = session.compactions.saturating_add(1);
         }
         if session.turns >= limits.max_turns {
             break Stop::TurnLimit;
@@ -471,7 +576,15 @@ pub fn run(
             Asked::Reply(reply) => reply,
             Asked::Cancelled => break Stop::Cancelled,
             Asked::Refused(error) if error.kind == ApiErrorKind::ContextOverflow => {
-                break Stop::ContextFull;
+                // The server will not take the conversation as it is. If
+                // something can be taken out, it is asked again; that
+                // counts as a failed attempt, so it cannot go on for ever.
+                failures = failures.saturating_add(1);
+                if failures > limits.max_failures || compact(&mut request.messages, 1) == 0 {
+                    break Stop::ContextFull;
+                }
+                session.compactions = session.compactions.saturating_add(1);
+                continue;
             }
             Asked::Refused(error) if !error.kind.is_transient() => break Stop::Refused(error),
             failed => {
@@ -517,12 +630,29 @@ pub fn run(
         failures = 0;
         session.turns = session.turns.saturating_add(1);
         add(&mut session.usage, reply.usage);
-        request.messages.push(reply.to_message());
-        if let (Some(window), Some(usage)) = (limits.context_window, reply.usage)
-            && usage.prompt >= window
-        {
-            break Stop::ContextFull;
+        if let (Some(window), Some(usage)) = (limits.context_window, reply.usage) {
+            if usage.prompt >= window {
+                // The server cut the conversation to fit, so this answer
+                // was given without all of it. It is thrown away. With
+                // room made, the model is asked again; the turn stays
+                // counted, so this cannot go on for ever either.
+                if compact(&mut request.messages, 1) == 0 {
+                    request.messages.push(reply.to_message());
+                    break Stop::ContextFull;
+                }
+                session.compactions = session.compactions.saturating_add(1);
+                continue;
+            }
+            let full = usage.prompt.saturating_add(usage.completion);
+            let line = window.saturating_mul(u64::from(limits.compact_percent)) / 100;
+            if limits.compact_percent < 100 && full >= line {
+                // Getting full. Room is made before the next question;
+                // the calls of this answer are carried out first, and
+                // their results are the latest ones, which stay.
+                make_room = true;
+            }
         }
+        request.messages.push(reply.to_message());
 
         if reply.tool_calls.is_empty() {
             watch.note(Step {
