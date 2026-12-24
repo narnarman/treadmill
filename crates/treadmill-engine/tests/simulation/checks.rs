@@ -6,7 +6,11 @@
 //! (docs/plan/09-testing.md), not from the state machine, and the two have
 //! to agree on every record of every simulated run.
 
-use treadmill_core::{CampaignState, CampaignStatus, Event, IterationOutcome, Phase};
+use std::collections::BTreeMap;
+
+use treadmill_core::{
+    CampaignState, CampaignStatus, Event, FailureKind, IterationOutcome, Phase, PhaseOutcome,
+};
 
 /// Follows the records of one campaign and panics on the first that breaks
 /// a rule.
@@ -34,6 +38,16 @@ pub(crate) struct Checker {
     /// iteration, and the forge is not on record with another answer than
     /// that it did.
     merge_asked: bool,
+    /// After how many failed iterations an item is set aside. Zero when
+    /// none ever is.
+    item_max_attempts: u32,
+    /// How often the iterations that planned an item failed since it was
+    /// last merged or released.
+    item_failures: BTreeMap<String, u32>,
+    /// The item of the plan the open iteration accepted.
+    planned: Option<String>,
+    /// Why the first phase of the open iteration that failed did.
+    first_failure: Option<FailureKind>,
 }
 
 fn index(phase: Phase) -> usize {
@@ -44,9 +58,13 @@ fn index(phase: Phase) -> usize {
 }
 
 impl Checker {
-    pub(crate) fn new(breaker_threshold: u32) -> Self {
+    pub(crate) fn new(breaker_threshold: u32, item_max_attempts: u32) -> Self {
         Self {
             breaker_threshold,
+            item_max_attempts,
+            item_failures: BTreeMap::new(),
+            planned: None,
+            first_failure: None,
             open_iteration: None,
             open_phase: None,
             settled: [false; 4],
@@ -214,11 +232,18 @@ impl Checker {
                 assert!(in_open_iteration(iter) && self.open_phase == Some(*phase));
                 self.suspensions += 1;
             }
-            Event::PhaseFinished { iter, phase, .. } => {
+            Event::PhaseFinished {
+                iter,
+                phase,
+                outcome,
+            } => {
                 assert!(
                     in_open_iteration(iter),
                     "{phase} ends outside its iteration"
                 );
+                if let PhaseOutcome::Failed { reason, .. } = outcome {
+                    self.first_failure.get_or_insert(*reason);
+                }
                 assert_eq!(
                     self.open_phase,
                     Some(*phase),
@@ -247,6 +272,20 @@ impl Checker {
                     key.starts_with(phase) && key[phase.len()..].starts_with('.'),
                     "the step {key} is recorded in the {phase} phase"
                 );
+                // I19: no plan is accepted for an item that is set aside.
+                if let (Event::StepDone { result, .. }, "plan.accept") = (event, key.as_str()) {
+                    let item = result["item"].as_str().unwrap_or_default().to_owned();
+                    let failures = self.item_failures.get(&item).copied().unwrap_or(0);
+                    assert!(
+                        self.item_max_attempts == 0 || failures < self.item_max_attempts,
+                        "I19: iteration {iter} plans {item}, which failed {failures} times and \
+                         was not released"
+                    );
+                    self.planned = Some(item);
+                }
+            }
+            Event::ItemReleased { item } => {
+                self.item_failures.remove(item);
             }
             Event::ChangeDisposed { iter, .. } => {
                 assert!(in_open_iteration(iter) && self.open_phase == Some(Phase::Feedback));
@@ -260,6 +299,28 @@ impl Checker {
                 self.open_iteration = None;
                 self.last_iteration = *iter;
                 self.outcomes.push(*outcome);
+                // What an iteration says about its item: merged, the item
+                // starts again; left to a person, nothing; failed, one
+                // more, unless the failure was the engine's or the
+                // executor's own.
+                let excused = matches!(
+                    self.first_failure.take(),
+                    Some(
+                        FailureKind::ExecutorError
+                            | FailureKind::ResumeLimit
+                            | FailureKind::Internal
+                    )
+                );
+                if let Some(item) = self.planned.take() {
+                    match outcome {
+                        IterationOutcome::Merged => {
+                            self.item_failures.remove(&item);
+                        }
+                        IterationOutcome::Escalated => {}
+                        _ if excused => {}
+                        _ => *self.item_failures.entry(item).or_insert(0) += 1,
+                    }
+                }
             }
             _ => {}
         }

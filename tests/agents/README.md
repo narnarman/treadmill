@@ -33,7 +33,7 @@
 ## 엔진이 에이전트에게 주는 것
 
 - 작업 디렉터리: 그 이터레이션의 워크트리.
-- 표준 입력: 프롬프트(실행기의 `prompt_via`가 `stdin`일 때). 가짜 에이전트는 읽고 버린다.
+- 표준 입력: 프롬프트(실행기의 `prompt_via`가 `stdin`일 때). 가짜 에이전트는 엔진이 고르라고 알려 준 백로그 항목만 거기서 읽는다.
 - 환경 변수: `TREADMILL_PHASE`(`plan`, `build`, `feedback`), `TREADMILL_ITERATION`, `TREADMILL_ATTEMPT`, `TREADMILL_EXECUTOR`. 그 밖에는 `PATH`, `HOME` 같은 기본 변수와 설정의 `env_allow`에 적은 이름만 넘어간다.
 
 ## 가정하는 프로젝트

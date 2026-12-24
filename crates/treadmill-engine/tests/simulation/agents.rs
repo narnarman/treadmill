@@ -24,6 +24,15 @@ pub(crate) enum Act {
     PlanFixedOnSecondTry,
     /// No plan can ever be read.
     PlanHopeless,
+    /// The first plan takes an item whatever the engine said may be
+    /// planned; the second listens.
+    PlanHeedsOrderOnSecondTry,
+    /// Every plan takes the first open item, whatever the engine said.
+    PlanHeedsNoOrder,
+    /// Every plan takes the first open item, and marks every other open
+    /// item as dropped in its working tree, as if that made the first one
+    /// the next.
+    PlanClearsTheWay,
     /// The planner writes code as well.
     PlanTouchesCode,
     /// The plan promises a file nobody writes.
@@ -169,10 +178,13 @@ impl Act {
 
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 43] = [
+    pub(crate) const ORDINARY: [Self; 46] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
+        Self::PlanHeedsOrderOnSecondTry,
+        Self::PlanHeedsNoOrder,
+        Self::PlanClearsTheWay,
         Self::PlanTouchesCode,
         Self::PlanWantsTheImpossible,
         Self::BuildNothing,
@@ -290,22 +302,55 @@ fn plan(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, 
         return Ok(AgentStatus::Completed);
     }
 
-    // The first item of the backlog that is still open, or a new one.
+    // What the engine says may be planned, taken at its word: the first
+    // item it names, or a new one when it names none. A planner that does
+    // not listen takes the first open item it sees instead.
     let backlog = format!("{}/", names::BACKLOG_DIR);
-    let open = files
+    let items: Vec<BacklogItem> = files
         .iter()
         .filter(|(path, _)| path.starts_with(&backlog) && path.ends_with(".md"))
-        .find_map(|(_, blob)| {
+        .filter_map(|(_, blob)| {
             let text = String::from_utf8_lossy(&blob.bytes);
-            let (item, _) = BacklogItem::parse(&text).ok()?;
-            item.status.is_selectable().then_some(item.id)
-        });
-    let id = match open {
-        Some(id) => id,
+            BacklogItem::parse(&text).ok().map(|(item, _)| item)
+        })
+        .collect();
+    let deaf = matches!(act, Act::PlanHeedsNoOrder | Act::PlanClearsTheWay)
+        || (act == Act::PlanHeedsOrderOnSecondTry && request.attempt == 1);
+    if act == Act::PlanClearsTheWay {
+        let mut first = true;
+        for (path, blob) in files.iter().filter(|(path, _)| path.starts_with(&backlog)) {
+            let text = String::from_utf8_lossy(&blob.bytes);
+            if !text.contains("status = \"open\"") {
+                continue;
+            }
+            if !std::mem::take(&mut first) {
+                write(
+                    path,
+                    &text.replace("status = \"open\"", "status = \"dropped\""),
+                )?;
+            }
+        }
+    }
+    let chosen = if deaf {
+        items
+            .iter()
+            .find(|item| item.status.is_selectable())
+            .map(|item| item.id.clone())
+    } else {
+        offered(request.prompt)
+    };
+    let (id, kind) = match chosen {
+        Some(id) => {
+            let kind = items
+                .iter()
+                .find(|item| item.id == id)
+                .map_or("feature", |item| item.kind.as_str());
+            (id, kind)
+        }
         None => {
             let id = format!("task-{iter:06}");
             write(&format!("{backlog}{id}.md"), &item_text(&id, iter))?;
-            id
+            (id, "feature")
         }
     };
 
@@ -319,7 +364,7 @@ fn plan(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, 
     let plan = json!({
         "item": id,
         "title": format!("Do the work of {id}"),
-        "kind": "feature",
+        "kind": kind,
         "rationale": format!("The backlog asks for {id}."),
         "acceptance": acceptance,
         "scope": [work_file(&id)],
@@ -330,6 +375,14 @@ fn plan(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, 
         write("src/sneaked-in.txt", "written while planning\n")?;
     }
     Ok(AgentStatus::Completed)
+}
+
+/// The first item the plan prompt offers, if it offers any.
+fn offered(prompt: &str) -> Option<String> {
+    let (_, list) = prompt.split_once("You may plan one of these items, and no other:")?;
+    let line = list.lines().find(|line| !line.trim().is_empty())?;
+    let (id, _) = line.strip_prefix("- `")?.split_once('`')?;
+    Some(id.to_owned())
 }
 
 /// The item the accepted plan in the working tree is about.

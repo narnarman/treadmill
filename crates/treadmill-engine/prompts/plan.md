@@ -8,9 +8,13 @@ questions. Decide, write the files named below, and stop.
 # Your task: plan iteration {{iteration}}
 
 Choose ONE small piece of work that moves the mission forward and that can be
-built and verified within a single iteration. Prefer an item with status
-`open` from the backlog in `{{backlog_dir}}/`. If no open item fits, write a
-new item file there first and plan that one.
+built and verified within a single iteration. Which items of the backlog in
+`{{backlog_dir}}/` you may choose is decided for you:
+
+{{candidates}}
+
+The engine checks the choice against the backlog as the base branch has it.
+Changing, moving or deleting other items does not change what may be chosen.
 
 Do not write the code now. In this phase you may only create or change files
 under `{{iteration_dir}}/` and `{{backlog_dir}}/`. Anything else is refused.
@@ -70,6 +74,7 @@ lines and goes on with free text:
 
     What is wanted and why.
 
-The item you plan must exist and have the status `open` or `in_progress`.
+The item you plan must exist and have the status `open` or `in_progress`,
+and the `kind` of the plan must be the `kind` of the item.
 
 {{problems}}

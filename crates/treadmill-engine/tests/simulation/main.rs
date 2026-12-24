@@ -166,13 +166,45 @@ impl Run {
     }
 
     fn build(config: &str, script: impl Fn(u64) -> Act + 'static, keep_events: bool) -> Self {
+        Self::from_files(&seed(config), config, script, keep_events)
+    }
+
+    /// A campaign whose backlog holds these items beside the one every
+    /// campaign starts with. An item is its identifier, its kind, and the
+    /// other lines of its head.
+    fn with_backlog(
+        config: &str,
+        items: &[(&str, &str, &str)],
+        script: impl Fn(u64) -> Act + 'static,
+    ) -> Self {
+        let mut files = seed(config);
+        for (id, kind, head) in items {
+            put(
+                &mut files,
+                &format!(".treadmill/backlog/{id}.md"),
+                format!(
+                    "+++\nid = \"{id}\"\ntitle = \"The work of {id}\"\nkind = \"{kind}\"\n\
+                     status = \"open\"\n{head}+++\n\nDo the work of {id}.\n"
+                ),
+            );
+        }
+        Self::from_files(&files, config, script, true)
+    }
+
+    fn from_files(
+        files: &Files,
+        config: &str,
+        script: impl Fn(u64) -> Act + 'static,
+        keep_events: bool,
+    ) -> Self {
         let parsed = Config::from_toml_str(config).unwrap();
-        let sim = Sim::new(&seed(config), &parsed, script);
+        let sim = Sim::new(files, &parsed, script);
         let ledger = SimLedger::new(
             sim.faults.clone(),
             sim.journal.clone(),
             sim.signals.clone(),
             parsed.policy.breaker_threshold,
+            parsed.selection.item_max_attempts,
             keep_events,
         );
         Self {
@@ -442,6 +474,23 @@ impl Run {
         let now = self.sim.now();
         self.ledger.operator(now, &Event::CampaignResumed {});
         self.sim.inner.borrow_mut().stop = None;
+    }
+
+    /// A person lets an item that was set aside be planned again.
+    fn release(&mut self, item: &str) {
+        let now = self.sim.now();
+        self.ledger.operator(
+            now,
+            &Event::ItemReleased {
+                item: item.to_owned(),
+            },
+        );
+    }
+
+    /// The item of the plan an iteration accepted, if it accepted one.
+    fn planned(&self, iter: u64) -> Option<String> {
+        let accepted = self.step_result(iter, "plan.accept")?;
+        accepted["item"].as_str().map(str::to_owned)
     }
 
     fn outcomes(&self) -> &[IterationOutcome] {
@@ -2188,6 +2237,12 @@ fn dying_again_and_again(config: &str) {
         let iterations = 12;
         let mut reference = Run::new(config, drawn(seed));
         assert_eq!(reference.drive(iterations), End::Finished, "seed {seed}");
+        // Whether the stop signal is still on at the end is the person's
+        // doing and not the engine's: a person who asked for rest in the
+        // last iteration takes the signal off when they see the campaign
+        // rest, and an engine that died there rests where one that lived
+        // had nothing left to start. Both pictures are taken with it off.
+        reference.sim.person_lets_it_go_on();
         let picture = reference.picture();
 
         let mut dice = Dice::new(seed + 1_000);
@@ -2206,6 +2261,7 @@ fn dying_again_and_again(config: &str) {
         }
         assert!(deaths > 20, "seed {seed}: only {deaths} deaths");
         run.assert_tidy();
+        run.sim.person_lets_it_go_on();
         let after = run.picture();
         assert!(
             after == picture,
@@ -2376,6 +2432,201 @@ fn ticks_with_a_time_limit_get_through_an_iteration_in_pieces() {
     for iter in 1..=3 {
         assert_eq!(run.calls(iter, Phase::Build), 1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Which work is taken up
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_item_that_keeps_failing_is_set_aside_until_a_person_releases_it() {
+    let config = config("breaker_threshold = 0", "");
+    let mut run = Run::new(&config, |iter| {
+        if iter <= 2 {
+            Act::BuildNothing
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(4), End::Finished);
+    // Twice the only item of the backlog is planned, and twice nothing
+    // comes of it.
+    assert_eq!(run.planned(1).as_deref(), Some("first"));
+    assert_eq!(run.planned(2).as_deref(), Some("first"));
+    assert_eq!(run.ledger.state().work.failures_of("first"), 2);
+    // After that the campaign goes on with other work, and the item stays
+    // where it is: open, and not taken up.
+    for iter in 3..=4 {
+        assert_eq!(run.outcomes()[iter - 1], IterationOutcome::Merged);
+        assert_ne!(run.planned(iter as u64).as_deref(), Some("first"));
+    }
+    assert_eq!(run.ledger.state().work.failures_of("first"), 2);
+
+    // Released, it is the next thing to be done, and done it is forgotten.
+    run.release("first");
+    assert_eq!(run.drive(5), End::Finished);
+    assert_eq!(run.planned(5).as_deref(), Some("first"));
+    assert_eq!(run.outcomes()[4], IterationOutcome::Merged);
+    assert_eq!(run.ledger.state().work.failures_of("first"), 0);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_failure_of_the_planner_is_not_held_against_any_item() {
+    let config = config("breaker_threshold = 0", "");
+    let mut run = Run::new(&config, |iter| {
+        if iter <= 3 {
+            Act::PlanHopeless
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(3), End::Finished);
+    assert!(run.ledger.state().work.is_empty());
+    assert_eq!(run.drive(4), End::Finished);
+    assert_eq!(run.planned(4).as_deref(), Some("first"));
+    assert_eq!(run.outcomes()[3], IterationOutcome::Merged);
+}
+
+#[test]
+fn a_planner_that_takes_work_out_of_turn_is_told_which_work_it_may_take() {
+    let config = config("breaker_threshold = 0", "");
+    let urgent = [("urgent", "bug", "source = \"regression\"\n")];
+    let mut run = Run::with_backlog(&config, &urgent, |iter| {
+        if iter == 1 {
+            Act::PlanHeedsOrderOnSecondTry
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(2), End::Finished);
+    // The planner took the item a person asked for. A defect goes first,
+    // and the second plan is about that.
+    assert_eq!(run.calls(1, Phase::Plan), 2);
+    assert_eq!(run.planned(1).as_deref(), Some("urgent"));
+    assert_eq!(run.planned(2).as_deref(), Some("first"));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 2]);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_planner_that_never_heeds_the_order_gets_no_plan_accepted() {
+    let config = config("breaker_threshold = 0", "");
+    let urgent = [("urgent", "bug", "source = \"regression\"\n")];
+    let mut run = Run::with_backlog(&config, &urgent, |iter| {
+        if iter == 1 {
+            Act::PlanHeedsNoOrder
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(2), End::Finished);
+    assert_eq!(run.planned(1), None);
+    assert!(run.failure(1, Phase::Plan).is_some());
+    assert_ne!(run.outcomes()[0], IterationOutcome::Merged);
+    // Nothing was built, so nothing is held against either item.
+    assert_eq!(run.ledger.state().work.failures_of("first"), 0);
+    assert_eq!(run.ledger.state().work.failures_of("urgent"), 0);
+    assert_eq!(run.planned(2).as_deref(), Some("urgent"));
+    run.assert_tidy();
+}
+
+#[test]
+fn nothing_a_planner_does_to_the_backlog_changes_whose_turn_it_is() {
+    let config = config("breaker_threshold = 0", "");
+    let urgent = [("urgent", "bug", "source = \"regression\"\n")];
+    let mut run = Run::with_backlog(&config, &urgent, |iter| {
+        if iter == 1 {
+            Act::PlanClearsTheWay
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(2), End::Finished);
+    // In the planner's tree the defect is dropped and the other item is
+    // the only one. The base branch says otherwise, and that is what
+    // counts.
+    assert_eq!(run.planned(1), None);
+    assert_eq!(
+        run.failure(1, Phase::Plan),
+        Some(FailureKind::InvalidOutput)
+    );
+    assert_eq!(run.planned(2).as_deref(), Some("urgent"));
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    run.assert_tidy();
+}
+
+#[test]
+fn a_new_item_is_not_planned_while_the_backlog_has_work() {
+    // The planner of the first iteration listens to nothing, and with one
+    // item in the backlog that is the item it may take. What this test is
+    // about is the other planner: it writes a new item only when it is
+    // told that nothing can be planned.
+    let config = config("breaker_threshold = 0", "");
+    let more = [("second", "feature", "")];
+    let mut run = Run::with_backlog(&config, &more, |_| Act::Good);
+    assert_eq!(run.drive(3), End::Finished);
+    assert_eq!(run.planned(1).as_deref(), Some("first"));
+    assert_eq!(run.planned(2).as_deref(), Some("second"));
+    assert_eq!(run.planned(3).as_deref(), Some("task-000003"));
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
+}
+
+#[test]
+fn work_of_one_kind_stands_back_after_three_merges_in_a_row() {
+    let config = config("breaker_threshold = 0", "");
+    let docs = [
+        ("docs-a", "docs", "priority = 1\n"),
+        ("docs-b", "docs", "priority = 1\n"),
+        ("docs-c", "docs", "priority = 1\n"),
+        ("docs-d", "docs", "priority = 1\n"),
+    ];
+    let mut run = Run::with_backlog(&config, &docs, |_| Act::Good);
+    assert_eq!(run.drive(5), End::Finished);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 5]);
+    let planned: Vec<_> = (1..=5).map(|iter| run.planned(iter).unwrap()).collect();
+    // The fourth would be more of the same by priority. It is the feature,
+    // and after it the manuals have their turn again.
+    assert_eq!(planned, ["docs-a", "docs-b", "docs-c", "first", "docs-d"]);
+    run.assert_tidy();
+}
+
+#[test]
+fn the_limits_on_the_choice_of_work_can_be_switched_off() {
+    let config = config(
+        "breaker_threshold = 0\nitem_max_attempts = 0\nkind_max_streak = 0",
+        "",
+    );
+    let docs = [
+        ("docs-a", "docs", "priority = 1\n"),
+        ("docs-b", "docs", "priority = 1\n"),
+        ("docs-c", "docs", "priority = 1\n"),
+        ("docs-d", "docs", "priority = 1\n"),
+    ];
+    let mut run = Run::with_backlog(&config, &docs, |iter| {
+        if iter >= 5 {
+            Act::BuildNothing
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(8), End::Finished);
+    let planned: Vec<_> = (1..=8).map(|iter| run.planned(iter).unwrap()).collect();
+    assert_eq!(
+        planned,
+        [
+            "docs-a", "docs-b", "docs-c", "docs-d", "first", "first", "first", "first"
+        ]
+    );
+}
+
+#[test]
+fn dying_anywhere_while_a_planner_is_told_its_turn_changes_nothing() {
+    die_everywhere_in(
+        &config("breaker_threshold = 0", ""),
+        Act::PlanHeedsOrderOnSecondTry,
+        &End::Finished,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3274,7 +3525,7 @@ fn dying_again_and_again_changes_nothing_in_a_campaign_that_is_steered() {
 #[test]
 fn scripts_drawn_at_random_keep_every_rule_in_a_campaign_that_is_steered() {
     let mut rested = 0;
-    for seed in 0..40 {
+    for seed in 0..50 {
         let mut run = Run::new(&steered(), drawn(seed));
         assert_eq!(
             run.drive(25),

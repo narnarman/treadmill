@@ -7,12 +7,18 @@
 //!                 what is wrong with it goes into the next call
 //! plan.accept     the plan as accepted, kept in the ledger
 //! ```
+//!
+//! Which item a plan may be about is not the planner's choice alone: see
+//! [`treadmill_core::Candidates`]. The order is worked out from the
+//! backlog as the base branch has it and from the ledger, told to the
+//! planner before it starts, and checked on what it wrote.
 
 use serde_json::json;
 use treadmill_core::{
-    BacklogItem, FailureKind, MAX_ITEM_BYTES, MAX_PLAN_BYTES, Phase, PhaseOutcome, Plan,
-    is_item_file,
+    BacklogItem, Candidates, FailureKind, MAX_ITEM_BYTES, MAX_PLAN_BYTES, PLAN_ACCEPT_STEP,
+    PathChange, Phase, PhaseOutcome, Plan, is_item_file,
 };
+use treadmill_git::Oid;
 
 use super::{Accepted, MAX_DOC_BYTES};
 use crate::names::{self, BACKLOG_DIR};
@@ -30,7 +36,7 @@ impl Run<'_> {
             let base = workspace.ensure_tree(iter, &start)?;
             Ok(json!({"base": base.as_str()}))
         })?;
-        if self.done("plan.accept").is_some() {
+        if self.done(PLAN_ACCEPT_STEP).is_some() {
             return Ok(PhaseOutcome::Passed);
         }
 
@@ -53,6 +59,7 @@ impl Run<'_> {
 
             let mut values = self.values(iter, attempt)?;
             values.history = self.history(iter);
+            values.candidates = self.candidates(iter, &self.base()?)?.0.describe();
             values.problems = section(
                 "What was wrong with the previous attempt",
                 &if problems.is_empty() {
@@ -88,7 +95,7 @@ impl Run<'_> {
     }
 
     fn accept(&mut self, iter: u64, accepted: &Accepted) -> Result<PhaseOutcome, Flow> {
-        self.step(iter, "plan.accept", json!({}), |_| {
+        self.step(iter, PLAN_ACCEPT_STEP, json!({}), |_| {
             Ok(json!({
                 "item": accepted.plan.item,
                 "title": accepted.plan.title,
@@ -98,6 +105,66 @@ impl Run<'_> {
             }))
         })?;
         Ok(PhaseOutcome::Passed)
+    }
+
+    /// What this iteration may take up, and the identifiers of the items
+    /// the base branch has, whatever their state.
+    ///
+    /// The backlog is read as the commit `base` has it. A file of the
+    /// working tree stands for the one in that commit as long as the two
+    /// do not differ; the others are read from the commit. What the
+    /// planner added, changed or removed therefore counts for nothing
+    /// here.
+    fn candidates(&self, iter: u64, base: &Oid) -> Result<(Candidates, Vec<String>), Flow> {
+        let workspace = self.world.workspace;
+        let prefix = format!("{BACKLOG_DIR}/");
+        let name_of = |path: &str| {
+            path.strip_prefix(&prefix)
+                .filter(|name| !name.contains('/'))
+                .map(str::to_owned)
+        };
+        let tree = workspace.snapshot(iter)?;
+        let mut touched = Vec::new();
+        let mut added = Vec::new();
+        for changed in workspace.diff(base, &tree)? {
+            let Some(name) = name_of(&changed.path) else {
+                continue;
+            };
+            match changed.change {
+                PathChange::Added => added.push(name),
+                PathChange::Modified | PathChange::Deleted => touched.push(name),
+            }
+        }
+
+        let mut items = Vec::new();
+        let mut take = |bytes: Option<Vec<u8>>| {
+            let text = bytes
+                .filter(|bytes| bytes.len() <= MAX_ITEM_BYTES)
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            // A file that is no valid item is nothing that can be chosen,
+            // and nothing that stands in the way of what can.
+            let Some(text) = text else {
+                return;
+            };
+            if let Ok((item, _)) = BacklogItem::parse(&text) {
+                items.push(item);
+            }
+        };
+        for name in workspace.list(iter, BACKLOG_DIR)? {
+            if !name.ends_with(".md") || added.contains(&name) || touched.contains(&name) {
+                continue;
+            }
+            take(workspace.read(iter, &format!("{prefix}{name}"), MAX_ITEM_BYTES)?);
+        }
+        for name in touched.iter().filter(|name| name.ends_with(".md")) {
+            take(workspace.file_at(base, &format!("{prefix}{name}"))?);
+        }
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let on_base = items.iter().map(|item| item.id.clone()).collect();
+        let candidates =
+            Candidates::of(&items, &self.state().work, &self.loaded()?.config.selection);
+        Ok((candidates, on_base))
     }
 
     /// Reads what the planner left in the working tree and checks all of
@@ -165,6 +232,23 @@ impl Run<'_> {
                     Err(wrong) => {
                         problems.extend(wrong.iter().map(|problem| format!("{path}: {problem}")));
                     }
+                }
+            }
+            // The plan and its item are one piece of work, and of one
+            // kind: the limit on kinds counts what the plan says.
+            if let [(name, item)] = found.as_slice() {
+                if item.kind != plan.kind {
+                    problems.push(format!(
+                        "{plan_path} says the work is of the kind {:?}, and \
+                         {BACKLOG_DIR}/{name} says {:?}; make them agree",
+                        plan.kind.as_str(),
+                        item.kind.as_str()
+                    ));
+                }
+                if item.status.is_selectable() {
+                    let (candidates, on_base) = self.candidates(iter, &self.base()?)?;
+                    let refused = candidates.refuse(id, on_base.contains(id), item.kind);
+                    problems.extend(refused);
                 }
             }
             match found.as_slice() {

@@ -188,6 +188,7 @@ impl SimLedger {
         view: Rc<JournalView>,
         signals: Rc<Signals>,
         breaker_threshold: u32,
+        item_max_attempts: u32,
         keep_events: bool,
     ) -> Self {
         let mut ledger = Self {
@@ -195,7 +196,7 @@ impl SimLedger {
             view,
             signals,
             state: CampaignState::new(),
-            checker: Checker::new(breaker_threshold),
+            checker: Checker::new(breaker_threshold, item_max_attempts),
             events: keep_events.then(Vec::new),
             times: Vec::new(),
             recorded: 0,
