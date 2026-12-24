@@ -162,6 +162,14 @@ pub struct CurlOptions {
     pub timeout: Duration,
     /// Largest answer that is accepted, in bytes.
     pub max_response_bytes: u64,
+    /// Longest time without a byte from the server before the request is
+    /// given up. `None` leaves only `timeout`. For answers that arrive as a
+    /// stream over minutes.
+    pub stall: Option<Duration>,
+    /// Whether plain `http` is accepted for a server on another machine.
+    /// A forge never is asked that way; a model server on one's own network
+    /// can be.
+    pub plain_http: bool,
 }
 
 /// Variables that say how this machine reaches the network.
@@ -191,6 +199,8 @@ impl CurlOptions {
             connect_timeout: Duration::from_secs(20),
             timeout: Duration::from_secs(60),
             max_response_bytes: 8 * 1024 * 1024,
+            stall: None,
+            plain_http: false,
         }
     }
 }
@@ -265,13 +275,20 @@ fn invalid(what: impl Into<String>) -> ForgeError {
 /// Everything in it comes from a value: nothing here can add an option of
 /// its own, because a value with a control character is refused and the two
 /// characters that end or bend a quoted parameter are escaped.
-fn configuration(request: &Request, body_file: Option<&Path>) -> Result<String, ForgeError> {
+fn configuration(
+    request: &Request,
+    body_file: Option<&Path>,
+    plain_http: bool,
+) -> Result<String, ForgeError> {
     let plain = |text: &str| !text.chars().any(char::is_control);
     let url = &request.url;
-    if !(url.starts_with("https://") || is_loopback_http(url)) {
+    let allowed = url.starts_with("https://")
+        || is_loopback_http(url)
+        || (plain_http && url.starts_with("http://") && !url.contains('@'));
+    if !allowed {
         return Err(invalid(
-            "a request to a forge goes over https; plain http is accepted for this machine \
-             itself only",
+            "a request goes over https; plain http is accepted for this machine itself, and \
+             for another one only where the configuration allows it",
         ));
     }
     if !plain(url) || url.chars().any(char::is_whitespace) {
@@ -398,7 +415,7 @@ impl CurlTransport {
                 Some(files.body.as_path())
             }
         };
-        let input = Input::new(configuration(request, body_file)?);
+        let input = Input::new(configuration(request, body_file, options.plain_http)?);
 
         let scheme = if request.url.starts_with("https://") {
             "=https"
@@ -430,9 +447,18 @@ impl CurlTransport {
             "--write-out".into(),
             "%{http_code}".into(),
         ];
-        if scheme == "=http" {
-            // A stand-in server on this machine is not behind the proxy.
+        if is_loopback_http(&request.url) {
+            // A server on this machine is not behind the proxy.
             args.extend(["--noproxy".into(), "*".into()]);
+        }
+        if let Some(stall) = options.stall {
+            // Fewer than one byte a second for this long ends the request.
+            args.extend([
+                "--speed-limit".into(),
+                "1".into(),
+                "--speed-time".into(),
+                seconds(stall).into(),
+            ]);
         }
 
         let mut inherit: Vec<OsString> = vec!["PATH".into(), "HOME".into()];
@@ -598,7 +624,7 @@ mod tests {
         assert!(printed.contains("<hidden>"), "{printed}");
         // The text curl reads has it, in one header line, and what is
         // made of that text for the child does not show it either.
-        let text = configuration(&request, None).unwrap();
+        let text = configuration(&request, None, false).unwrap();
         assert_eq!(
             text,
             format!(
@@ -617,7 +643,7 @@ mod tests {
             "http://localhost/x",
             "http://[::1]:9/x",
         ] {
-            assert!(configuration(&get(url), None).is_ok(), "{url}");
+            assert!(configuration(&get(url), None, false).is_ok(), "{url}");
         }
         for url in [
             "http://api.forge.example/x",
@@ -638,30 +664,46 @@ mod tests {
             "forge.example/x",
             "",
         ] {
-            let error = configuration(&get(url), None).unwrap_err();
+            let error = configuration(&get(url), None, false).unwrap_err();
             assert!(matches!(error, ForgeError::InvalidRequest(_)), "{url}");
+        }
+    }
+
+    #[test]
+    fn plain_http_to_another_machine_is_sent_only_where_it_is_allowed() {
+        let far = "http://192.168.0.7:11434/v1/chat/completions";
+        assert!(configuration(&get(far), None, false).is_err());
+        assert!(configuration(&get(far), None, true).is_ok());
+        // Allowed or not, an address with a user in it is not read, and
+        // nothing but http and https is spoken.
+        for url in [
+            "http://someone@192.168.0.7/x",
+            "file:///etc/passwd",
+            "ftp://a.example/x",
+        ] {
+            assert!(configuration(&get(url), None, true).is_err(), "{url}");
         }
     }
 
     #[test]
     fn a_value_cannot_add_a_line_of_its_own() {
         let with_break = "https://forge.example/x\nheader = \"X: 1\"";
-        assert!(configuration(&get(with_break), None).is_err());
-        assert!(configuration(&get("https://forge.example/a b"), None).is_err());
+        assert!(configuration(&get(with_break), None, false).is_err());
+        assert!(configuration(&get("https://forge.example/a b"), None, false).is_err());
 
         let mut request = get("https://forge.example/x");
         request.headers = vec![("X-Note".to_owned(), "line\r\nX-Other: 1".to_owned())];
-        assert!(configuration(&request, None).is_err());
+        assert!(configuration(&request, None, false).is_err());
         request.headers = vec![("X Note".to_owned(), "1".to_owned())];
-        assert!(configuration(&request, None).is_err());
+        assert!(configuration(&request, None, false).is_err());
         request.headers = vec![("X-Note:".to_owned(), "1".to_owned())];
-        assert!(configuration(&request, None).is_err());
+        assert!(configuration(&request, None, false).is_err());
 
         let mut request = get("https://forge.example/x");
         request.authorization = Some(Secret::new("Bearer a\nurl = \"https://other.example\""));
-        assert!(configuration(&request, None).is_err());
+        assert!(configuration(&request, None, false).is_err());
         request.authorization = Some(Secret::new(""));
-        assert!(configuration(&request, None).is_err());
+        assert!(configuration(&request, None, false).is_err());
     }
 
     #[test]
@@ -675,7 +717,7 @@ mod tests {
     fn a_request_too_long_to_hand_over_is_refused() {
         let mut request = get("https://forge.example/x");
         request.headers = vec![("X-Long".to_owned(), "x".repeat(MAX_INPUT_BYTES))];
-        let error = configuration(&request, None).unwrap_err();
+        let error = configuration(&request, None, false).unwrap_err();
         assert!(error.to_string().contains("4096"), "{error}");
     }
 

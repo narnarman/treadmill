@@ -1,7 +1,9 @@
 //! The `[executor.<name>]` and `[phase.<name>]` tables: which program does
 //! the work of a phase, and how it is started.
 //!
-//! An executor is a command line. What differs from one agent program to the
+//! An executor is a command line, or the engine's own agent talking to a
+//! server (`kind = "openai-compat"`, see [`ApiConfig`]). What differs from
+//! one agent program to the
 //! next (how it takes its prompt, how it reports tokens, what it prints when
 //! a plan's allowance is used up) is data in these tables, and for programs
 //! that many people use the data ships with the engine as a *preset*.
@@ -140,6 +142,108 @@ pub struct ExecutorConfig {
     /// an allowance is used up and trying again right away is pointless.
     /// Compared without regard to ASCII case.
     pub limit_patterns: Vec<String>,
+    /// Set for `kind = "openai-compat"`: the work is done by the engine's
+    /// own agent, which asks a model on a server. `argv` is empty then, and
+    /// `idle_timeout` is the longest silence of the server within one
+    /// answer.
+    pub api: Option<ApiConfig>,
+}
+
+/// The keys of an executor of `kind = "openai-compat"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiConfig {
+    /// The address up to and without `/chat/completions`, without a slash
+    /// at the end. Such as `http://127.0.0.1:11434/v1`.
+    pub base_url: String,
+    /// The name the server knows the model by.
+    pub model: String,
+    /// The environment variable that holds the key, for a server that asks
+    /// for one. The key itself is never in the configuration.
+    pub api_key_env: Option<String>,
+    /// Whether plain `http` is accepted for a server on another machine.
+    /// To this machine itself it always is.
+    pub allow_plain_http: bool,
+    /// The size of the model's context in tokens, as the server is set up.
+    pub context_window: Option<u64>,
+    /// Most answers of the model in one call.
+    pub max_turns: u32,
+    /// Most tokens, sent and received, in one call.
+    pub max_tokens: u64,
+    /// Most tokens of one answer.
+    pub max_answer_tokens: Option<u32>,
+    /// The sampling temperature in thousandths; see
+    /// [`ApiConfig::temperature`].
+    pub temperature_milli: Option<u32>,
+    /// Whether answers are asked for as streams. Without a stream a server
+    /// that hangs is only noticed when the time of the call runs out.
+    pub stream: bool,
+    /// The programs the model may start with its `run` tool, by name. Empty
+    /// means the tool is not offered.
+    pub run_allow: Vec<String>,
+}
+
+impl ApiConfig {
+    /// The sampling temperature, when one is set. Otherwise the server's
+    /// own default is used.
+    #[must_use]
+    pub fn temperature(&self) -> Option<f64> {
+        self.temperature_milli
+            .map(|milli| f64::from(milli) / 1000.0)
+    }
+
+    /// The address answers are asked from.
+    #[must_use]
+    pub fn chat_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
+    }
+
+    /// The address that lists the models of the server.
+    #[must_use]
+    pub fn models_url(&self) -> String {
+        format!("{}/models", self.base_url)
+    }
+}
+
+/// Most turns of an `openai-compat` executor in one call, by default.
+pub const DEFAULT_API_MAX_TURNS: u32 = 60;
+
+/// Most tokens of an `openai-compat` executor in one call, by default.
+pub const DEFAULT_API_MAX_TOKENS: u64 = 2_000_000;
+
+/// Longest silence of a server within one answer, by default. Long,
+/// because a model on a small machine can read a full context for minutes
+/// before its first word.
+pub const DEFAULT_API_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Most entries of `run_allow`.
+pub const MAX_RUN_ALLOW: usize = 64;
+
+/// Whether `url` is plain HTTP to this machine itself: one of three hosts
+/// and, at most, a port in digits before the path. An address with a user
+/// in it is not interpreted.
+#[must_use]
+pub fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (known, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, port)) = bracketed.split_once(']') else {
+            return false;
+        };
+        (host == "::1", port)
+    } else {
+        let (host, port) = match authority.find(':') {
+            Some(at) => authority.split_at(at),
+            None => (authority, ""),
+        };
+        (matches!(host, "127.0.0.1" | "localhost"), port)
+    };
+    let port_is_plain = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
+        });
+    known && port_is_plain
 }
 
 /// A preset as shipped: a version, the day it was checked, and an executor
@@ -198,6 +302,17 @@ pub(super) struct RawExecutor {
     idle_timeout: Option<String>,
     max_output: Option<String>,
     limit_patterns: Option<Vec<String>>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key_env: Option<String>,
+    allow_plain_http: Option<bool>,
+    context_window: Option<u64>,
+    max_turns: Option<u32>,
+    max_tokens: Option<u64>,
+    max_answer_tokens: Option<u32>,
+    temperature: Option<f64>,
+    stream: Option<bool>,
+    run_allow: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -230,6 +345,212 @@ impl RawExecutor {
             idle_timeout: self.idle_timeout.or(base.idle_timeout),
             max_output: self.max_output.or(base.max_output),
             limit_patterns: self.limit_patterns.or(base.limit_patterns),
+            base_url: self.base_url.or(base.base_url),
+            model: self.model.or(base.model),
+            api_key_env: self.api_key_env.or(base.api_key_env),
+            allow_plain_http: self.allow_plain_http.or(base.allow_plain_http),
+            context_window: self.context_window.or(base.context_window),
+            max_turns: self.max_turns.or(base.max_turns),
+            max_tokens: self.max_tokens.or(base.max_tokens),
+            max_answer_tokens: self.max_answer_tokens.or(base.max_answer_tokens),
+            temperature: self.temperature.or(base.temperature),
+            stream: self.stream.or(base.stream),
+            run_allow: self.run_allow.or(base.run_allow),
+        }
+    }
+
+    /// The keys that are set and belong to the other kind of executor.
+    fn foreign_keys(&self, is_api: bool) -> Vec<&'static str> {
+        let command = [
+            ("argv", self.argv.is_some()),
+            ("prompt_via", self.prompt_via.is_some()),
+            ("usage_parser", self.usage_parser.is_some()),
+            ("env_allow", self.env_allow.is_some()),
+            ("max_output", self.max_output.is_some()),
+            ("limit_patterns", self.limit_patterns.is_some()),
+        ];
+        let api = [
+            ("base_url", self.base_url.is_some()),
+            ("model", self.model.is_some()),
+            ("api_key_env", self.api_key_env.is_some()),
+            ("allow_plain_http", self.allow_plain_http.is_some()),
+            ("context_window", self.context_window.is_some()),
+            ("max_turns", self.max_turns.is_some()),
+            ("max_tokens", self.max_tokens.is_some()),
+            ("max_answer_tokens", self.max_answer_tokens.is_some()),
+            ("temperature", self.temperature.is_some()),
+            ("stream", self.stream.is_some()),
+            ("run_allow", self.run_allow.is_some()),
+        ];
+        let foreign: &[(&'static str, bool)] = if is_api { &command } else { &api };
+        foreign
+            .iter()
+            .filter(|(_, set)| *set)
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    /// Checks the keys of `kind = "openai-compat"`.
+    fn check_api(&mut self, name: &str, problems: &mut Problems) -> ApiConfig {
+        let key = |field: &str| format!("executor.{name}.{field}");
+        let allow_plain_http = self.allow_plain_http.unwrap_or(false);
+
+        let mut base_url = self.base_url.take().unwrap_or_default();
+        while base_url.ends_with('/') {
+            base_url.pop();
+        }
+        if base_url.is_empty() {
+            problems.add(
+                key("base_url"),
+                "is required: the address of the server up to /chat/completions, such as \
+                 \"http://127.0.0.1:11434/v1\"",
+            );
+        } else if base_url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+            || base_url.contains(['?', '#'])
+        {
+            problems.add(
+                key("base_url"),
+                "must be a plain address, without spaces, a query or a fragment",
+            );
+        } else if base_url.contains('@') {
+            // The value is not repeated: what stands before the sign may be
+            // a password.
+            problems.add(
+                key("base_url"),
+                "must not carry a user or a password; name the variable that holds the key in \
+                 api_key_env",
+            );
+        } else if base_url.starts_with("https://") && base_url.len() > "https://".len() {
+        } else if base_url.starts_with("http://") {
+            if !is_loopback_http(&base_url) && !allow_plain_http {
+                problems.add(
+                    key("base_url"),
+                    "is plain http to another machine: the prompts, the code and the key travel \
+                     unprotected. Use https, or set allow_plain_http = true if that network is \
+                     yours",
+                );
+            }
+        } else {
+            problems.add(key("base_url"), "must start with http:// or https://");
+        }
+
+        let model = self.model.take().unwrap_or_default();
+        if model.trim().is_empty() {
+            problems.add(
+                key("model"),
+                "is required: the name the server knows the model by",
+            );
+        } else if model.chars().any(char::is_control) || model.len() > 200 {
+            problems.add(
+                key("model"),
+                "must be at most 200 bytes without control characters",
+            );
+        }
+
+        let api_key_env = self.api_key_env.take();
+        if api_key_env
+            .as_deref()
+            .is_some_and(|variable| !is_valid_env_name(variable))
+        {
+            // The value is not repeated: a key pasted here by mistake must
+            // not travel on into logs.
+            problems.add(
+                key("api_key_env"),
+                "is not the name of an environment variable; name the variable here, never the \
+                 key",
+            );
+        }
+
+        let context_window = self.context_window;
+        if context_window.is_some_and(|tokens| tokens < 1024) {
+            problems.add(
+                key("context_window"),
+                "must be at least 1024 tokens; the task and the tools alone need more",
+            );
+        }
+        let max_turns = self.max_turns.unwrap_or(DEFAULT_API_MAX_TURNS);
+        if !(1..=10_000).contains(&max_turns) {
+            problems.add(key("max_turns"), "must be between 1 and 10000");
+        }
+        let max_tokens = self.max_tokens.unwrap_or(DEFAULT_API_MAX_TOKENS);
+        if max_tokens == 0 {
+            problems.add(key("max_tokens"), "must be greater than 0");
+        }
+        let max_answer_tokens = self.max_answer_tokens;
+        if max_answer_tokens == Some(0) {
+            problems.add(key("max_answer_tokens"), "must be greater than 0");
+        }
+        if let (Some(answer), Some(window)) = (max_answer_tokens, context_window)
+            && u64::from(answer) >= window
+        {
+            problems.add(
+                key("max_answer_tokens"),
+                "must be smaller than context_window: the answer shares the context with the \
+                 question",
+            );
+        }
+        let temperature_milli = match self.temperature {
+            None => None,
+            Some(value) if (0.0..=2.0).contains(&value) =>
+            {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "between 0 and 2000 after the check"
+                )]
+                Some((value * 1000.0).round() as u32)
+            }
+            Some(_) => {
+                problems.add(key("temperature"), "must be between 0 and 2");
+                None
+            }
+        };
+
+        let mut run_allow = Vec::new();
+        for (index, program) in self
+            .run_allow
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            let plain = !program.is_empty()
+                && program.len() <= 100
+                && !program.starts_with('-')
+                && program
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c));
+            if !plain {
+                problems.add(
+                    format!("executor.{name}.run_allow[{index}]"),
+                    "is not the name of a program; give names such as \"cargo\", without a path \
+                     and without arguments",
+                );
+            } else if !run_allow.contains(&program) {
+                run_allow.push(program);
+            }
+        }
+        if run_allow.len() > MAX_RUN_ALLOW {
+            problems.add(
+                key("run_allow"),
+                format!("has more than {MAX_RUN_ALLOW} entries"),
+            );
+        }
+
+        ApiConfig {
+            base_url,
+            model,
+            api_key_env,
+            allow_plain_http,
+            context_window,
+            max_turns,
+            max_tokens,
+            max_answer_tokens,
+            temperature_milli,
+            stream: self.stream.unwrap_or(true),
+            run_allow,
         }
     }
 
@@ -281,23 +602,53 @@ impl RawExecutor {
             },
         };
 
-        match raw.kind.as_deref() {
-            Some("command") => {}
-            Some("openai-compat") => problems.add(
-                key("kind"),
-                "the built-in agent for OpenAI-compatible servers arrives with a later \
-                 milestone; for now use kind = \"command\" with an agent program",
-            ),
-            Some(other) => problems.add(
-                key("kind"),
-                format!("{other:?} is not a kind of executor; use \"command\""),
-            ),
-            None if preset_failed => {}
-            None => problems.add(key("kind"), "is required; use \"command\""),
+        let mut raw = raw;
+        let is_api = match raw.kind.as_deref() {
+            Some("command") => false,
+            Some("openai-compat") => true,
+            Some(other) => {
+                problems.add(
+                    key("kind"),
+                    format!(
+                        "{other:?} is not a kind of executor; use \"command\" or \
+                         \"openai-compat\""
+                    ),
+                );
+                false
+            }
+            None if preset_failed => false,
+            None => {
+                problems.add(
+                    key("kind"),
+                    "is required; use \"command\" or \"openai-compat\"",
+                );
+                false
+            }
+        };
+        let kind_is_known = matches!(raw.kind.as_deref(), Some("command" | "openai-compat"));
+        if kind_is_known {
+            for field in raw.foreign_keys(is_api) {
+                problems.add(
+                    key(field),
+                    if is_api {
+                        "belongs to kind = \"command\"; an executor of kind = \"openai-compat\" \
+                         starts no agent program"
+                    } else {
+                        "belongs to kind = \"openai-compat\"; an executor of kind = \"command\" \
+                         leaves the model to its program"
+                    },
+                );
+            }
         }
+        let api = is_api.then(|| raw.check_api(name, problems));
 
-        let argv = raw.argv.unwrap_or_default();
-        if argv.first().is_none_or(|program| program.trim().is_empty()) {
+        let argv = if is_api {
+            Vec::new()
+        } else {
+            raw.argv.take().unwrap_or_default()
+        };
+        if is_api {
+        } else if argv.first().is_none_or(|program| program.trim().is_empty()) {
             if !preset_failed {
                 problems.add(
                     key("argv"),
@@ -363,7 +714,8 @@ impl RawExecutor {
             .unwrap_or(DEFAULT_EXECUTOR_TIMEOUT);
         let idle_timeout = raw
             .idle_timeout
-            .and_then(|text| positive_duration(&key("idle_timeout"), &text, problems));
+            .and_then(|text| positive_duration(&key("idle_timeout"), &text, problems))
+            .or(is_api.then_some(DEFAULT_API_IDLE_TIMEOUT));
         let max_output = match raw.max_output.as_deref().map(parse_size) {
             None => DEFAULT_EXECUTOR_MAX_OUTPUT,
             Some(Ok(0)) => {
@@ -408,6 +760,7 @@ impl RawExecutor {
             idle_timeout,
             max_output,
             limit_patterns,
+            api,
         }
     }
 }
@@ -579,6 +932,7 @@ mod tests {
                 idle_timeout: None,
                 max_output: 256 * 1024 * 1024,
                 limit_patterns: vec![],
+                api: None,
             }]
         );
     }
@@ -621,6 +975,7 @@ mod tests {
                 idle_timeout: Some(Duration::from_secs(90)),
                 max_output: 1024 * 1024,
                 limit_patterns: vec!["quota".into(), "Try again later".into()],
+                api: None,
             }]
         );
     }
@@ -696,9 +1051,15 @@ mod tests {
             "not a kind of executor",
         );
         assert_problem(
-            "[executor.a]\nkind = \"openai-compat\"\nargv = [\"x\"]\n",
-            "executor.a.kind",
-            "later milestone",
+            "[executor.a]\nkind = \"openai-compat\"\nargv = [\"x\"]\n\
+             base_url = \"http://localhost:1/v1\"\nmodel = \"m\"\n",
+            "executor.a.argv",
+            "belongs to kind = \"command\"",
+        );
+        assert_problem(
+            "[executor.a]\nkind = \"command\"\nargv = [\"x\"]\nmodel = \"m\"\n",
+            "executor.a.model",
+            "belongs to kind = \"openai-compat\"",
         );
         assert_problem(
             "[executor.a]\nkind = \"command\"\n",
@@ -899,5 +1260,196 @@ mod tests {
             config.executor_for(Phase::Plan).map(|e| e.name.as_str()),
             Some("script")
         );
+    }
+
+    const LOCAL: &str = "[executor.local]\nkind = \"openai-compat\"\n\
+                         base_url = \"http://127.0.0.1:11434/v1/\"\nmodel = \"some-model:7b\"\n";
+
+    #[test]
+    fn a_server_executor_gets_the_defaults() {
+        let config = parse(LOCAL);
+        assert_eq!(
+            config.executors,
+            vec![ExecutorConfig {
+                name: "local".into(),
+                preset: None,
+                argv: vec![],
+                prompt_via: PromptVia::Stdin,
+                usage_parser: UsageParser::None,
+                env_allow: vec![],
+                timeout: Duration::from_secs(45 * 60),
+                idle_timeout: Some(Duration::from_secs(10 * 60)),
+                max_output: 256 * 1024 * 1024,
+                limit_patterns: vec![],
+                api: Some(ApiConfig {
+                    // The slash at the end is gone.
+                    base_url: "http://127.0.0.1:11434/v1".into(),
+                    model: "some-model:7b".into(),
+                    api_key_env: None,
+                    allow_plain_http: false,
+                    context_window: None,
+                    max_turns: 60,
+                    max_tokens: 2_000_000,
+                    max_answer_tokens: None,
+                    temperature_milli: None,
+                    stream: true,
+                    run_allow: vec![],
+                }),
+            }]
+        );
+        let api = config.executors[0].api.as_ref().unwrap();
+        assert_eq!(api.chat_url(), "http://127.0.0.1:11434/v1/chat/completions");
+        assert_eq!(api.models_url(), "http://127.0.0.1:11434/v1/models");
+        assert_eq!(api.temperature(), None);
+    }
+
+    #[test]
+    fn every_key_of_a_server_executor_is_read_as_written() {
+        let config = parse(
+            r#"
+            [executor.far]
+            kind = "openai-compat"
+            base_url = "https://models.example/v1"
+            model = "big"
+            api_key_env = "MODEL_KEY"
+            context_window = 32768
+            max_turns = 12
+            max_tokens = 500000
+            max_answer_tokens = 4096
+            temperature = 0.2
+            stream = false
+            run_allow = ["cargo", "cargo", "make"]
+            timeout = "1h"
+            idle_timeout = "90s"
+            "#,
+        );
+        let executor = &config.executors[0];
+        assert_eq!(executor.timeout, Duration::from_secs(3600));
+        assert_eq!(executor.idle_timeout, Some(Duration::from_secs(90)));
+        let api = executor.api.as_ref().unwrap();
+        assert_eq!(api.base_url, "https://models.example/v1");
+        assert_eq!(api.api_key_env.as_deref(), Some("MODEL_KEY"));
+        assert_eq!(api.context_window, Some(32768));
+        assert_eq!((api.max_turns, api.max_tokens), (12, 500_000));
+        assert_eq!(api.max_answer_tokens, Some(4096));
+        assert_eq!(api.temperature(), Some(0.2));
+        assert!(!api.stream);
+        assert_eq!(api.run_allow, ["cargo", "make"]);
+    }
+
+    #[test]
+    fn a_server_executor_is_checked_key_by_key() {
+        let with = |lines: &str| format!("{LOCAL}{lines}");
+        let base = "[executor.local]\nkind = \"openai-compat\"\n";
+        assert_problem(
+            &format!("{base}model = \"m\"\n"),
+            "executor.local.base_url",
+            "is required",
+        );
+        assert_problem(
+            &format!("{base}base_url = \"http://localhost:1/v1\"\n"),
+            "executor.local.model",
+            "is required",
+        );
+        for (address, needle) in [
+            ("ftp://localhost/v1", "must start with http:// or https://"),
+            ("localhost:11434/v1", "must start with http:// or https://"),
+            ("http://localhost:1/v1?x=1", "plain address"),
+            ("http://local host:1/v1", "plain address"),
+            (
+                "http://192.168.0.7:11434/v1",
+                "plain http to another machine",
+            ),
+            (
+                "http://localhost.example:1/v1",
+                "plain http to another machine",
+            ),
+        ] {
+            assert_problem(
+                &format!("{base}model = \"m\"\nbase_url = \"{address}\"\n"),
+                "executor.local.base_url",
+                needle,
+            );
+        }
+        // What stands before the sign is not repeated.
+        let stand_in = ["http://someone", "qqqq@localhost:1/v1"].join(":");
+        let problems = problems_of(&format!("{base}model = \"m\"\nbase_url = \"{stand_in}\"\n"));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].message.contains("must not carry a user"));
+        assert!(!problems[0].message.contains("qqqq"), "{problems:?}");
+
+        parse(&format!(
+            "{base}model = \"m\"\nbase_url = \"http://192.168.0.7:11434/v1\"\n\
+             allow_plain_http = true\n"
+        ));
+        parse(&format!(
+            "{base}model = \"m\"\nbase_url = \"http://[::1]:8080/v1\"\n"
+        ));
+
+        assert_problem(
+            &with("api_key_env = \"not a name\"\n"),
+            "executor.local.api_key_env",
+            "never the key",
+        );
+        assert_problem(
+            &with("context_window = 512\n"),
+            "executor.local.context_window",
+            "at least 1024",
+        );
+        assert_problem(
+            &with("max_turns = 0\n"),
+            "executor.local.max_turns",
+            "between",
+        );
+        assert_problem(
+            &with("max_tokens = 0\n"),
+            "executor.local.max_tokens",
+            "greater than 0",
+        );
+        assert_problem(
+            &with("context_window = 4096\nmax_answer_tokens = 4096\n"),
+            "executor.local.max_answer_tokens",
+            "smaller than context_window",
+        );
+        assert_problem(
+            &with("temperature = 2.5\n"),
+            "executor.local.temperature",
+            "between 0 and 2",
+        );
+        for entry in ["/usr/bin/cargo", "cargo test", "-rf", ""] {
+            assert_problem(
+                &with(&format!("run_allow = [\"cargo\", \"{entry}\"]\n")),
+                "executor.local.run_allow[1]",
+                "not the name of a program",
+            );
+        }
+        assert_problem(
+            &with("env_allow = [\"HOME\"]\n"),
+            "executor.local.env_allow",
+            "belongs to kind = \"command\"",
+        );
+    }
+
+    #[test]
+    fn only_this_machine_counts_as_loopback() {
+        for url in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:1/x",
+        ] {
+            assert!(is_loopback_http(url), "{url}");
+        }
+        for url in [
+            "https://127.0.0.1/",
+            "http://127.0.0.1.example/",
+            "http://localhost@example.org/",
+            "http://localhost:80@example.org/",
+            "http://localhost:x/",
+            "http://[::1/",
+            "http://10.0.0.1/",
+        ] {
+            assert!(!is_loopback_http(url), "{url}");
+        }
     }
 }

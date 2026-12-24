@@ -269,13 +269,29 @@ impl Toolbox {
     /// Carries out one call.
     #[must_use]
     pub fn call(&self, name: &str, arguments: &Map<String, Value>, cancel: &Cancel) -> ToolOutcome {
+        self.call_within(name, arguments, Duration::MAX, cancel)
+    }
+
+    /// Carries out one call that may take `time_left` at most. Only `run`
+    /// can take long: its program is stopped at the shorter of this and
+    /// [`ToolLimits::run_timeout`].
+    #[must_use]
+    pub fn call_within(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+        time_left: Duration,
+        cancel: &Cancel,
+    ) -> ToolOutcome {
         let result = match name {
             "read_file" => self.read_file(arguments),
             "list_dir" => self.list_dir(arguments),
             "search" => self.search(arguments),
             "write_file" => self.write_file(arguments),
             "edit_file" => self.edit_file(arguments),
-            "run" if !self.run_allow.is_empty() => return self.run(arguments, cancel),
+            "run" if !self.run_allow.is_empty() => {
+                return self.run(arguments, time_left, cancel);
+            }
             "finish" => {
                 return match Arguments::new(arguments, &["summary"])
                     .and_then(|arguments| arguments.text_or("summary", ""))
@@ -412,6 +428,25 @@ impl Toolbox {
                 break;
             }
             if !body.is_empty() && body.len() + line.len() + 1 > budget {
+                break;
+            }
+            if line.len() > budget {
+                // One line that is longer than a whole answer. There is no
+                // reading on inside a line, so it is said that it is cut
+                // and not passed off as read.
+                let mut end = budget.saturating_sub(120);
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let _ = writeln!(
+                    body,
+                    "{}\n[line {} is {} bytes long; only its first {end} are shown, and \
+                     read_file cannot show the rest of it]",
+                    &line[..end],
+                    number + 1,
+                    line.len()
+                );
+                last = number + 1;
                 break;
             }
             body.push_str(line);
@@ -582,17 +617,39 @@ impl Toolbox {
         let parent = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent).map_err(cannot)?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".{name}.{}.{serial}.tmp", std::process::id()));
-        let written = fs::File::create(&temporary).and_then(|mut file| {
+        // A new file of its own, never one that is there: a name that is
+        // taken may be a link to anywhere, and writing to it would follow
+        // the link past every check made on the path.
+        let mut attempts = 0;
+        let (temporary, created) = loop {
+            let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+            let temporary = parent.join(format!(".{name}.{}.{serial}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+            {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempts < 100 => {
+                    attempts += 1;
+                }
+                created => break (temporary, created),
+            }
+        };
+        let written = created.and_then(|mut file| {
             file.write_all(content.as_bytes())?;
             if let Some(mode) = mode {
                 file.set_permissions(fs::Permissions::from_mode(mode))?;
             }
             file.sync_all()
         });
-        match written.and_then(|()| fs::rename(&temporary, path)) {
-            Ok(()) => Ok(()),
+        match written {
+            Ok(()) => fs::rename(&temporary, path).map_err(|error| {
+                let _ = fs::remove_file(&temporary);
+                cannot(error)
+            }),
+            // The file could not be made, or not written. If it is not
+            // this call's own, it is not this call's to remove.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(cannot(error)),
             Err(error) => {
                 let _ = fs::remove_file(&temporary);
                 Err(cannot(error))
@@ -646,7 +703,13 @@ impl Toolbox {
         }
     }
 
-    fn run(&self, arguments: &Map<String, Value>, cancel: &Cancel) -> ToolOutcome {
+    fn run(
+        &self,
+        arguments: &Map<String, Value>,
+        time_left: Duration,
+        cancel: &Cancel,
+    ) -> ToolOutcome {
+        let timeout = self.limits.run_timeout.min(time_left);
         let words = Arguments::new(arguments, &["command"])
             .and_then(|arguments| arguments.text("command"))
             .and_then(|command| split_command(&command));
@@ -680,7 +743,7 @@ impl Toolbox {
                 set: Vec::new(),
             },
             limits: Limits {
-                timeout: self.limits.run_timeout,
+                timeout,
                 idle_timeout: None,
                 max_output_bytes: Some(self.limits.run_output_bytes),
                 term_grace: Duration::from_secs(2),
@@ -714,10 +777,7 @@ impl Toolbox {
             End::Cancelled => return ToolOutcome::Cancelled,
             End::Exited { code } => format!("exit code {code}"),
             End::Signaled { signal } => format!("ended by signal {signal}"),
-            End::TimedOut => format!(
-                "stopped: it ran longer than {} seconds",
-                self.limits.run_timeout.as_secs()
-            ),
+            End::TimedOut => format!("stopped: it ran longer than {} seconds", timeout.as_secs()),
             End::Stalled => "stopped: it was silent for too long".to_owned(),
             End::OutputLimit => "stopped: it printed too much".to_owned(),
         };

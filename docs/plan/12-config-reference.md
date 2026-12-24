@@ -37,16 +37,27 @@
 | `gate[].max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
 | `sandbox.kind` | 문자열 | `"none"` | 지금은 `"none"`만 받는다(M6에서 `bwrap`, `podman`) |
 | `sandbox.env_allow` | 문자열 목록 | `[]` | 게이트에 추가로 넘길 환경 변수 이름 |
-| `executor.<이름>.kind` | 문자열 | 필수(프리셋이 주면 생략) | 지금은 `"command"`만 받는다(M5에서 `openai-compat`) |
+| `executor.<이름>.kind` | 문자열 | 필수(프리셋이 주면 생략) | `"command"`는 에이전트 프로그램을 띄운다. `"openai-compat"`은 엔진의 내장 에이전트가 모델 서버에 직접 묻는다(M5 4부). 한 종류의 키를 다른 종류에 적으면 오류다 |
 | `executor.<이름>.preset` | 문자열 | 없음 | `claude-code` 또는 `codex`. 아래 키 중 적지 않은 것을 프리셋이 채운다 |
-| `executor.<이름>.argv` | 문자열 목록 | 필수(프리셋이 주면 생략) | 프로그램과 인자. 셸을 거치지 않는다. `{prompt_file}`, `{last_message_file}` 자리표시자 |
+| `executor.<이름>.argv` | 문자열 목록 | `command`에서 필수(프리셋이 주면 생략) | 프로그램과 인자. 셸을 거치지 않는다. `{prompt_file}`, `{last_message_file}` 자리표시자 |
 | `executor.<이름>.prompt_via` | `stdin`, `arg`, `file` | `stdin` | 프롬프트 전달 방식. `{prompt_file}`은 `file`에서만 쓸 수 있다 |
 | `executor.<이름>.usage_parser` | `none`, `claude-json`, `codex-jsonl` | `none` | 출력에서 사용량을 읽는 방식 |
 | `executor.<이름>.env_allow` | 문자열 목록 | `[]` | 에이전트에 추가로 넘길 환경 변수 **이름**. 값을 적으면 오류이고, 오류 문구는 그 값을 다시 찍지 않는다 |
 | `executor.<이름>.timeout` | 시간 | `"45m"` | 호출 하나의 최대 실행 시간. 예산에 남은 시간이 더 짧으면 그쪽이 적용된다 |
-| `executor.<이름>.idle_timeout` | 시간 | 없음 | 출력이 이만큼 없으면 멈춘 것으로 보고 끝낸다. 프리셋은 `"15m"` |
+| `executor.<이름>.idle_timeout` | 시간 | 없음. `openai-compat`은 `"10m"` | 출력이 이만큼 없으면 멈춘 것으로 보고 끝낸다. 프리셋은 `"15m"`. `openai-compat`에서는 서버가 이만큼 한 바이트도 보내지 않으면 그 질문을 끝내고 다시 묻는다 |
 | `executor.<이름>.max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
 | `executor.<이름>.limit_patterns` | 문자열 목록 | `[]` | 실패한 호출의 끝에 이 문구가 있으면 실패가 아니라 한도로 본다. 20개 이하, 각 200바이트 이하. 빈 문구는 오류 |
+| `executor.<이름>.base_url` | 문자열 | `openai-compat`에서 필수 | 서버 주소. `/chat/completions` 앞까지다. 예: `http://127.0.0.1:11434/v1`. `https://`이거나 이 기계(`127.0.0.1`, `localhost`, `[::1]`)의 `http://`여야 한다. 사용자나 비밀번호가 든 주소는 오류다 |
+| `executor.<이름>.model` | 문자열 | `openai-compat`에서 필수 | 서버가 아는 모델 이름 |
+| `executor.<이름>.api_key_env` | 문자열 | 없음 | 키가 든 환경 변수의 **이름**. 적었는데 변수가 없으면 호출을 시작하지 않는다. 키 자체를 적으면 오류이고 문구는 그 값을 다시 찍지 않는다 |
+| `executor.<이름>.allow_plain_http` | 참거짓 | `false` | 다른 기계의 `http://` 주소를 받는다. 프롬프트, 코드, 키가 평문으로 지나간다 |
+| `executor.<이름>.context_window` | 정수 | 없음 | 서버에 올린 모델의 컨텍스트 크기(토큰). 1024 이상. 서버가 센 질문이 이 크기에 닿으면 호출을 끝낸다. 넘치는 대화를 말없이 잘라 내는 서버(Ollama)에서는 이것이 유일한 방어라, 없으면 `doctor`가 경고한다 |
+| `executor.<이름>.max_turns` | 정수 | `60` | 호출 하나에서 모델이 답하는 횟수의 상한. 1에서 10000 |
+| `executor.<이름>.max_tokens` | 정수 | `2000000` | 호출 하나에서 보내고 받는 토큰의 상한. 서버가 센 것만 센다 |
+| `executor.<이름>.max_answer_tokens` | 정수 | 없음(서버의 기본) | 답 하나의 토큰 상한. `context_window`보다 작아야 한다 |
+| `executor.<이름>.temperature` | 실수 | 없음(서버의 기본) | 0에서 2 |
+| `executor.<이름>.stream` | 참거짓 | `true` | 답을 스트림으로 받는다. 끄면 멈춘 서버를 호출의 시간이 다할 때에야 알아챈다 |
+| `executor.<이름>.run_allow` | 문자열 목록 | `[]` | 모델이 `run` 도구로 띄울 수 있는 프로그램의 이름. 경로나 인자는 적지 않는다. 64개 이하. 비어 있으면 `run`을 모델에게 알려 주지 않는다. **샌드박스가 아니다**: 띄운 프로그램은 운영자의 권한으로 돈다 |
 | `phase.<단계>.executor` | 문자열 | 실행기가 하나면 그것 | 단계 이름은 `plan`, `build`, `feedback`. 실행기가 둘 이상이면 세 단계 모두 필수 |
 | `forge.kind` | `local` 또는 `github` | `"local"` | `local`은 포지 없이 git만으로 돈다. `github`은 변경을 풀 리퀘스트로 연다([05](05-git-forge-merge.md) 6.2절). 아래 네 키는 `github`에서만 쓸 수 있고 `local`과 함께 적으면 오류다 |
 | `forge.repo` | 문자열 | 원격 주소에서 얻음 | `"owner/name"`. 적지 않으면 캠페인을 붙인 레포의 주소(`https://github.com/owner/name.git`, `git@github.com:owner/name.git`)에서 읽는다. 주소가 그런 모양이 아니면 틱이 이 키를 적으라고 알린다 |
@@ -150,8 +161,8 @@ model = "…"
 context_window = 32768
 max_turns = 60
 timeout = "60m"
-idle_timeout = "5m"
-concurrency = 1
+idle_timeout = "10m"                 # 서버가 이만큼 조용하면 그 질문을 끝내고 다시 묻는다
+run_allow = ["cargo"]                # 모델이 띄울 수 있는 프로그램. 비우면 아무것도 못 띄운다
 
 [phase.plan]
 executor = "cloud"

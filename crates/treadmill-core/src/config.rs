@@ -54,9 +54,10 @@ use crate::progress::NoProgressPolicy;
 use crate::select::SelectionPolicy;
 
 pub use executor::{
-    AGENT_PHASES, ExecutorConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_LIMIT_PATTERN_LEN,
-    MAX_LIMIT_PATTERNS, PROMPT_FILE_PLACEHOLDER, PhaseExecutors, PromptVia, UsageParser,
-    preset_names, preset_text,
+    AGENT_PHASES, ApiConfig, DEFAULT_API_IDLE_TIMEOUT, DEFAULT_API_MAX_TOKENS,
+    DEFAULT_API_MAX_TURNS, ExecutorConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_LIMIT_PATTERN_LEN,
+    MAX_LIMIT_PATTERNS, MAX_RUN_ALLOW, PROMPT_FILE_PLACEHOLDER, PhaseExecutors, PromptVia,
+    UsageParser, is_loopback_http, preset_names, preset_text,
 };
 use executor::{RawExecutor, RawPhase};
 

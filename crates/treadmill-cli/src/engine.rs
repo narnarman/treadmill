@@ -27,7 +27,9 @@ use treadmill_engine::world::{
 use treadmill_engine::{
     EngineError, TickEnd, TickOptions, TickReport, World, control, names, read_configuration,
 };
-use treadmill_forge::http::{CurlOptions, CurlTransport, NETWORK_ENVIRONMENT, Secret};
+use treadmill_forge::http::{
+    CurlOptions, CurlTransport, Method, NETWORK_ENVIRONMENT, Request, Secret, Transport as _,
+};
 use treadmill_forge::{Forge, GithubForge, GithubOptions, LocalForge, STOP_LABEL};
 use treadmill_git::{Credential, Git, Options as GitOptions, is_valid_branch_name};
 use treadmill_ledger::RunLock;
@@ -1035,9 +1037,167 @@ fn find_program(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf
         .find(|file| runnable(file))
 }
 
-fn check_configuration(config: &Config, findings: &mut Findings) {
+/// Whether the server of an `openai-compat` executor is there, takes the
+/// key, and knows the model. One short question for the list of models:
+/// no model is asked anything, so nothing is spent.
+fn check_model_server(
+    parts: &Parts,
+    executor: &treadmill_core::ExecutorConfig,
+    api: &treadmill_core::ApiConfig,
+    findings: &mut Findings,
+) {
+    let name = &executor.name;
+    if find_program("curl", std::env::var_os("PATH").as_deref()).is_none() {
+        findings.add(
+            "executor",
+            Level::Fail,
+            format!(
+                "{name}: the program \"curl\" is not on the PATH of this process; the requests \
+                 to the model server are made with it"
+            ),
+        );
+        return;
+    }
+    let key = match &api.api_key_env {
+        None => None,
+        Some(variable) => match std::env::var(variable) {
+            Ok(key) if !key.trim().is_empty() => Some(key.trim().to_owned()),
+            _ => {
+                findings.add(
+                    "executor",
+                    Level::Fail,
+                    format!(
+                        "{name}: the key is read from the environment variable {variable}, \
+                         which is not set for this process"
+                    ),
+                );
+                return;
+            }
+        },
+    };
+    let options = CurlOptions {
+        timeout: Duration::from_secs(15),
+        connect_timeout: Duration::from_secs(5),
+        plain_http: api.allow_plain_http,
+        ..CurlOptions::new(&parts.forges.scratch)
+    };
+    let request = Request {
+        method: Method::Get,
+        url: api.models_url(),
+        headers: vec![("Accept".to_owned(), "application/json".to_owned())],
+        authorization: key.map(|key| Secret::new(format!("Bearer {key}"))),
+        body: None,
+    };
+    let response = match CurlTransport::new(options, parts.forges.cancel.clone()).send(&request) {
+        Ok(response) => response,
+        Err(error) => {
+            findings.add(
+                "executor",
+                Level::Fail,
+                format!(
+                    "{name}: the model server at {} gives no answer: {}. Is it running, and is \
+                     base_url its address?",
+                    api.base_url,
+                    PortError::from_error(&error).message
+                ),
+            );
+            return;
+        }
+    };
+    match response.status {
+        401 | 403 => findings.add(
+            "executor",
+            Level::Fail,
+            format!(
+                "{name}: the model server at {} refuses the key (status {}){}",
+                api.base_url,
+                response.status,
+                match &api.api_key_env {
+                    Some(variable) => format!("; it was read from {variable}"),
+                    None => "; name the variable that holds one in api_key_env".to_owned(),
+                }
+            ),
+        ),
+        200 => {
+            let listed: Vec<String> = serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|list| {
+                    Some(
+                        list.get("data")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|model| model.get("id")?.as_str().map(str::to_owned))
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default();
+            // Ollama lists a model with its tag, and takes the name without.
+            let known = listed
+                .iter()
+                .any(|id| *id == api.model || id.strip_suffix(":latest") == Some(&api.model));
+            if known {
+                findings.add(
+                    "executor",
+                    Level::Ok,
+                    format!("{name}: the model {} at {}", api.model, api.base_url),
+                );
+            } else if listed.is_empty() {
+                findings.add(
+                    "executor",
+                    Level::Warn,
+                    format!(
+                        "{name}: the server at {} answers and lists no models, so whether it \
+                         knows {} shows at the first call",
+                        api.base_url, api.model
+                    ),
+                );
+            } else {
+                let mut shown: Vec<&str> = listed.iter().map(String::as_str).take(8).collect();
+                if listed.len() > shown.len() {
+                    shown.push("...");
+                }
+                findings.add(
+                    "executor",
+                    Level::Fail,
+                    format!(
+                        "{name}: the server at {} does not list the model {}. It has: {}",
+                        api.base_url,
+                        api.model,
+                        shown.join(", ")
+                    ),
+                );
+            }
+        }
+        status => findings.add(
+            "executor",
+            Level::Warn,
+            format!(
+                "{name}: the server at {} answers the question for its models with status \
+                 {status}, so whether it knows {} shows at the first call",
+                api.base_url, api.model
+            ),
+        ),
+    }
+    if api.context_window.is_none() {
+        findings.add(
+            "executor",
+            Level::Warn,
+            format!(
+                "{name}: context_window is not set. A server that cuts a long conversation to \
+                 fit without saying so (Ollama does) then goes unnoticed; set it to the size the \
+                 server is started with"
+            ),
+        );
+    }
+}
+
+fn check_configuration(parts: &Parts, config: &Config, findings: &mut Findings) {
     let path = std::env::var_os("PATH");
     for executor in &config.executors {
+        if let Some(api) = &executor.api {
+            check_model_server(parts, executor, api, findings);
+            continue;
+        }
         let Some(program) = executor.argv.first() else {
             continue;
         };
@@ -1281,7 +1441,7 @@ fn check_world(parts: &Parts, state: &CampaignState, head_seq: u64, findings: &m
                 Level::Ok,
                 format!("{} on that commit", names::CONFIG_FILE),
             );
-            check_configuration(&config, findings);
+            check_configuration(parts, &config, findings);
             check_forge(parts, &config, findings);
             check_mirror(parts, &config, head_seq, findings);
         }

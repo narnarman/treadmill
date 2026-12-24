@@ -25,12 +25,13 @@
 //!    configuration allows. A credential of the engine is not among them
 //!    unless it is named.
 //!
-//! [`chat`] is the beginning of a second executor, one that talks to a
-//! model server itself: the shape of a chat request and of its answer.
-//! [`tools`] is what such a model may do in a working tree, and
-//! [`session`] the loop that asks it, turn after turn, until one of a
-//! fixed number of ways out is taken. None of them makes a call to a
-//! server yet.
+//! The second executor, [`ApiExecutor`], needs no agent program: it talks to
+//! a model server itself. [`chat`] is the shape of a request and of its
+//! answer, [`tools`] what such a model may do in a working tree, [`session`]
+//! the loop that asks it, turn after turn, until one of a fixed number of
+//! ways out is taken, and [`api`] what makes an executor of the three. How
+//! a request gets to the server is left to whoever builds the executor
+//! ([`Wire`]).
 //!
 //! The interface is synchronous, like the rest of the engine below the
 //! tick: a call blocks until the program is gone.
@@ -87,6 +88,7 @@ compile_error!(
     "treadmill-agent runs agents under a Unix process supervisor and supports Unix only"
 );
 
+pub mod api;
 pub mod chat;
 mod command;
 mod error;
@@ -101,6 +103,7 @@ use std::time::Duration;
 
 use treadmill_core::{Phase, Timestamp, Usage};
 
+pub use api::{ApiExecutor, Wire, WireAnswer, WireCall, WireError};
 pub use command::{
     ATTEMPT_VARIABLE, CommandExecutor, EXECUTOR_VARIABLE, ITERATION_VARIABLE,
     MAX_ARGUMENT_PROMPT_BYTES, MAX_FINAL_MESSAGE_BYTES, PHASE_VARIABLE, TRANSCRIPT_BYTES,
