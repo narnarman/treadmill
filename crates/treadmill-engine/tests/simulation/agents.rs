@@ -81,6 +81,9 @@ pub(crate) enum Act {
     FeedbackSilent,
     /// The look back is cut short by a usage limit.
     FeedbackLimited,
+    /// The look back writes down a lesson, in the file the campaign keeps
+    /// its lessons in.
+    FeedbackAddsLesson,
     /// The look back changes the code, and the code still works.
     FeedbackTouchesCode,
     /// The look back breaks the code.
@@ -178,7 +181,7 @@ impl Act {
 
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 46] = [
+    pub(crate) const ORDINARY: [Self; 47] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -204,6 +207,7 @@ impl Act {
         Self::BuildCannotStartOnce,
         Self::FeedbackSilent,
         Self::FeedbackLimited,
+        Self::FeedbackAddsLesson,
         Self::FeedbackTouchesCode,
         Self::FeedbackBreaksCode,
         Self::FeedbackLeaksSecret,
@@ -226,6 +230,12 @@ impl Act {
         Self::RestAskedWhileMergeWaits,
         Self::RestAskedAfterMerge,
     ];
+}
+
+/// The line the look back of [`Act::FeedbackAddsLesson`] adds to the
+/// lessons.
+pub(crate) fn lesson(iter: u64) -> String {
+    format!("- Iteration {iter} found that the cache must be cleared first.")
 }
 
 /// The manifest the builder of [`Act::BuildAddsDependency`] writes.
@@ -504,6 +514,15 @@ fn feedback(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStat
         Act::PlaceDarkBeforeMerge => {
             write(&names::report_file(iter), &report)?;
             sim.place_goes_dark_once(iter);
+        }
+        Act::FeedbackAddsLesson => {
+            write(&names::report_file(iter), &report)?;
+            let files = sim.tree(iter).unwrap_or_default();
+            let before = text(&files, names::LEARNINGS_FILE).unwrap_or_default();
+            let lesson = lesson(iter);
+            if !before.contains(&lesson) {
+                write(names::LEARNINGS_FILE, &format!("{before}{lesson}\n"))?;
+            }
         }
         Act::FeedbackTouchesCode => {
             write(&names::report_file(iter), &report)?;

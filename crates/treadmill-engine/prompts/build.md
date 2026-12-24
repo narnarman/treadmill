@@ -12,6 +12,13 @@ Carry out this plan. It is also in `{{plan_file}}`, with the longer text in
 
 {{plan}}
 
+## What earlier iterations learned
+
+This is `{{learnings_file}}`, where the iterations before this one wrote down
+what works in this repository and what does not:
+
+{{learnings}}
+
 ## Rules
 
 - Change only what the plan needs. Stay within its scope.

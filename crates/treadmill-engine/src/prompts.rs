@@ -22,7 +22,7 @@ const BUILD: &str = include_str!("../prompts/build.md");
 const FEEDBACK: &str = include_str!("../prompts/feedback.md");
 
 /// The values a template may use, in the order of [`Values`].
-pub const PLACEHOLDERS: [&str; 16] = [
+pub const PLACEHOLDERS: [&str; 19] = [
     "mission",
     "campaign",
     "iteration",
@@ -36,6 +36,9 @@ pub const PLACEHOLDERS: [&str; 16] = [
     "merge_rules",
     "history",
     "candidates",
+    "learnings",
+    "learnings_file",
+    "metrics",
     "plan",
     "experiment",
     "problems",
@@ -72,6 +75,13 @@ pub struct Values {
     pub history: String,
     /// Which backlog items the planner may choose, and which it may not.
     pub candidates: String,
+    /// What earlier iterations learned about the repository.
+    pub learnings: String,
+    /// The file the lessons are kept in.
+    pub learnings_file: String,
+    /// What the campaign's metrics are on the commit the iteration starts
+    /// from, as a section of its own. Empty in a campaign without metrics.
+    pub metrics: String,
     /// The plan, once there is one.
     pub plan: String,
     /// How the experiment came out.
@@ -82,7 +92,7 @@ pub struct Values {
 
 impl Values {
     fn map(&self) -> BTreeMap<&'static str, &str> {
-        let values: [&str; 16] = [
+        let values: [&str; 19] = [
             &self.mission,
             &self.campaign,
             &self.iteration,
@@ -96,6 +106,9 @@ impl Values {
             &self.merge_rules,
             &self.history,
             &self.candidates,
+            &self.learnings,
+            &self.learnings_file,
+            &self.metrics,
             &self.plan,
             &self.experiment,
             &self.problems,
@@ -247,6 +260,9 @@ mod tests {
             merge_rules: "- Deleting a test file: left for a person.".to_owned(),
             history: "- iteration 6: merged".to_owned(),
             candidates: "You may plan one of these items, and no other:".to_owned(),
+            learnings: "- The tests need --locked.".to_owned(),
+            learnings_file: ".treadmill/LEARNINGS.md".to_owned(),
+            metrics: String::new(),
             plan: "{\"item\": \"0001\"}".to_owned(),
             experiment: "All gates passed.".to_owned(),
             problems: String::new(),

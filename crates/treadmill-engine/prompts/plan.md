@@ -23,6 +23,15 @@ under `{{iteration_dir}}/` and `{{backlog_dir}}/`. Anything else is refused.
 
 {{history}}
 
+## What earlier iterations learned
+
+This is `{{learnings_file}}`, where the iterations before this one wrote down
+what works in this repository and what does not:
+
+{{learnings}}
+
+{{metrics}}
+
 ## The gates
 
 These commands decide whether a change is accepted. A plan can only be

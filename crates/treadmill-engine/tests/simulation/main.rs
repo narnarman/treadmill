@@ -1779,8 +1779,26 @@ fn a_change_is_measured_against_the_commit_it_would_be_merged_onto() {
             ),
             "{phase}: {prompt}"
         );
-        assert!(!prompt.contains("quality.files"), "{phase}: {prompt}");
     }
+    // A metric that decides nothing is not among the rules. The planner
+    // is told where every metric stands on the commit it starts from: the
+    // one the first merge left, with the numbers of the first change.
+    assert!(!inner.audit.prompts[&(2, "build")].contains("quality.files"));
+    let first = &inner.audit.prompts[&(1, "plan")];
+    assert!(
+        first.contains("has not been measured yet. The campaign measures:"),
+        "{first}"
+    );
+    let second = &inner.audit.prompts[&(2, "plan")];
+    assert!(
+        second.contains(
+            "On the commit this iteration starts from, the campaign measured:\n\n\
+             - `quality.score`: 100 (higher is better, may not fall by more than 5, at least \
+             80)\n\
+             - `quality.files`: 2 (lower is better; recorded, and decides nothing)"
+        ),
+        "{second}"
+    );
 }
 
 #[test]
@@ -2100,6 +2118,7 @@ die_everywhere! {
     dying_anywhere_while_a_dependency_is_left_to_a_person_changes_nothing: BuildAddsDependency,
     dying_anywhere_while_a_credential_is_found_changes_nothing: BuildLeaksSecret,
     dying_anywhere_while_the_engine_writes_the_report_changes_nothing: FeedbackSilent,
+    dying_anywhere_while_a_lesson_is_written_down_changes_nothing: FeedbackAddsLesson,
     dying_anywhere_while_code_is_judged_again_changes_nothing: FeedbackTouchesCode,
     dying_anywhere_while_broken_code_is_turned_down_changes_nothing: FeedbackBreaksCode,
     dying_anywhere_while_a_report_leaks_changes_nothing: FeedbackLeaksSecret,
@@ -2627,6 +2646,86 @@ fn dying_anywhere_while_a_planner_is_told_its_turn_changes_nothing() {
         Act::PlanHeedsOrderOnSecondTry,
         &End::Finished,
     );
+}
+
+// ---------------------------------------------------------------------------
+// What a campaign learns
+// ---------------------------------------------------------------------------
+
+#[test]
+fn what_an_iteration_learned_reaches_every_agent_of_the_next() {
+    let run = around(Act::FeedbackAddsLesson);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    // The lesson is part of the iteration's books: it is merged with the
+    // work, and nothing is judged again for it.
+    assert!(run.step_result(2, "feedback.gates.1").is_none());
+    let lessons = world::text(
+        &run.sim.base_files(),
+        treadmill_engine::names::LEARNINGS_FILE,
+    )
+    .unwrap();
+    assert_eq!(lessons, format!("{}\n", agents::lesson(2)));
+
+    let inner = run.sim.inner.borrow();
+    for phase in ["plan", "build"] {
+        let before = &inner.audit.prompts[&(2, phase)];
+        assert!(
+            before.contains("(`.treadmill/LEARNINGS.md` has no lessons yet.)"),
+            "{phase}: {before}"
+        );
+    }
+    for phase in ["plan", "build", "feedback"] {
+        let after = &inner.audit.prompts[&(3, phase)];
+        assert!(after.contains(&agents::lesson(2)), "{phase}: {after}");
+        assert!(!after.contains("has no lessons yet"), "{phase}: {after}");
+    }
+}
+
+#[test]
+fn lessons_beyond_the_limit_are_passed_on_from_the_end() {
+    // Each lesson is 58 bytes, and 59 with its line break. Two fit, three
+    // do not.
+    let config = config("breaker_threshold = 0\nlearnings_max_bytes = 120", "");
+    let mut run = Run::new(&config, |_| Act::FeedbackAddsLesson);
+    assert_eq!(run.drive(4), End::Finished);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 4]);
+    let inner = run.sim.inner.borrow();
+
+    let third = &inner.audit.prompts[&(3, "plan")];
+    assert!(third.contains(&agents::lesson(1)), "{third}");
+    assert!(third.contains(&agents::lesson(2)), "{third}");
+    assert!(!third.contains("no more than"), "{third}");
+
+    let fourth = &inner.audit.prompts[&(4, "plan")];
+    assert!(
+        fourth.contains(
+            "(`.treadmill/LEARNINGS.md` is 173 bytes long, and no more than 120 are passed on."
+        ),
+        "{fourth}"
+    );
+    assert!(!fourth.contains(&agents::lesson(1)), "{fourth}");
+    assert!(fourth.contains(&agents::lesson(2)), "{fourth}");
+    assert!(fourth.contains(&agents::lesson(3)), "{fourth}");
+    // Nothing is taken out of the file itself. That is for an agent to do,
+    // and for a person to see.
+    drop(inner);
+    let lessons = world::text(
+        &run.sim.base_files(),
+        treadmill_engine::names::LEARNINGS_FILE,
+    )
+    .unwrap();
+    assert_eq!(lessons.lines().count(), 4);
+}
+
+#[test]
+fn a_campaign_can_keep_its_lessons_out_of_the_prompts() {
+    let config = config("breaker_threshold = 0\nlearnings_max_bytes = 0", "");
+    let mut run = Run::new(&config, |_| Act::FeedbackAddsLesson);
+    assert_eq!(run.drive(2), End::Finished);
+    let inner = run.sim.inner.borrow();
+    let prompt = &inner.audit.prompts[&(2, "plan")];
+    assert!(!prompt.contains(&agents::lesson(1)), "{prompt}");
+    assert!(prompt.contains("loop.learnings_max_bytes is 0"), "{prompt}");
 }
 
 // ---------------------------------------------------------------------------

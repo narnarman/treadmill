@@ -59,7 +59,9 @@ impl Run<'_> {
 
             let mut values = self.values(iter, attempt)?;
             values.history = self.history(iter);
-            values.candidates = self.candidates(iter, &self.base()?)?.0.describe();
+            let base = self.base()?;
+            values.candidates = self.candidates(iter, &base)?.0.describe();
+            values.metrics = self.metrics_at(&base)?;
             values.problems = section(
                 "What was wrong with the previous attempt",
                 &if problems.is_empty() {

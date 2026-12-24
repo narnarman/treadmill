@@ -15,14 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use treadmill_agent::Rendered;
 use treadmill_core::{
-    Check, FailureKind, MAX_FINDINGS, Measured, PathChange, Phase, Plan, judge_metric,
-    measurement_fingerprint, scan_secrets, show_number, summarize,
+    Check, FailureKind, Lessons, MAX_FINDINGS, MAX_LEARNINGS_MAX_BYTES, Measured, PathChange,
+    Phase, Plan, judge_metric, measurement_fingerprint, scan_secrets, show_number, summarize,
 };
 use treadmill_git::Oid;
 
 use crate::names::{self, BACKLOG_DIR};
 use crate::prompts::Values;
-use crate::report::{Summary, failure_excerpt, gate_lines, gate_list, merge_rules};
+use crate::report::{Summary, failure_excerpt, gate_lines, gate_list, merge_rules, metrics_now};
 use crate::run::{Flow, Run, clip};
 
 /// Largest document of an iteration the engine reads, in bytes.
@@ -139,8 +139,45 @@ impl Run<'_> {
             backlog_dir: BACKLOG_DIR.to_owned(),
             gates: gate_list(&loaded.config),
             merge_rules: merge_rules(&loaded.config),
+            learnings: self.learnings(iter)?,
+            learnings_file: names::LEARNINGS_FILE.to_owned(),
             ..Values::default()
         })
+    }
+
+    /// What the campaign learned so far, as the agents of the iteration
+    /// are told it: the lessons file as the working tree has it now, or
+    /// its end when it is longer than the campaign passes on.
+    fn learnings(&self, iter: u64) -> Result<String, Flow> {
+        let max_bytes = self.loaded()?.config.learnings_max_bytes;
+        if max_bytes == 0 {
+            return Ok(format!(
+                "(This campaign does not pass on what is in `{}`: loop.learnings_max_bytes is 0.)",
+                names::LEARNINGS_FILE
+            ));
+        }
+        let file = self
+            .world
+            .workspace
+            .read(iter, names::LEARNINGS_FILE, MAX_LEARNINGS_MAX_BYTES)?
+            .unwrap_or_default();
+        let lessons = Lessons::of(&String::from_utf8_lossy(&file), max_bytes);
+        Ok(lessons.describe(names::LEARNINGS_FILE, max_bytes))
+    }
+
+    /// Where the campaign's metrics stand on `base`, for the plan prompt.
+    /// Read from the record; nothing is measured for it.
+    pub(crate) fn metrics_at(&self, base: &Oid) -> Result<String, Flow> {
+        let config = &self.loaded()?.config;
+        if config.metrics.is_empty() {
+            return Ok(String::new());
+        }
+        let fingerprint = measurement_fingerprint(&config.experiments, &config.metrics).to_string();
+        let found = self.measurement_on_record(base, &fingerprint);
+        Ok(metrics_now(
+            config,
+            found.as_ref().map(|found| found.metrics.as_slice()),
+        ))
     }
 
     pub(crate) fn render(&self, phase: Phase, values: &Values) -> Result<Rendered, Flow> {
