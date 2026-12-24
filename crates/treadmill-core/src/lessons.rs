@@ -61,6 +61,21 @@ impl Lessons {
         }
     }
 
+    /// The lessons of a file of `file_bytes` bytes of which only the `end`
+    /// was read. When that is not the whole file, its first line is taken
+    /// to be torn, and the length that is reported is the file's.
+    #[must_use]
+    pub fn of_end(end: &str, file_bytes: u64, max_bytes: usize) -> Self {
+        let whole = u64::try_from(end.len()).is_ok_and(|read| read >= file_bytes);
+        if whole {
+            return Self::of(end, max_bytes);
+        }
+        let rest = end.split_once('\n').map_or(end, |(_, rest)| rest);
+        let mut lessons = Self::of(rest, max_bytes);
+        lessons.cut_from = Some(usize::try_from(file_bytes).unwrap_or(usize::MAX));
+        lessons
+    }
+
     /// The lessons as an agent is told them. `path` is where the file is
     /// in the repository, and `max_bytes` what was passed to
     /// [`of`](Self::of).
@@ -97,6 +112,29 @@ mod tests {
         );
         assert_eq!(lessons.cut_from, None);
         assert_eq!(lessons.describe("L.md", 100), lessons.text);
+    }
+
+    #[test]
+    fn the_end_of_a_file_too_long_to_read_whole_still_gives_its_last_lessons() {
+        // Read whole: the same as `of`.
+        let whole = "- one\n- two\n";
+        assert_eq!(
+            Lessons::of_end(whole, whole.len() as u64, 100),
+            Lessons::of(whole, 100)
+        );
+        // Only the end was read, and it begins in the middle of a line.
+        let lessons = Lessons::of_end("rn line\n- newer\n- newest\n", 1_000_000, 100);
+        assert_eq!(lessons.text, "- newer\n- newest");
+        assert_eq!(lessons.cut_from, Some(1_000_000));
+        assert!(
+            lessons
+                .describe("L.md", 100)
+                .starts_with("(`L.md` is 1000000 bytes long, and no more than 100 are passed on."),
+        );
+        // What was read is cut again when it is still too long.
+        let lessons = Lessons::of_end("rn line\n- newer\n- newest\n", 1_000_000, 10);
+        assert_eq!(lessons.text, "- newest");
+        assert_eq!(lessons.cut_from, Some(1_000_000));
     }
 
     #[test]

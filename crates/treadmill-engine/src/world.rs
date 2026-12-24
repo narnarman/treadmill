@@ -14,7 +14,7 @@
 //! ```
 
 use std::fs;
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Seek as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -304,6 +304,32 @@ impl Workspace for GitWorkspace {
             .and_then(|opened| opened.take(limit).read_to_end(&mut bytes))
             .map_err(|error| io_error("cannot read", &file, &error))?;
         Ok(Some(bytes))
+    }
+
+    fn read_end(
+        &self,
+        iter: u64,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, PortError> {
+        let Some(file) = self.locate(iter, path, false)? else {
+            return Ok(None);
+        };
+        let length = match fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error("cannot look at", &file, &error)),
+        };
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let mut bytes = Vec::new();
+        fs::File::open(&file)
+            .and_then(|mut opened| {
+                opened.seek(io::SeekFrom::Start(length.saturating_sub(limit)))?;
+                opened.take(limit).read_to_end(&mut bytes)
+            })
+            .map_err(|error| io_error("cannot read", &file, &error))?;
+        Ok(Some((bytes, length)))
     }
 
     fn write(&self, iter: u64, path: &str, content: &[u8]) -> Result<(), PortError> {

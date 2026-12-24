@@ -170,8 +170,17 @@ impl Candidates {
     /// of the item as the planner's tree has it.
     #[must_use]
     pub fn refuse(&self, id: &str, on_base: bool, kind: WorkKind) -> Option<String> {
-        if self.allowed.iter().any(|item| item.id == id) {
-            return None;
+        if let Some(item) = self.allowed.iter().find(|item| item.id == id) {
+            // The order was worked out from the item as the base branch
+            // has it. A planner that rewrites its kind would get past the
+            // limit on kinds.
+            return (item.kind != kind).then(|| {
+                format!(
+                    "the item {id:?} is of the kind {:?} on the base branch, and the plan's                      tree says {:?}. A plan does not change the kind of an item that is                      already there",
+                    item.kind.as_str(),
+                    kind.as_str()
+                )
+            });
         }
         if let Some(aside) = self.set_aside.iter().find(|aside| aside.id == id) {
             return Some(format!(
@@ -200,8 +209,14 @@ impl Candidates {
         }
         // Nothing on the base branch can be chosen.
         if on_base {
-            // Not open: the caller says so in its own words.
-            return None;
+            // It is neither allowed nor set aside, so on the base branch
+            // it is not open: somebody closed it, blocked it or dropped
+            // it. The planner's tree says it is open, or the caller would
+            // not ask.
+            return Some(format!(
+                "the item {id:?} is not open on the base branch, and a plan does not open it                  again. {}",
+                self.instead()
+            ));
         }
         match self.held_back {
             Some(held) if held == kind => Some(format!(
@@ -476,7 +491,46 @@ mod tests {
         assert!(aside.allowed.is_empty());
         assert_eq!(aside.refuse("new", false, WorkKind::Bug), None);
         let refused = aside.refuse("old", true, WorkKind::Feature).unwrap();
-        assert!(refused.contains("write a new item"), "{refused}");
+        assert!(
+            refused.contains("is set aside") && refused.contains("write a new item"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_plan_cannot_get_past_the_order_by_rewriting_an_item_of_the_base_branch() {
+        let policy = SelectionPolicy::default();
+        // Three merges of docs in a row: docs stand back.
+        let streak = history(&[], Some((WorkKind::Docs, 3)));
+        let feature = item("feature", WorkKind::Feature, ItemSource::Ideation, 1);
+        let candidates = Candidates::of(std::slice::from_ref(&feature), &streak, &policy);
+        assert_eq!(candidates.refuse("feature", true, WorkKind::Feature), None);
+        // The allowed item, said to be docs by the planner's tree.
+        let refused = candidates.refuse("feature", true, WorkKind::Docs).unwrap();
+        assert!(
+            refused.contains("is of the kind \"feature\" on the base branch")
+                && refused.contains("says \"docs\""),
+            "{refused}"
+        );
+
+        // Nothing on the base branch is open. An item that is done or
+        // blocked there is not made open by the planner's tree saying so.
+        let mut done = item("done", WorkKind::Bug, ItemSource::Regression, 1);
+        done.status = ItemStatus::Done;
+        let mut blocked = item("blocked", WorkKind::Bug, ItemSource::Regression, 1);
+        blocked.status = ItemStatus::Blocked;
+        let none = Candidates::of(&[done, blocked], &WorkHistory::default(), &policy);
+        assert!(none.allowed.is_empty());
+        for id in ["done", "blocked"] {
+            let refused = none.refuse(id, true, WorkKind::Bug).unwrap();
+            assert!(
+                refused.contains("is not open on the base branch")
+                    && refused.contains("write a new item"),
+                "{refused}"
+            );
+        }
+        // A new item is what is left to plan.
+        assert_eq!(none.refuse("new", false, WorkKind::Bug), None);
     }
 
     #[test]

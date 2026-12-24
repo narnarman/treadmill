@@ -1490,6 +1490,22 @@ impl Workspace for Sim {
         })
     }
 
+    fn read_end(
+        &self,
+        iter: u64,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, PortError> {
+        self.look(|inner| {
+            Ok(inner.worktrees.get(&iter).and_then(|files| {
+                files.get(path).map(|blob| {
+                    let start = blob.bytes.len().saturating_sub(max_bytes);
+                    (blob.bytes[start..].to_vec(), blob.bytes.len() as u64)
+                })
+            }))
+        })
+    }
+
     fn write(&self, iter: u64, path: &str, content: &[u8]) -> Result<(), PortError> {
         self.effect(|inner| {
             let Some(files) = inner.worktrees.get_mut(&iter) else {

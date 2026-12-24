@@ -156,12 +156,14 @@ impl Run<'_> {
                 names::LEARNINGS_FILE
             ));
         }
-        let file = self
+        // The end of the file is what is passed on, so the end is what is
+        // read, however long the file has grown.
+        let (end, length) = self
             .world
             .workspace
-            .read(iter, names::LEARNINGS_FILE, MAX_LEARNINGS_MAX_BYTES)?
+            .read_end(iter, names::LEARNINGS_FILE, MAX_LEARNINGS_MAX_BYTES)?
             .unwrap_or_default();
-        let lessons = Lessons::of(&String::from_utf8_lossy(&file), max_bytes);
+        let lessons = Lessons::of_end(&String::from_utf8_lossy(&end), length, max_bytes);
         Ok(lessons.describe(names::LEARNINGS_FILE, max_bytes))
     }
 

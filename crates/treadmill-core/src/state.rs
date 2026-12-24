@@ -976,10 +976,18 @@ impl CampaignState {
                 if reason == WAIT_BACKOFF {
                     self.breaker.backoff_due = false;
                 }
+                // Waiting on for the same thing is one wait, however often
+                // the time of the next look is moved. Its beginning is
+                // what tells how long the campaign has waited.
+                let since = self
+                    .wait
+                    .as_ref()
+                    .filter(|wait| wait.reason == *reason)
+                    .map_or(at, |wait| wait.since);
                 self.wait = Some(Wait {
                     until: *until,
                     reason: reason.clone(),
-                    since: at,
+                    since,
                 });
             }
             Event::ItemReleased { item } => {
@@ -2068,6 +2076,36 @@ mod tests {
                 backoff_due: false,
             }
         );
+    }
+
+    #[test]
+    fn a_wait_that_goes_on_for_the_same_thing_keeps_its_beginning() {
+        let later = |seconds: u64| {
+            T0.checked_add(std::time::Duration::from_secs(seconds))
+                .unwrap()
+        };
+        let wait = |until: Option<Timestamp>, reason: &str| Event::WaitSet {
+            until,
+            reason: reason.into(),
+        };
+        let mut state = created();
+        state.apply(later(10), &wait(None, "human_review")).unwrap();
+        // The forge takes no requests for a while: the same wait, with a
+        // time for the next look, and then without one again.
+        state
+            .apply(later(20), &wait(Some(later(60)), "human_review"))
+            .unwrap();
+        state.apply(later(70), &wait(None, "human_review")).unwrap();
+        let waiting = state.wait.clone().unwrap();
+        assert_eq!((waiting.since, waiting.until), (later(10), None));
+
+        // Waiting for something else is another wait.
+        state.apply(later(80), &wait(None, "checks")).unwrap();
+        assert_eq!(state.wait.as_ref().unwrap().since, later(80));
+        // So is waiting for the same thing after the wait was over.
+        state.apply(later(90), &Event::WaitCleared {}).unwrap();
+        state.apply(later(95), &wait(None, "checks")).unwrap();
+        assert_eq!(state.wait.as_ref().unwrap().since, later(95));
     }
 
     #[test]
