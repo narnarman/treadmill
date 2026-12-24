@@ -14,7 +14,7 @@ use treadmill_agent::chat::{
     ApiError, ApiErrorKind, ChatRequest, Finish, Message, Reply, TokenUsage, ToolCall, ToolSpec,
 };
 use treadmill_agent::session::{
-    Asked, Clock, Hands, Limits, Model, Opening, Session, Stop, Stuck, run,
+    Asked, Clock, Hands, Limits, Model, Opening, Session, Stop, Stuck, compact, run,
 };
 use treadmill_agent::tools::ToolOutcome;
 
@@ -643,10 +643,20 @@ fn the_last_words_are_the_summary_or_the_last_text() {
     );
 }
 
+/// An argument long enough to be worth taking out of a conversation. The
+/// functions of the table give their argument back, so this is a long
+/// result as well.
+const LONG: &str = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\
+                    0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\
+                    0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\
+                    0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\
+                    0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+
 fn line() -> impl Strategy<Value = Asked> {
     let name = prop_oneof![Just("ok"), Just("fail"), Just("count"), Just("nope")];
-    let x = prop_oneof![Just("a"), Just("b"), Just("")];
+    let x = prop_oneof![Just("a"), Just("b"), Just(""), Just(LONG)];
     prop_oneof![
+        1 => Just(refused(ApiErrorKind::ContextOverflow, None)),
         6 => (name.clone(), x.clone()).prop_map(|(name, x)| call(name, x)),
         2 => (name, x).prop_map(|(name, x)| reply("", &[(name, &json!({"x": x}).to_string())], None)),
         2 => Just(reply("Thinking.", &[], Some((50, 5)))),
@@ -672,6 +682,9 @@ proptest! {
         max_secs in 0_u64..200,
         repeat_threshold in 0_u32..5,
         takes in 0_u64..3,
+        context_window in prop_oneof![Just(None), (1_u64..400).prop_map(Some)],
+        compact_percent in 0_u8..120,
+        keep_results in 0_usize..4,
     ) {
         let limits = Limits {
             max_turns,
@@ -679,12 +692,17 @@ proptest! {
             max_tokens,
             max_time: Duration::from_secs(max_secs),
             repeat_threshold,
+            context_window,
+            compact_percent,
+            keep_results,
             ..Limits::default()
         };
         let played = play_with(lines, &limits, |model, _| model.takes = Duration::from_secs(takes));
         let session = &played.session;
 
-        prop_assert!(!matches!(session.stop, Stop::Finished(_) | Stop::Refused(_) | Stop::Cancelled | Stop::ContextFull), "{:?}", session.stop);
+        prop_assert!(!matches!(session.stop, Stop::Finished(_) | Stop::Refused(_) | Stop::Cancelled), "{:?}", session.stop);
+        // Room is made once per turn or failed attempt at most.
+        prop_assert!(session.compactions <= session.asks);
         prop_assert!(session.turns <= max_turns);
         let bound = (u64::from(max_turns) + 1) * (u64::from(max_failures) + 1);
         prop_assert!(u64::from(session.asks) <= bound, "{} asks, bound {bound}", session.asks);
@@ -716,8 +734,233 @@ proptest! {
                 Message::User(_) | Message::System(_) => prop_assert!(open.is_empty()),
             }
         }
-        // The one exception: the time ran out between an answer and its
-        // calls. Nothing is asked after that, so nothing is left hanging.
-        prop_assert!(open.is_empty() || session.stop == Stop::TimeLimit, "{open:?}");
+        // The exceptions: the time ran out between an answer and its
+        // calls, or the answer was given without the whole conversation.
+        // Nothing is asked after that, so nothing is left hanging.
+        prop_assert!(
+            open.is_empty() || matches!(session.stop, Stop::TimeLimit | Stop::ContextFull),
+            "{open:?}"
+        );
     }
+}
+
+fn tool(id: &str, content: &str) -> Message {
+    Message::Tool {
+        call_id: id.to_owned(),
+        content: content.to_owned(),
+    }
+}
+
+fn asked(calls: &[(&str, &str, &str)]) -> Message {
+    Message::Assistant {
+        content: String::new(),
+        tool_calls: calls
+            .iter()
+            .map(|(id, name, arguments)| ToolCall {
+                id: (*id).to_owned(),
+                name: (*name).to_owned(),
+                arguments: (*arguments).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn room_is_made_by_taking_out_old_results_and_what_was_written_into_old_calls() {
+    let written = json!({"path": "a.txt", "content": LONG}).to_string();
+    let original = vec![
+        Message::System("Use the functions.".to_owned()),
+        Message::User(LONG.to_owned()),
+        asked(&[("c1", "read_file", r#"{"path":"a.txt"}"#)]),
+        tool("c1", LONG),
+        asked(&[("c2", "write_file", &written), ("c3", "list_dir", "{}")]),
+        tool("c2", "wrote a.txt"),
+        tool("c3", LONG),
+        Message::User("You are going in circles.".to_owned()),
+        asked(&[("c4", "write_file", &written)]),
+        tool("c4", LONG),
+    ];
+
+    let mut messages = original.clone();
+    let saved = compact(&mut messages, 1);
+
+    let before: usize = original.iter().map(|m| m.to_json().to_string().len()).sum();
+    let after: usize = messages.iter().map(|m| m.to_json().to_string().len()).sum();
+    assert!(saved > 1000, "{saved}");
+    assert_eq!(before - after, saved);
+    // What a person and the engine said stays, however long.
+    assert_eq!(messages[..3], original[..3]);
+    assert_eq!(messages[7], original[7]);
+    // Old results are replaced by a note of their length; short ones stay.
+    assert_eq!(
+        messages[3],
+        tool(
+            "c1",
+            "[removed to make room: this result was 500 bytes long. Call the function again if \
+             you need it.]"
+        )
+    );
+    assert_eq!(messages[5], original[5]);
+    assert_ne!(messages[6], original[6]);
+    // The long text written into an old call goes too, and the arguments
+    // stay an object with the short ones as they were.
+    let Message::Assistant { tool_calls, .. } = &messages[4] else {
+        panic!()
+    };
+    let arguments: Value = serde_json::from_str(&tool_calls[0].arguments).unwrap();
+    assert_eq!(arguments["path"], "a.txt");
+    assert_eq!(arguments["content"], "[removed to make room: 500 bytes]");
+    assert_eq!(tool_calls[1].arguments, "{}");
+    // The latest call and its result are untouched.
+    assert_eq!(messages[8..], original[8..]);
+
+    // Nothing is taken twice.
+    let once = messages.clone();
+    assert_eq!(compact(&mut messages, 1), 0);
+    assert_eq!(messages, once);
+    // With every result kept there is nothing to take.
+    let mut messages = original.clone();
+    assert_eq!(compact(&mut messages, 4), 0);
+    assert_eq!(messages, original);
+    // An answer whose calls are not all old keeps what it wrote: one of
+    // its results is still there to be read against it.
+    let mut messages = original.clone();
+    assert!(compact(&mut messages, 2) > 0);
+    assert_ne!(messages[3], original[3]);
+    assert_eq!(messages[4..], original[4..]);
+    let mut messages = original.clone();
+    // With none kept, the last one goes as well.
+    assert!(compact(&mut messages, 0) > saved);
+    assert!(
+        matches!(&messages[9], Message::Tool { content, .. } if content.starts_with("[removed"))
+    );
+}
+
+#[test]
+fn a_conversation_that_gets_full_loses_its_old_results_before_the_next_question() {
+    let limits = Limits {
+        context_window: Some(1000),
+        compact_percent: 70,
+        keep_results: 1,
+        ..Limits::default()
+    };
+    let long = |tokens| {
+        reply(
+            "",
+            &[("ok", &json!({"x": LONG}).to_string())],
+            Some((tokens, 10)),
+        )
+    };
+    let played = play(
+        vec![
+            long(100),
+            long(300),
+            long(695),
+            long(400),
+            call("finish", "Done."),
+        ],
+        &limits,
+    );
+
+    assert_eq!(played.session.stop, Stop::Finished("Done.".to_owned()));
+    assert_eq!(played.session.compactions, 1);
+    assert_eq!(played.calls, ["ok", "ok", "ok", "ok", "finish"]);
+    let results = |request: &ChatRequest| -> Vec<bool> {
+        request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool { content, .. } => Some(content.starts_with("[removed")),
+                _ => None,
+            })
+            .collect()
+    };
+    // Up to the third question nothing is taken: 310 of 1000 tokens is
+    // not full. The third answer was given at 705.
+    assert_eq!(results(&played.seen[2]), [false, false]);
+    // The fourth question has the latest result and notes for the others.
+    assert_eq!(results(&played.seen[3]), [true, true, false]);
+    // Nothing more is taken while there is room again.
+    assert_eq!(results(&played.seen[4]), [true, true, false, false]);
+
+    // Switched off, nothing is taken.
+    let off = Limits {
+        compact_percent: 100,
+        ..limits
+    };
+    let played = play(
+        vec![long(100), long(300), long(695), call("finish", "")],
+        &off,
+    );
+    assert_eq!(played.session.compactions, 0);
+    assert_eq!(results(&played.seen[3]), [false, false, false]);
+}
+
+#[test]
+fn a_conversation_the_server_will_not_take_is_shortened_and_sent_again() {
+    let long = || {
+        reply(
+            "",
+            &[("ok", &json!({"x": LONG}).to_string())],
+            Some((100, 10)),
+        )
+    };
+    // The server says it is too long.
+    let played = play(
+        vec![
+            long(),
+            long(),
+            long(),
+            refused(ApiErrorKind::ContextOverflow, None),
+            call("finish", "Done."),
+        ],
+        &Limits::default(),
+    );
+    assert_eq!(played.session.stop, Stop::Finished("Done.".to_owned()));
+    assert_eq!((played.session.turns, played.session.asks), (4, 5));
+    assert_eq!(played.session.compactions, 1);
+    let size = |request: &ChatRequest| request.to_json().to_string().len();
+    assert!(size(&played.seen[4]) + 1500 < size(&played.seen[3]));
+    // Not at once: the question waits for nothing, and it is the same one.
+    assert_eq!(played.slept, Vec::<Duration>::new());
+
+    // It says so again and again: when nothing is left to take, that is
+    // the end.
+    let played = play(
+        vec![
+            long(),
+            long(),
+            long(),
+            refused(ApiErrorKind::ContextOverflow, None),
+        ],
+        &Limits::default(),
+    );
+    assert_eq!(played.session.stop, Stop::ContextFull);
+    assert_eq!((played.session.turns, played.session.asks), (3, 5));
+
+    // The server cut the conversation without a word. The answer it gave
+    // then is thrown away with its calls, and asked for again.
+    let limits = Limits {
+        context_window: Some(4096),
+        ..Limits::default()
+    };
+    let played = play(
+        vec![
+            long(),
+            long(),
+            reply("", &[("count", "{}")], Some((4096, 5))),
+            call("finish", "Done."),
+        ],
+        &limits,
+    );
+    assert_eq!(played.session.stop, Stop::Finished("Done.".to_owned()));
+    assert_eq!(played.calls, ["ok", "ok", "finish"]);
+    assert_eq!(played.session.compactions, 1);
+    assert!(
+        !played.session.messages.iter().any(|message| matches!(
+            message,
+            Message::Assistant { tool_calls, .. } if tool_calls.iter().any(|call| call.name == "count")
+        )),
+        "the answer given without the whole conversation is on record"
+    );
 }

@@ -779,3 +779,89 @@ fn a_server_that_answers_in_one_piece_is_understood_as_well() {
         assert_eq!(asked_for_a_stream, lines.is_empty());
     }
 }
+
+#[test]
+fn a_conversation_the_server_refuses_as_too_long_is_shortened_and_goes_on() {
+    let too_long = json!({"code": 400, "type": "exceed_context_size_error",
+                          "message": "the request exceeds the available context size"});
+    let server = Server::start(vec![
+        calls("read_file", &json!({"path": "long.txt"})),
+        calls("read_file", &json!({"path": "long.txt", "start_line": 2})),
+        calls("read_file", &json!({"path": "notes.txt"})),
+        refuses("400 Bad Request", &[], &too_long),
+        finishes("Read it all."),
+    ]);
+    let desk = Desk::new();
+    fs::write(
+        desk.tree().join("long.txt"),
+        format!("{}\n{}\n", "a".repeat(900), "b".repeat(900)),
+    )
+    .unwrap();
+
+    let outcome = desk.call(Desk::executor(&server.base_url, ""), &Cancel::new());
+
+    assert_eq!(outcome.status, AgentStatus::Completed);
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 5);
+    let results = |body: &Value| -> Vec<String> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // What was refused had all three results in it.
+    let refused = results(&bodies[3]);
+    assert!(refused[0].contains(&"a".repeat(900)) && refused[1].contains(&"b".repeat(900)));
+    // What was sent instead has notes for the old ones and the latest whole.
+    let sent_again = results(&bodies[4]);
+    assert!(
+        sent_again[0].starts_with("[removed to make room"),
+        "{sent_again:?}"
+    );
+    assert!(
+        sent_again[1].starts_with("[removed to make room"),
+        "{sent_again:?}"
+    );
+    assert_eq!(sent_again[2], refused[2]);
+    assert!(
+        desk.record("stderr").contains("with room made 1 times"),
+        "{}",
+        desk.record("stderr")
+    );
+    // The record keeps the conversation as the model last saw it.
+    assert!(desk.record("stdout").contains("[removed to make room"));
+}
+
+#[test]
+fn a_preset_names_the_server_and_the_instructions_can_be_spelled_out() {
+    let server = Server::start(vec![finishes("Nothing to do."), finishes("Nothing to do.")]);
+    let desk = Desk::new();
+    let system = |server: &Server| {
+        server.bodies()[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let outcome = desk.call(Desk::executor(&server.base_url, ""), &Cancel::new());
+    assert_eq!(outcome.status, AgentStatus::Completed);
+    let short = system(&server);
+    assert!(!short.contains("Follow these steps"), "{short}");
+
+    // The preset brings the kind and an address; the table changes the
+    // address to the stand-in's and asks for the long instructions.
+    let text = format!(
+        "version = 1\n[campaign]\nname = \"t\"\n[executor.local]\npreset = \"llama-cpp\"\n\
+         base_url = \"{}\"\nmodel = \"stand-in\"\ninstructions = \"detailed\"\n",
+        server.base_url
+    );
+    let config = Config::from_toml_str(&text).unwrap_or_else(|error| panic!("{error}"));
+    let outcome = desk.call(config.executors[0].clone(), &Cancel::new());
+    assert_eq!(outcome.status, AgentStatus::Completed);
+    let detailed = system(&server);
+    assert!(detailed.starts_with(&short), "{detailed}");
+    assert!(detailed.contains("Follow these steps"), "{detailed}");
+}

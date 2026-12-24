@@ -24,10 +24,12 @@
 //!   command is split into words here, and its first word must be on the
 //!   list. With an empty list the function is not offered at all.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,6 +55,10 @@ pub struct ToolLimits {
     pub max_search_files: usize,
     /// Files larger than this are not searched.
     pub max_search_file_bytes: u64,
+    /// Largest file `read_file` and `edit_file` open, in bytes. A file is
+    /// read whole before a part of it is given, so this is what bounds the
+    /// memory of one call.
+    pub max_file_bytes: u64,
     /// Longest time a program started by `run` gets.
     pub run_timeout: Duration,
     /// Most bytes such a program may print before it is stopped.
@@ -68,14 +74,20 @@ impl Default for ToolLimits {
             max_matches: 80,
             max_search_files: 20_000,
             max_search_file_bytes: 1024 * 1024,
+            max_file_bytes: 16 * 1024 * 1024,
             run_timeout: Duration::from_secs(300),
             run_output_bytes: 8 * 1024 * 1024,
         }
     }
 }
 
-/// Directories `search` does not go into: the repository's own records and
-/// the places where build tools keep what they made. `search` does not read
+/// Longest list of files `search` takes from git, in bytes.
+const MAX_FILE_LIST_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Directories `search` does not go into where it has to walk the tree
+/// itself: the repository's own records and the places where build tools
+/// keep what they made. In a working tree of git it does not walk: it asks
+/// git for the files that are tracked or new and not ignored, and so follows
 /// `.gitignore`.
 pub const SKIPPED_DIRECTORIES: &[&str] = &[
     ".git",
@@ -399,7 +411,29 @@ impl Toolbox {
         if meta.is_dir() {
             return Err(format!("`{raw}` is a directory; use list_dir"));
         }
-        let bytes = fs::read(path).map_err(|error| missing(raw, &error))?;
+        if meta.len() > self.limits.max_file_bytes {
+            return Err(format!(
+                "`{raw}` has {} bytes, and files over {} bytes are not opened here; it is \
+                 probably not a file to read or edit by hand",
+                meta.len(),
+                self.limits.max_file_bytes
+            ));
+        }
+        // The size is asked again while reading: a file can grow, and some
+        // files (in /proc, or a pipe behind a link) report no size at all.
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| {
+                file.take(self.limits.max_file_bytes.saturating_add(1))
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|error| missing(raw, &error))?;
+        if bytes.len() as u64 > self.limits.max_file_bytes {
+            return Err(format!(
+                "`{raw}` has more than {} bytes, and such files are not opened here",
+                self.limits.max_file_bytes
+            ));
+        }
         String::from_utf8(bytes).map_err(|_| format!("`{raw}` is not a text file"))
     }
 
@@ -518,7 +552,20 @@ impl Toolbox {
         let mut cut = None;
         // Depth first, in the order of the names, so that the same search
         // gives the same answer.
-        let mut pending = vec![start];
+        // A file that is named is searched whatever git thinks of it.
+        let listed = if start.is_dir() {
+            self.files_git_knows(&start)
+        } else {
+            None
+        };
+        let mut pending = match listed {
+            Some(mut files) => {
+                files.sort();
+                files.reverse();
+                files
+            }
+            None => vec![start],
+        };
         'files: while let Some(path) = pending.pop() {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
@@ -588,6 +635,105 @@ impl Toolbox {
             let _ = write!(answer, "\n[{reason}]");
         }
         Ok(answer)
+    }
+
+    /// The files below `start` that git tracks or would add: everything but
+    /// what `.gitignore` leaves out. `None` when the tree is not a working
+    /// tree of git, when git is not there, or when the list is too long to
+    /// take; the caller then walks the tree itself.
+    fn files_git_knows(&self, start: &Path) -> Option<Vec<PathBuf>> {
+        let below = start.strip_prefix(&self.root).ok()?;
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+        let file = |stream: &str| {
+            self.scratch
+                .join(format!("files-{}-{serial}.{stream}", std::process::id()))
+        };
+        let (stdout, stderr) = (file("out"), file("err"));
+        let mut args: Vec<OsString> = [
+            // Nothing a configuration could name is run for this question.
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        args.push(if below.as_os_str().is_empty() {
+            OsString::from(".")
+        } else {
+            below.as_os_str().to_owned()
+        });
+        let spec = Spec {
+            program: OsString::from("git"),
+            args,
+            cwd: Some(self.root.clone()),
+            stdin: Stdin::Empty,
+            env: Env {
+                inherit: BASE_ENVIRONMENT.iter().map(OsString::from).collect(),
+                set: vec![
+                    ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                    ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
+                ],
+            },
+            limits: Limits {
+                timeout: Duration::from_secs(20),
+                idle_timeout: None,
+                max_output_bytes: Some(MAX_FILE_LIST_BYTES),
+                term_grace: Duration::from_secs(2),
+                drain_timeout: Duration::from_secs(2),
+            },
+            capture: Capture {
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+                max_bytes: MAX_FILE_LIST_BYTES,
+            },
+        };
+        let outcome = treadmill_proc::run(&spec, &Cancel::new());
+        let listed = fs::read(&stdout);
+        let _ = fs::remove_file(&stdout);
+        let _ = fs::remove_file(&stderr);
+        if !matches!(outcome.ok()?.end, End::Exited { code: 0 }) {
+            return None;
+        }
+        // Git lists what its index names, whatever is on the disk now: a
+        // directory that was replaced by a link still has its files
+        // listed, and opening one of those would follow the link out of
+        // the tree. A walk never goes into a link, and neither does this.
+        let mut real: HashMap<PathBuf, bool> = HashMap::new();
+        Some(
+            listed
+                .ok()?
+                .split(|byte| *byte == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| Path::new(std::ffi::OsStr::from_bytes(name)))
+                .filter(|name| {
+                    name.parent()
+                        .is_none_or(|parent| self.is_real_directory(parent, &mut real))
+                })
+                .map(|name| self.root.join(name))
+                .collect(),
+        )
+    }
+
+    /// Whether `relative`, a path below the root, is a directory with no
+    /// symbolic link on the way to it. `known` remembers the answers.
+    fn is_real_directory(&self, relative: &Path, known: &mut HashMap<PathBuf, bool>) -> bool {
+        if relative.as_os_str().is_empty() {
+            return true;
+        }
+        if let Some(answer) = known.get(relative) {
+            return *answer;
+        }
+        let answer = relative
+            .parent()
+            .is_none_or(|parent| self.is_real_directory(parent, known))
+            && fs::symlink_metadata(self.root.join(relative)).is_ok_and(|meta| meta.is_dir());
+        known.insert(relative.to_owned(), answer);
+        answer
     }
 
     /// Puts `content` in the place of a file in one step, so that a reader

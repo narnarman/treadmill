@@ -38,7 +38,7 @@
 | `sandbox.kind` | 문자열 | `"none"` | 지금은 `"none"`만 받는다(M6에서 `bwrap`, `podman`) |
 | `sandbox.env_allow` | 문자열 목록 | `[]` | 게이트에 추가로 넘길 환경 변수 이름 |
 | `executor.<이름>.kind` | 문자열 | 필수(프리셋이 주면 생략) | `"command"`는 에이전트 프로그램을 띄운다. `"openai-compat"`은 엔진의 내장 에이전트가 모델 서버에 직접 묻는다(M5 4부). 한 종류의 키를 다른 종류에 적으면 오류다 |
-| `executor.<이름>.preset` | 문자열 | 없음 | `claude-code` 또는 `codex`. 아래 키 중 적지 않은 것을 프리셋이 채운다 |
+| `executor.<이름>.preset` | 문자열 | 없음 | 에이전트 프로그램은 `claude-code`, `codex`. 모델 서버는 `ollama`, `llama-cpp`, `vllm`(종류와 그 서버의 기본 주소를 준다. `model`은 적어야 한다). 아래 키 중 적지 않은 것을 프리셋이 채운다 |
 | `executor.<이름>.argv` | 문자열 목록 | `command`에서 필수(프리셋이 주면 생략) | 프로그램과 인자. 셸을 거치지 않는다. `{prompt_file}`, `{last_message_file}` 자리표시자 |
 | `executor.<이름>.prompt_via` | `stdin`, `arg`, `file` | `stdin` | 프롬프트 전달 방식. `{prompt_file}`은 `file`에서만 쓸 수 있다 |
 | `executor.<이름>.usage_parser` | `none`, `claude-json`, `codex-jsonl` | `none` | 출력에서 사용량을 읽는 방식 |
@@ -51,7 +51,8 @@
 | `executor.<이름>.model` | 문자열 | `openai-compat`에서 필수 | 서버가 아는 모델 이름 |
 | `executor.<이름>.api_key_env` | 문자열 | 없음 | 키가 든 환경 변수의 **이름**. 적었는데 변수가 없으면 호출을 시작하지 않는다. 키 자체를 적으면 오류이고 문구는 그 값을 다시 찍지 않는다 |
 | `executor.<이름>.allow_plain_http` | 참거짓 | `false` | 다른 기계의 `http://` 주소를 받는다. 프롬프트, 코드, 키가 평문으로 지나간다 |
-| `executor.<이름>.context_window` | 정수 | 없음 | 서버에 올린 모델의 컨텍스트 크기(토큰). 1024 이상. 서버가 센 질문이 이 크기에 닿으면 호출을 끝낸다. 넘치는 대화를 말없이 잘라 내는 서버(Ollama)에서는 이것이 유일한 방어라, 없으면 `doctor`가 경고한다 |
+| `executor.<이름>.instructions` | `short`, `detailed` | `short` | 모델에게 일하는 방법을 얼마나 풀어 말할지. `detailed`는 순서를 한 줄씩 적는다. 길을 잃는 작은 모델에 써 본다 |
+| `executor.<이름>.context_window` | 정수 | 없음 | 서버에 올린 모델의 컨텍스트 크기(토큰). 1024 이상. 서버가 센 토큰이 이 크기의 70%에 닿으면 오래된 도구 출력을 대화에서 뺀다. 질문이 이 크기에 닿으면 그 답을 버리고 더 빼서 다시 묻고, 뺄 것이 없으면 호출을 끝낸다. 넘치는 대화를 말없이 잘라 내는 서버(Ollama)에서는 이것이 유일한 방어라, 없으면 `doctor`가 경고한다 |
 | `executor.<이름>.max_turns` | 정수 | `60` | 호출 하나에서 모델이 답하는 횟수의 상한. 1에서 10000 |
 | `executor.<이름>.max_tokens` | 정수 | `2000000` | 호출 하나에서 보내고 받는 토큰의 상한. 서버가 센 것만 센다 |
 | `executor.<이름>.max_answer_tokens` | 정수 | 없음(서버의 기본) | 답 하나의 토큰 상한. `context_window`보다 작아야 한다 |
@@ -155,8 +156,7 @@ timeout = "45m"                      # 적은 키는 프리셋의 값을 바꾼�
 idle_timeout = "10m"
 
 [executor.local]
-kind = "openai-compat"
-base_url = "http://127.0.0.1:11434/v1"
+preset = "ollama"                    # kind와 기본 주소(http://127.0.0.1:11434/v1)를 준다
 model = "…"
 context_window = 32768
 max_turns = 60

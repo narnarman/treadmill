@@ -1,0 +1,21 @@
+# llama.cpp's `llama-server`.
+#
+# Checked against the documentation on the day below, not against a running
+# server. `treadmill doctor` asks the server for its models.
+#
+#   https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md
+version = 1
+checked = "2026-12-24"
+
+[executor]
+kind = "openai-compat"
+# Where `llama-server` listens unless it is told otherwise.
+base_url = "http://127.0.0.1:8080/v1"
+# `model` is yours to set. The server answers for the one model it was
+# started with, under the name `treadmill doctor` lists.
+#
+# Start the server with `--jinja`: without it the model's calls of functions
+# are not read. Set `context_window` to the size the server was started
+# with; a conversation that outgrows it is refused, and the engine then
+# takes old results out and asks again.
+idle_timeout = "10m"

@@ -180,6 +180,31 @@ pub struct ApiConfig {
     /// The programs the model may start with its `run` tool, by name. Empty
     /// means the tool is not offered.
     pub run_allow: Vec<String>,
+    /// How much the model is told about the way to work.
+    pub instructions: Instructions,
+}
+
+/// How much an `openai-compat` executor tells its model before the task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Instructions {
+    /// A few sentences. Every token of them is sent again with every
+    /// question, and a capable model needs no more.
+    #[default]
+    Short,
+    /// The same with the steps spelled out one by one, for a model that
+    /// loses its way without them.
+    Detailed,
+}
+
+impl Instructions {
+    /// The name in the configuration.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::Detailed => "detailed",
+        }
+    }
 }
 
 impl ApiConfig {
@@ -253,7 +278,7 @@ struct Preset {
     text: &'static str,
 }
 
-const PRESETS: [Preset; 2] = [
+const PRESETS: [Preset; 5] = [
     Preset {
         name: "claude-code",
         text: include_str!("../../presets/claude-code.toml"),
@@ -261,6 +286,18 @@ const PRESETS: [Preset; 2] = [
     Preset {
         name: "codex",
         text: include_str!("../../presets/codex.toml"),
+    },
+    Preset {
+        name: "llama-cpp",
+        text: include_str!("../../presets/llama-cpp.toml"),
+    },
+    Preset {
+        name: "ollama",
+        text: include_str!("../../presets/ollama.toml"),
+    },
+    Preset {
+        name: "vllm",
+        text: include_str!("../../presets/vllm.toml"),
     },
 ];
 
@@ -313,6 +350,7 @@ pub(super) struct RawExecutor {
     temperature: Option<f64>,
     stream: Option<bool>,
     run_allow: Option<Vec<String>>,
+    instructions: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -356,6 +394,7 @@ impl RawExecutor {
             temperature: self.temperature.or(base.temperature),
             stream: self.stream.or(base.stream),
             run_allow: self.run_allow.or(base.run_allow),
+            instructions: self.instructions.or(base.instructions),
         }
     }
 
@@ -381,6 +420,7 @@ impl RawExecutor {
             ("temperature", self.temperature.is_some()),
             ("stream", self.stream.is_some()),
             ("run_allow", self.run_allow.is_some()),
+            ("instructions", self.instructions.is_some()),
         ];
         let foreign: &[(&'static str, bool)] = if is_api { &command } else { &api };
         foreign
@@ -539,7 +579,20 @@ impl RawExecutor {
             );
         }
 
+        let instructions = match self.instructions.as_deref() {
+            None | Some("short") => Instructions::Short,
+            Some("detailed") => Instructions::Detailed,
+            Some(other) => {
+                problems.add(
+                    key("instructions"),
+                    format!("{other:?} is not a way to instruct; use \"short\" or \"detailed\""),
+                );
+                Instructions::Short
+            }
+        };
+
         ApiConfig {
+            instructions,
             base_url,
             model,
             api_key_env,
@@ -880,21 +933,40 @@ mod tests {
     fn every_shipped_preset_is_a_valid_executor() {
         for name in preset_names() {
             let mut problems = Problems::default();
+            let for_a_server = ["llama-cpp", "ollama", "vllm"].contains(&name);
             let raw = RawExecutor {
                 preset: Some(name.to_owned()),
+                // The one thing no preset can know.
+                model: for_a_server.then(|| "some-model".to_owned()),
                 ..RawExecutor::default()
             };
             let executor = raw.check("agent", &mut problems);
             assert!(problems.0.is_empty(), "{name}: {:?}", problems.0);
             assert_eq!(executor.preset, Some((name.to_owned(), 1)));
-            assert!(!executor.argv.is_empty());
             // An agent that hangs must not hold the loop for the whole
-            // timeout, and one that reports nothing cannot be budgeted.
+            // timeout.
             assert!(executor.idle_timeout.is_some(), "{name}");
-            assert_ne!(executor.usage_parser, UsageParser::None, "{name}");
-            assert!(!executor.limit_patterns.is_empty(), "{name}");
             assert!(preset_text(name).is_some_and(|text| text.contains("checked = ")));
+            if for_a_server {
+                let api = executor.api.as_ref().unwrap();
+                assert!(is_loopback_http(&api.base_url), "{name}");
+                assert!(executor.argv.is_empty());
+            } else {
+                assert!(!executor.argv.is_empty());
+                // One that reports nothing cannot be budgeted.
+                assert_ne!(executor.usage_parser, UsageParser::None, "{name}");
+                assert!(!executor.limit_patterns.is_empty(), "{name}");
+            }
         }
+        // A preset for a server still needs the name of the model.
+        let mut problems = Problems::default();
+        let raw = RawExecutor {
+            preset: Some("ollama".to_owned()),
+            ..RawExecutor::default()
+        };
+        let _ = raw.check("agent", &mut problems);
+        assert_eq!(problems.0.len(), 1, "{:?}", problems.0);
+        assert_eq!(problems.0[0].key, "executor.agent.model");
         assert_eq!(preset_text("nothing"), None);
     }
 
@@ -1038,7 +1110,7 @@ mod tests {
         assert_problem(
             "[executor.a]\npreset = \"clade-code\"\n",
             "executor.a.preset",
-            "the presets are claude-code, codex",
+            "the presets are claude-code, codex, llama-cpp, ollama, vllm",
         );
         assert_problem(
             "[executor.a]\nargv = [\"x\"]\n",
@@ -1294,6 +1366,7 @@ mod tests {
                     temperature_milli: None,
                     stream: true,
                     run_allow: vec![],
+                    instructions: Instructions::Short,
                 }),
             }]
         );
@@ -1423,6 +1496,19 @@ mod tests {
                 "not the name of a program",
             );
         }
+        assert_problem(
+            &with("instructions = \"long\"\n"),
+            "executor.local.instructions",
+            "use \"short\" or \"detailed\"",
+        );
+        assert_eq!(
+            parse(&with("instructions = \"detailed\"\n")).executors[0]
+                .api
+                .as_ref()
+                .unwrap()
+                .instructions,
+            Instructions::Detailed
+        );
         assert_problem(
             &with("env_allow = [\"HOME\"]\n"),
             "executor.local.env_allow",

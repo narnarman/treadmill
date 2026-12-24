@@ -1,0 +1,23 @@
+# Ollama, asked through its OpenAI-compatible API.
+#
+# Checked against the documentation on the day below, not against a running
+# server. `treadmill doctor` asks the server for its models.
+#
+#   https://docs.ollama.com/api/openai-compatibility
+#   https://docs.ollama.com/context-length
+version = 1
+checked = "2026-12-24"
+
+[executor]
+kind = "openai-compat"
+# Where `ollama serve` listens unless it is told otherwise.
+base_url = "http://127.0.0.1:11434/v1"
+# `model` is yours to set: a name from `ollama list`, of a model that can
+# call tools.
+#
+# Set `context_window` as well, to what `ollama ps` shows in its CONTEXT
+# column. Ollama picks the size from the memory of the machine (4k below
+# 24 GiB of VRAM) unless OLLAMA_CONTEXT_LENGTH says otherwise, and it cuts a
+# conversation that does not fit without saying so. The engine can only
+# notice that by this number.
+idle_timeout = "10m"
