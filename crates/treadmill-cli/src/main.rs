@@ -11,8 +11,10 @@ mod cli;
 mod commands;
 mod engine;
 mod error;
+mod heartbeat;
 mod paths;
 mod signals;
+mod watchdog;
 
 use std::error::Error as _;
 use std::io::Write as _;

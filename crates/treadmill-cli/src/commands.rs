@@ -21,6 +21,7 @@ use crate::cli::{
 };
 use crate::engine;
 use crate::error::CliError;
+use crate::heartbeat::{self, Beat};
 use crate::paths::{Env, resolve_state_dir, validate_campaign_name};
 
 /// Longest accepted mission, in bytes. A mission is a sentence or a
@@ -82,6 +83,11 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         Command::Pause { reason } => hold(&layout()?, campaign, StopAction::Pause, reason, now, io),
         Command::Stop { reason } => hold(&layout()?, campaign, StopAction::Stop, reason, now, io),
         Command::Resume => resume(&layout()?, campaign, now, io),
+        Command::Watchdog {
+            no_progress,
+            max_wait,
+            json,
+        } => crate::watchdog::watchdog(&layout()?, no_progress, max_wait, *json, now, io),
         Command::Backlog {
             command: BacklogCommand::Release { item },
         } => release(&layout()?, campaign, item, now, io),
@@ -455,15 +461,18 @@ fn status(
                 "torn_tail_bytes": report.torn_tail.as_ref().map_or(0, |tail| tail.bytes),
             },
             "state": state,
+            "heartbeat": heartbeat::read(layout.root()),
             "next": next,
             "warnings": warnings,
         }));
     }
 
+    let beat = heartbeat::read(layout.root());
     let seen = Seen {
         engine,
         engine_pid,
         request: request.as_ref(),
+        beat: beat.as_ref(),
     };
     for line in render_status(&state, &report, &seen, &next) {
         io.say(format_args!("{line}"))?;
@@ -486,6 +495,7 @@ struct Seen<'a> {
     engine: Engine,
     engine_pid: Option<u32>,
     request: Option<&'a StopRequest>,
+    beat: Option<&'a Beat>,
 }
 
 pub(crate) fn plural(count: u64, one: &str, many: &str) -> String {
@@ -679,6 +689,23 @@ fn render_status(
             (Engine::Unknown, _) => "unknown (the lock cannot be probed)".to_owned(),
         },
     );
+    // What a running engine says about itself. Left out when none runs:
+    // the file of an engine that is gone says nothing about now.
+    if let (Engine::Running, Some(beat)) = (seen.engine, seen.beat) {
+        row(
+            "heartbeat",
+            format!(
+                "{}{}{}",
+                beat.beat_at,
+                match (&beat.step, beat.step_started_at) {
+                    (Some(step), Some(since)) => format!("; in the step {step} since {since}"),
+                    _ => String::new(),
+                },
+                beat.last_progress_at
+                    .map_or_else(String::new, |at| format!("; last record at {at}"))
+            ),
+        );
+    }
     if let Some(request) = seen.request {
         row(
             "request",

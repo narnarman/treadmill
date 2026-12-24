@@ -24,6 +24,8 @@ pub(crate) mod exit {
     pub(crate) const BUSY: u8 = 5;
     /// The campaign is not in a state that allows the command.
     pub(crate) const NOT_ALLOWED: u8 = 6;
+    /// The watchdog found something a person should hear about.
+    pub(crate) const ALARM: u8 = 7;
 }
 
 /// Shown at the end of `--help`.
@@ -37,7 +39,8 @@ Exit codes:
   3  the ledger is damaged, lost records, or needs a newer version
   4  for `tick`: the campaign is halted and waits for `resume`
   5  another treadmill process is using the campaign
-  6  the campaign's state does not allow the command";
+  6  the campaign's state does not allow the command
+  7  for `watchdog`: the campaign needs a person";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CliError {
@@ -97,6 +100,9 @@ pub(crate) enum CliError {
     /// `doctor` found something that keeps the campaign from running.
     #[error("{0}")]
     ChecksFailed(String),
+    /// `watchdog` found something a person should hear about.
+    #[error("{}", .0.join("\n"))]
+    Alarm(Vec<String>),
     /// A file system operation outside the ledger failed.
     #[error("{context}: {source}")]
     Io {
@@ -144,6 +150,7 @@ impl CliError {
             | Self::Trouble(_)
             | Self::ChecksFailed(_) => exit::FAILURE,
             Self::Halted(_) => exit::HALTED,
+            Self::Alarm(_) => exit::ALARM,
             Self::Ledger(error) => match error {
                 LedgerError::Corrupt { .. }
                 | LedgerError::UnsupportedVersion { .. }

@@ -26,6 +26,7 @@ const FAILURE: i32 = 1;
 const USAGE: i32 = 2;
 const HALTED: i32 = 4;
 const NOT_ALLOWED: i32 = 6;
+const ALARM: i32 = 7;
 const DIED: i32 = treadmill_failpoint::EXIT_CODE;
 
 const MISSION: &str = "Keep adding small pieces of work.";
@@ -1026,6 +1027,19 @@ fn an_agent_that_does_nothing_halts_the_campaign_through_the_breaker() {
     let again = bench.run(&["tick"]);
     assert_eq!(again.code, HALTED);
     assert_eq!(bench.records().len(), records);
+    // The watchdog says so however short the halt has been, and writes
+    // nothing either.
+    let alarm = bench.run(&["watchdog"]);
+    assert_eq!(alarm.code, ALARM, "{}", alarm.stderr);
+    assert!(
+        alarm.stderr.contains("the campaign is halted since ")
+            && alarm
+                .stderr
+                .contains(": circuit breaker, after 3 failed iterations in a row."),
+        "{}",
+        alarm.stderr
+    );
+    assert_eq!(bench.records().len(), records);
 
     let resume = bench.ok(&["resume"]).stdout;
     assert!(resume.contains("on probation"), "{resume}");
@@ -1769,6 +1783,86 @@ fn wait_until_building(bench: &Bench) {
 
 fn let_the_builder_go(bench: &Bench) {
     fs::write(bench.home().join("go"), "").unwrap();
+}
+
+#[test]
+fn an_engine_at_work_shows_a_sign_of_life_and_a_watchdog_says_when_it_is_quiet() {
+    let bench = patient_bench();
+    // A campaign nothing was asked of yet has nothing to be late with.
+    let quiet = bench.ok(&["watchdog"]);
+    assert!(
+        quiet.stdout.contains("nothing to report"),
+        "{}",
+        quiet.stdout
+    );
+
+    let child = bench.spawn(&["tick", "--max-iterations", "1"]);
+    let pid = child.id();
+    wait_until_building(&bench);
+    let at_work = wait_for("the heartbeat to name the step", || {
+        let status = bench.status();
+        (status["heartbeat"]["step"] == "build.agent.1").then_some(status)
+    });
+    let beat = &at_work["heartbeat"];
+    assert_eq!(beat["pid"], pid, "{beat}");
+    assert_eq!(
+        (&beat["iter"], &beat["phase"]),
+        (&1.into(), &"build".into())
+    );
+    assert!(beat["ended_at"].is_null(), "{beat}");
+    assert_eq!(beat["seq"], at_work["ledger"]["head"]["seq"], "{at_work}");
+    let shown = bench.ok(&["status"]).stdout;
+    assert!(
+        shown.contains("; in the step build.agent.1 since "),
+        "{shown}"
+    );
+
+    // An engine that is alive and records nothing for too long may be
+    // stuck. The watchdog says so, and by its exit code.
+    std::thread::sleep(Duration::from_millis(1100));
+    let stuck = bench.run(&["watchdog", "--no-progress", "1s", "--json"]);
+    assert_eq!(stuck.code, ALARM, "{}\n{}", stuck.stdout, stuck.stderr);
+    let said: Value = serde_json::from_str(&stuck.stdout).unwrap();
+    assert_eq!(said["campaign"], "demo");
+    let finding = said["findings"][0].as_str().unwrap();
+    assert!(
+        finding.starts_with(&format!(
+            "an engine is running (process {pid}) and has recorded nothing for "
+        )),
+        "{finding}"
+    );
+    assert!(
+        finding.contains("it is in the step build.agent.1 since "),
+        "{finding}"
+    );
+    // With the limits it has unless it is told otherwise, all is well.
+    bench.ok(&["watchdog"]);
+
+    let_the_builder_go(&bench);
+    let tick = finish(child);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert_eq!(bench.outcomes(), ["merged"]);
+
+    // The engine said when it let go, and nothing speaks for it now.
+    let after = bench.status();
+    assert!(after["heartbeat"]["ended_at"].is_string(), "{after}");
+    assert!(!bench.ok(&["status"]).stdout.contains("heartbeat"));
+
+    // Nobody runs the next tick. After long enough that is worth a word.
+    std::thread::sleep(Duration::from_millis(1100));
+    let gone = bench.run(&["watchdog", "--no-progress", "1s"]);
+    assert_eq!(gone.code, ALARM, "{}\n{}", gone.stdout, gone.stderr);
+    assert!(
+        gone.stderr.contains("and no engine shows a sign of life"),
+        "{}",
+        gone.stderr
+    );
+    // A campaign a person paused is quiet on purpose.
+    bench.ok(&["pause"]);
+    bench.ok(&["watchdog", "--no-progress", "1s"]);
+    bench.ok(&["resume"]);
+    let wrong = bench.run(&["watchdog", "--no-progress", "soon"]);
+    assert_eq!(wrong.code, USAGE, "{}", wrong.stderr);
 }
 
 #[test]

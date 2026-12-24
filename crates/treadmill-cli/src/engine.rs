@@ -37,6 +37,7 @@ use crate::campaign::{AnchorPolicy, Campaign, Layout, replay_into};
 use crate::cli::TickArgs;
 use crate::commands::{Io, check_name, describe_halt, plural, report_open_notes};
 use crate::error::CliError;
+use crate::heartbeat::Heartbeat;
 use crate::signals::cancel_on_termination;
 
 /// How often a running tick looks for a request to stop.
@@ -562,6 +563,11 @@ pub(crate) fn tick(
 
     let result = {
         let _watcher = Watcher::start(layout.root(), cancel.clone());
+        // The sign of life is given while the engine has the campaign, and
+        // ends with a last word when it lets go.
+        let (_heartbeat, pulse) =
+            Heartbeat::start(layout.root(), now, campaign.seq(), campaign.state());
+        campaign.watch(pulse);
         treadmill_engine::tick(
             World {
                 host: &parts.host,

@@ -102,6 +102,27 @@ pub(crate) enum Command {
     },
     /// Let a paused or halted campaign continue.
     Resume,
+    /// Say whether the campaign has been quiet for too long.
+    ///
+    /// For a timer of its own, beside the one that runs `tick`: this is
+    /// what tells a person when the engine or its timer is gone. It reads
+    /// the snapshot of the state and the engine's sign of life, takes no
+    /// lock and changes nothing. It ends with exit code 7, and says why,
+    /// when the campaign is halted, when an active campaign has recorded
+    /// nothing for longer than --no-progress, or when it has waited for
+    /// the same thing for longer than --max-wait. A paused campaign is
+    /// never reported.
+    Watchdog {
+        /// How long an active campaign may record nothing.
+        #[arg(long, value_name = "DURATION", default_value = crate::watchdog::DEFAULT_NO_PROGRESS)]
+        no_progress: String,
+        /// How long a campaign may wait for one thing.
+        #[arg(long, value_name = "DURATION", default_value = crate::watchdog::DEFAULT_MAX_WAIT)]
+        max_wait: String,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Decide about items of the backlog.
     Backlog {
         #[command(subcommand)]
