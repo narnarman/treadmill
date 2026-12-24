@@ -37,6 +37,7 @@ mod config;
 mod decide;
 mod event;
 mod fingerprint;
+mod lessons;
 mod merge;
 mod metrics;
 mod normalize;
@@ -75,6 +76,7 @@ pub use event::{
     WAIT_REVIEW, WAIT_STOP, waits_for_a_person,
 };
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
+pub use lessons::{DEFAULT_LEARNINGS_MAX_BYTES, Lessons, MAX_LEARNINGS_MAX_BYTES};
 pub use merge::{
     ChangedPath, Concern, DEFAULT_DEPENDENCY_PATHS, DEFAULT_PROTECTED_PATHS, DependencyPolicy,
     MAX_LISTED_PATHS, MAX_PATTERN_LEN, MergeConfig, MergeDecision, MergeInput, MergeMode,

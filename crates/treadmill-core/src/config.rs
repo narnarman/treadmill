@@ -33,6 +33,7 @@ use serde::Deserialize;
 use crate::backoff::Backoff;
 use crate::budget::{BudgetPolicy, Limits};
 use crate::decide::Policy;
+use crate::lessons::{DEFAULT_LEARNINGS_MAX_BYTES, MAX_LEARNINGS_MAX_BYTES};
 use crate::merge::{DependencyPolicy, MergeConfig, MergeMode, pattern_problem};
 use crate::metrics::{
     Aggregate, Direction, ExperimentConfig, MAX_EXPERIMENTS, MAX_METRICS, MAX_TRIALS, MetricConfig,
@@ -88,6 +89,9 @@ pub struct Config {
     pub max_agent_attempts: u32,
     /// Which backlog item an iteration may take up.
     pub selection: SelectionPolicy,
+    /// How many bytes of the lessons file are put into a prompt. Zero when
+    /// the lessons are not passed on.
+    pub learnings_max_bytes: usize,
     /// The gates, in the order they are declared and run.
     pub gates: Vec<GateConfig>,
     /// The experiments, in the order they are declared and run.
@@ -679,6 +683,7 @@ struct RawLoop {
     item_max_attempts: Option<i64>,
     kind_max_streak: Option<i64>,
     streak_kinds: Option<Vec<String>>,
+    learnings_max_bytes: Option<i64>,
     no_progress: Option<RawNoProgress>,
 }
 
@@ -782,6 +787,19 @@ impl RawConfig {
             );
         }
         let selection = self.loop_control.selection(problems);
+        let learnings_max_bytes = match self.loop_control.learnings_max_bytes.take() {
+            None => DEFAULT_LEARNINGS_MAX_BYTES,
+            Some(bytes) => usize::try_from(bytes)
+                .ok()
+                .filter(|bytes| *bytes <= MAX_LEARNINGS_MAX_BYTES)
+                .unwrap_or_else(|| {
+                    problems.add(
+                        "loop.learnings_max_bytes",
+                        format!("must be a whole number from 0 to {MAX_LEARNINGS_MAX_BYTES}"),
+                    );
+                    DEFAULT_LEARNINGS_MAX_BYTES
+                }),
+        };
         let (policy, no_progress) = self.loop_control.check(budget, problems);
 
         let mut seen = BTreeSet::new();
@@ -874,6 +892,7 @@ impl RawConfig {
             no_progress,
             max_agent_attempts,
             selection,
+            learnings_max_bytes,
             gates,
             experiments,
             metrics,
@@ -2045,6 +2064,7 @@ mod tests {
         assert_eq!(config.phases, None);
         assert_eq!(config.max_agent_attempts, DEFAULT_AGENT_ATTEMPTS);
         assert_eq!(config.selection, SelectionPolicy::default());
+        assert_eq!(config.learnings_max_bytes, 16 * 1024);
         assert_eq!(config.forge, ForgeConfig::Local);
         assert_eq!(config.merge, MergeConfig::default());
     }
@@ -2453,6 +2473,21 @@ mod tests {
         ] {
             let message = parse_size(text).unwrap_err();
             assert!(message.contains(needle), "{text:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn how_much_of_the_lessons_is_passed_on_can_be_set() {
+        let config = parse(&format!("{MINIMAL}[loop]\nlearnings_max_bytes = 0\n"));
+        assert_eq!(config.learnings_max_bytes, 0);
+        let config = parse(&format!("{MINIMAL}[loop]\nlearnings_max_bytes = 262144\n"));
+        assert_eq!(config.learnings_max_bytes, 262_144);
+        for wrong in ["-1", "262145"] {
+            assert_problem(
+                &format!("[loop]\nlearnings_max_bytes = {wrong}\n"),
+                "loop.learnings_max_bytes",
+                "must be a whole number from 0 to 262144",
+            );
         }
     }
 
