@@ -7,6 +7,7 @@
 | `init`, `attach` | 캠페인 만들기, 일할 레포 정하기 | 캠페인(상태 디렉터리) |
 | `doctor` | 틱에 필요한 것이 갖춰졌는지 점검 | 캠페인 |
 | `tick` | 엔진을 한 번 깨워 캠페인이 쉴 때까지 일하게 하기 | 캠페인, 레포 |
+| `run` | 상주하며 틱과 쉬기를 되풀이하기 | 캠페인, 레포 |
 | `status` | 어디까지 왔는지 읽기 | 캠페인 |
 | `pause`, `stop`, `resume` | 멈추기, 돌던 것까지 끝내며 멈추기, 풀기 | 캠페인 |
 | `watchdog` | 캠페인이 너무 오래 조용한지 보고 종료 코드로 알리기 | 캠페인(읽기만) |
@@ -180,6 +181,25 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 - **죽은 엔진.** 틱이 `SIGKILL`이나 전원 손실로 죽어도 다음 틱이 원장을 읽고 이어받는다. 같은 브랜치, 같은 변경, 같은 병합을 두 번 만들지 않는다. 같은 단계에서 거듭 죽으면 단계의 시도 상한(`loop.max_phase_attempts`)에 닿아 그 이터레이션이 실패로 끝난다.
 - 레포에 붙지 않은 캠페인의 틱은 종료 코드 6이다. base 브랜치의 `treadmill.toml`을 쓸 수 없으면 2다.
 - **경고.** 일을 막지 않는 문제는 표준 오류에 `treadmill: warning: …` 한 줄로, `--json`에서는 `warnings` 목록으로 나온다. 종료 코드를 바꾸지 않는다. 지금 경고는 하나다. 저널의 사본을 레포에 올리지 못한 경우다([저널의 사본](#저널의-사본과-다른-기계에서-이어받기)).
+
+### run
+
+```
+treadmill run --campaign demo
+treadmill run --campaign demo --poll 30s --stall-limit 3h
+```
+
+상주하는 엔진이다. 틱 하나를 돌리고, 쉬고, 다음 틱을 돌린다. `tick`을 타이머에 거는 것과 같은 일을 프로세스 하나가 한다. 둘 중 하나만 쓴다(둘을 함께 켜도 락 때문에 한쪽만 일하지만 얻는 것이 없다).
+
+- **쉬는 길이.** `--poll`(기본 `1m`)이다. 캠페인이 그보다 가까운 시각을 기다리면(CI의 다음 확인 같은 것) 그 시각에 깬다.
+- **틱 사이에는 락을 쥐지 않는다.** `pause`, `stop`, `resume`, `backlog release`가 그대로 듣는다. `stop`은 돌던 스텝을 끝내고 캠페인을 멈춘다. 엔진은 남아서 `resume`을 기다린다.
+- **끝나는 경우.** `SIGTERM`, `SIGINT`, `SIGHUP`을 받으면 돌던 스텝을 끝내고 종료 코드 0으로 끝난다. 캠페인은 `active`로 남고 다음에 뜬 엔진이 그 스텝부터 잇는다. 원장이 손상됐으면 3, 캠페인이 없거나 레포에 붙지 않았으면 6으로 스스로 끝난다. 그 밖의 실패(설정을 읽지 못함, 원격에 닿지 않음, 정지된 캠페인)는 한 번 말하고 쉬었다가 다시 한다.
+- **출력.** 틱마다 `tick`과 같은 두 줄을 내되, 직전 틱과 같은 말은 다시 적지 않는다. 기다리는 캠페인이 로그를 채우지 않는다.
+- **`--max-iterations <N>`.** 이터레이션을 모두 이만큼 끝내면 0으로 끝난다. 시험 삼아 돌릴 때 쓴다.
+- **systemd에 알리는 것.** `NOTIFY_SOCKET`이 있으면(`Type=notify` 유닛) 준비됐을 때 `READY=1`, 틱이 끝날 때마다 캠페인의 상태 한 줄(`systemctl status`에 보인다), 끝날 때 `STOPPING=1`을 보낸다. 유닛에 `WatchdogSec`이 있으면 그 절반마다 `WATCHDOG=1`을 보낸다.
+- **`--stall-limit <DURATION>`.** 이만큼 기록이 없으면 `WATCHDOG=1`을 멈춘다. systemd가 엔진과 그 자식을 끝내고 다시 띄우며, 새 엔진이 원장에서 이어받는다. **가장 긴 스텝보다 길게 잡는다.** 에이전트 호출 하나가 도는 동안에는 기록이 늘지 않으므로, 짧게 잡으면 일하는 엔진을 거듭 죽인다. 주지 않으면 `WATCHDOG=1`은 프로세스가 살아 있다는 뜻일 뿐이다.
+
+유닛 파일과 거는 방법은 [타이머로 굴리기](#타이머로-굴리기)의 "상주하는 엔진으로"에 있다.
 
 ### status
 
@@ -951,6 +971,7 @@ now:  the campaign is halted (fatal error: the branch treadmill/ledger at the re
 |---|---|
 | `treadmill@.service` | 틱 하나. 캠페인 이름을 `TREADMILL_CAMPAIGN`으로 넘긴다 |
 | `treadmill@.timer` | 2분마다 위 서비스를 띄운다 |
+| `treadmill-run@.service` | 상주하는 엔진. 위 둘 대신 쓴다 |
 | `treadmill-watchdog@.service` | `treadmill watchdog` 한 번. 알릴 것이 있으면 실패(종료 코드 7)한다 |
 | `treadmill-watchdog@.timer` | 15분마다 위 서비스를 띄운다 |
 
@@ -996,6 +1017,22 @@ systemctl enable --now treadmill@demo.timer treadmill-watchdog@demo.timer
 - **환경.** `/etc/treadmill/demo.env`(root만 읽게 `chmod 600`)에 `TREADMILL_FORGE_TOKEN=…`과 필요한 `PATH=…`를 적는다.
 - **홈 디렉터리.** 유닛에 `ProtectHome=yes`가 있어서 `/home` 아래는 보이지 않는다. `treadmill` 사용자의 홈을 `/var/lib/treadmill`로 두는 것은 그래서다. 에이전트 CLI의 설정과 로그인도 그 아래에 있어야 한다.
 - **강화 옵션.** `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`를 걸었다. 에이전트나 게이트가 이 때문에 못 하는 일이 있으면 드롭인으로 푼다. 샌드박스와의 조합은 아직 확인하지 않았다(M6).
+
+### 상주하는 엔진으로
+
+타이머 대신 `treadmill-run@.service`를 쓴다. 감시 타이머는 그대로 둔다.
+
+```
+systemctl --user disable --now treadmill@demo.timer        # 켜 두었다면
+systemctl --user enable --now treadmill-run@demo.service treadmill-watchdog@demo.timer
+systemctl --user status treadmill-run@demo.service         # Status: 줄에 캠페인의 지금 상태
+```
+
+시스템 서비스면 `--user`를 뺀다. 환경 파일과 바이너리 위치는 타이머 방식과 같다.
+
+- 유닛은 `Type=notify`, `WatchdogSec=2min`, `Restart=on-failure`다. 엔진이 죽거나 2분 동안 살아 있다는 말이 없으면 systemd가 30초 뒤에 다시 띄운다. 종료 코드 2, 3, 6은 다시 띄워도 같으므로 다시 띄우지 않는다.
+- 기록이 오래 없는 엔진까지 다시 띄우게 하려면 드롭인으로 `--stall-limit`을 준다(유닛 파일 머리의 주석에 예가 있다).
+- 어느 쪽을 고르나. 타이머 방식은 프로세스가 남지 않아 단순하고, 바이너리를 바꾸면 다음 틱부터 새것이 돈다. 상주 방식은 CI 결과 같은 짧은 대기에 더 빨리 반응하고 `systemctl status`에 상태가 보인다. 잘 모르겠으면 타이머 방식을 쓴다.
 
 ### 알림 걸기
 
