@@ -25,6 +25,10 @@
 //!    configuration allows. A credential of the engine is not among them
 //!    unless it is named.
 //!
+//! [`chat`] is the beginning of a second executor, one that talks to a
+//! model server itself: the shape of a chat request and of its answer. It
+//! makes no call yet.
+//!
 //! The interface is synchronous, like the rest of the engine below the
 //! tick: a call blocks until the program is gone.
 //!
@@ -80,6 +84,7 @@ compile_error!(
     "treadmill-agent runs agents under a Unix process supervisor and supports Unix only"
 );
 
+pub mod chat;
 mod command;
 mod error;
 mod limit;
