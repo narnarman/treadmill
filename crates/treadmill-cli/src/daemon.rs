@@ -21,6 +21,7 @@ use crate::cli::{RunArgs, TickArgs};
 use crate::commands::Io;
 use crate::engine::{Keeper, tick_under};
 use crate::error::{CliError, exit};
+use crate::journal::Level;
 use crate::notify::{Activity, NOTIFY_SOCKET, Notifier, Pinger, watchdog_interval};
 use crate::signals::cancel_on_termination;
 
@@ -150,6 +151,7 @@ pub(crate) fn run(
             &mut Io {
                 out: &mut out,
                 err: &mut err,
+                leveled: io.leveled,
             },
             &Cancel::new(),
             Some(&keeper),
@@ -160,7 +162,8 @@ pub(crate) fn run(
             Ok(ended) => {
                 let summary = match &ended.failed {
                     Some(failed) => {
-                        let _ = writeln!(err, "treadmill: {failed}");
+                        let level = Level::Error.prefix(io.leveled);
+                        let _ = writeln!(err, "{level}treadmill: {failed}");
                         format!("{}; {failed}", ended.summary)
                     }
                     None => ended.summary,
@@ -169,7 +172,8 @@ pub(crate) fn run(
             }
             Err(error) if ends_the_loop(&error) => (0, None, error.to_string(), Some(error)),
             Err(error) => {
-                let _ = writeln!(err, "treadmill: {error}");
+                let level = Level::Error.prefix(io.leveled);
+                let _ = writeln!(err, "{level}treadmill: {error}");
                 (0, None, error.to_string(), None)
             }
         };
