@@ -4179,3 +4179,24 @@ fn standard_error_carries_levels_only_when_it_is_the_journal_s_stream() {
         );
     }
 }
+
+#[test]
+fn a_state_directory_given_as_a_relative_path_is_the_same_directory() {
+    let bench = Bench::new(&Cast::builder("cheater"));
+    let inbox = Inbox::open();
+    // Relative to where the command is given, which is the bench's
+    // directory. What the engine starts runs elsewhere: git in a working
+    // tree, curl among its request files.
+    let mut env = inbox.env().to_vec();
+    env.push(("TREADMILL_STATE_DIR", "state"));
+    let tick = bench.run_with(&env, &["tick", "--max-iterations", "1"]);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert!(!tick.stderr.contains("warning"), "{}", tick.stderr);
+    assert_eq!(bench.outcomes(), ["escalated"]);
+    assert_eq!(inbox.kinds(), ["escalated"]);
+
+    let history = bench.run_with(&env, &["history"]);
+    assert_eq!(history.code, OK, "{}", history.stderr);
+    assert!(history.stdout.contains("escalated"), "{}", history.stdout);
+    assert_eq!(history.stderr, "");
+}

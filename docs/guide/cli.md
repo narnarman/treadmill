@@ -45,6 +45,8 @@ Rust 1.89 이상이 필요하다. Linux에서만 시험했다.
 
 상태 디렉터리는 로컬 파일 시스템에 둔다. NFS에서는 잠금과 `fsync`의 보장이 약하다.
 
+1번과 2번에 상대 경로를 주면 명령을 내린 디렉터리를 기준으로 읽는다. 엔진은 그 자리에서 절대 경로로 바꿔 쓴다.
+
 ```
 <상태 디렉터리>/
   lock                                  실행 락. 지우지 않는다.
@@ -263,6 +265,7 @@ the last 3 of 14 iterations (--last 0 shows all), times in UTC
 - 끝은 `merged`, `rejected`(검증에서 떨어져 닫음), `abandoned`(변경을 열기 전에 그만둠), `escalated`(사람에게 넘김), `reverted`, `broken`, 그리고 아직 열려 있으면 `open`이다.
 - 실패한 이유는 마지막으로 실패한 단계와 그 종류, 설명의 첫 줄이다. 단계가 실패했다가 다시 해서 병합된 이터레이션에는 적지 않는다.
 - `--iter N`은 이터레이션 하나를 단계별로 보여 준다. 단계마다 몇 번째 시도인지, 걸린 시간, 끊겼다가 이어받은 횟수, 쓴 것이 나오고, 실패의 설명 전체와 변경의 주소가 나온다.
+- **기록이 유실된 저널.** 상태 사본이 아는 마지막 기록이 저널에 없으면 `status`와 같은 경고가 표준 오류에 나오고(`--json`에서는 `warnings`), 남은 기록으로 만든 것을 보여 준다. 그때 보이는 것은 캠페인이 한 일의 전부가 아니다. `report`도 같다.
 - `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `spent`, `estimated`, `phases[]`.
 
 ### report

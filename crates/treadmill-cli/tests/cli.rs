@@ -546,6 +546,22 @@ fn lost_records_are_reported_refused_and_can_be_accepted() {
             status.stderr
         );
 
+        // What the journal still has is shown, and not as all there was.
+        for args in [&["history"][..], &["report"]] {
+            let run = sandbox.ok(args);
+            assert!(
+                run.stderr.contains("warning: the journal ends at record 2")
+                    && run.stderr.contains("records were lost"),
+                "{args:?}: {}",
+                run.stderr
+            );
+        }
+        for args in [&["history", "--json"][..], &["report", "--json"]] {
+            let shown: Value = serde_json::from_str(&sandbox.ok(args).stdout).unwrap();
+            let warnings = shown["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{args:?}: {shown}");
+        }
+
         for args in [&["pause"][..], &["resume"], &["ledger", "verify"]] {
             let run = sandbox.run(args);
             assert_eq!(run.code, LEDGER, "{args:?} at cut {cut}: {}", run.stderr);

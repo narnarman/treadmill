@@ -57,7 +57,14 @@ pub(crate) fn resolve_state_dir(
         validate_campaign_name(name)?;
     }
     if let Some(dir) = explicit.filter(|dir| !dir.as_os_str().is_empty()) {
-        return Ok(dir.to_owned());
+        // Absolute from here on. The engine hands paths below this one to
+        // programs it starts in other directories (git in a working tree,
+        // curl in the scratch directory), where a relative path names
+        // another place.
+        return std::path::absolute(dir).map_err(CliError::io(format!(
+            "cannot tell where {} is",
+            dir.display()
+        )));
     }
     let Some(name) = campaign else {
         return Err(CliError::Usage(
@@ -136,8 +143,11 @@ mod tests {
         let all = env(Some("/var/lib/treadmill"), Some("/xdg"), Some("/home/u"));
         let dir = resolve_state_dir(Some(Path::new("/tmp/x")), Some("demo"), &all).unwrap();
         assert_eq!(dir, Path::new("/tmp/x"));
+        // A relative one is taken from where the command was given, once.
         let dir = resolve_state_dir(Some(Path::new("relative/x")), None, &all).unwrap();
-        assert_eq!(dir, Path::new("relative/x"));
+        assert_eq!(dir, std::env::current_dir().unwrap().join("relative/x"));
+        let dir = resolve_state_dir(Some(Path::new("./x/../y")), None, &all).unwrap();
+        assert!(dir.is_absolute() && dir.ends_with("y"), "{}", dir.display());
     }
 
     #[test]

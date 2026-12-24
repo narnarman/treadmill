@@ -20,9 +20,9 @@ use treadmill_core::{
     Usage, parse_duration,
 };
 
-use crate::campaign::{Layout, replay_into};
+use crate::campaign::{Layout, read_anchor, replay_into};
 use crate::checks::dollars;
-use crate::commands::{Io, check_name, describe_halt, plural};
+use crate::commands::{Io, check_name, describe_halt, loss_warning, plural};
 use crate::error::CliError;
 use crate::watchdog::roughly;
 
@@ -302,19 +302,44 @@ impl Chronicle {
 /// Reads the whole journal into a chronicle. Fails as `status` does when
 /// the journal does not replay, so a row is never shown from records the
 /// engine itself would refuse.
-pub(crate) fn read(layout: &Layout, expected: Option<&str>) -> Result<Chronicle, CliError> {
+///
+/// Also says, as `status` does, when the journal no longer has a record
+/// the snapshot knows was acknowledged: what is shown is then not all the
+/// campaign did, and must not pass for it.
+pub(crate) fn read(
+    layout: &Layout,
+    expected: Option<&str>,
+    io: &mut Io<'_>,
+) -> Result<(Chronicle, Vec<String>), CliError> {
     layout.require_existing()?;
+    let mut warnings = Vec::new();
+    // Snapshot first, journal second: the journal is then at least as new.
+    let anchor = match read_anchor(&layout.snapshot_path()) {
+        Ok(anchor) => anchor,
+        Err(error) => {
+            warnings.push(format!("{error}; the lost-record check is skipped"));
+            None
+        }
+    };
     let mut chronicle = Chronicle::default();
     let mut state = treadmill_core::CampaignState::new();
-    {
+    let mut hash_at_anchor = None;
+    let scanned = {
         let mut replay = replay_into(&mut state);
         treadmill_ledger::scan(&layout.ledger_dir(), |record| {
+            if anchor.is_some_and(|anchor| anchor.seq == record.seq) {
+                hash_at_anchor = Some(record.hash);
+            }
             replay(record)?;
             let at = Timestamp::parse_rfc3339(&record.ts)?;
             let event = Event::from_parts(&record.kind, record.data.clone())?;
             chronicle.take(at, &event);
             Ok(())
-        })?;
+        })?
+    };
+    warnings.extend(loss_warning(anchor, &scanned, hash_at_anchor));
+    for warning in &warnings {
+        io.note(format_args!("warning: {warning}"));
     }
     if state.campaign.is_none() {
         return Err(CliError::NotAllowed(format!(
@@ -323,7 +348,7 @@ pub(crate) fn read(layout: &Layout, expected: Option<&str>) -> Result<Chronicle,
         )));
     }
     check_name(&state, expected)?;
-    Ok(chronicle)
+    Ok((chronicle, warnings))
 }
 
 /// `2026-12-24 07:30`, in UTC.
@@ -419,7 +444,7 @@ pub(crate) fn history(
     as_json: bool,
     io: &mut Io<'_>,
 ) -> Result<(), CliError> {
-    let chronicle = read(layout, expected)?;
+    let (chronicle, warnings) = read(layout, expected, io)?;
     if let Some(iter) = only {
         let Some(row) = chronicle.rows.iter().rev().find(|row| row.iter == iter) else {
             return Err(CliError::NotAllowed(format!(
@@ -443,6 +468,7 @@ pub(crate) fn history(
             "campaign": chronicle.campaign,
             "iterations": chronicle.rows.len(),
             "rows": rows,
+            "warnings": warnings,
         }));
     }
     if rows.is_empty() {
@@ -624,6 +650,9 @@ pub(crate) struct Report {
     pub(crate) waits: Vec<(String, u64, u64)>,
     /// How often the engine halted the campaign in the period.
     pub(crate) halts: u64,
+    /// What makes the report less than the whole truth, such as records
+    /// lost from the journal.
+    pub(crate) warnings: Vec<String>,
 }
 
 impl Report {
@@ -729,6 +758,7 @@ impl Report {
                     within(*at) && !matches!(reason, HaltReason::Operator { .. })
                 })
                 .count() as u64,
+            warnings: Vec::new(),
         }
     }
 }
@@ -786,12 +816,13 @@ pub(crate) fn report(
             parse_duration(text).map_err(|error| CliError::Usage(format!("--since: {error}")))
         })
         .transpose()?;
-    let chronicle = read(layout, expected)?;
+    let (chronicle, warnings) = read(layout, expected, io)?;
     let start = length.map(|length| {
         let micros = i64::try_from(length.as_micros()).unwrap_or(i64::MAX);
         Timestamp::from_micros(now.as_micros().saturating_sub(micros)).unwrap_or(Timestamp::MIN)
     });
-    let report = Report::of(&chronicle, start, now);
+    let mut report = Report::of(&chronicle, start, now);
+    report.warnings = warnings;
     if as_json {
         return io.json(&report);
     }
