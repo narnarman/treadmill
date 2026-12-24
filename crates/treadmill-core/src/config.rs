@@ -308,6 +308,16 @@ pub struct GateConfig {
 pub struct SandboxConfig {
     /// The confinement mechanism.
     pub kind: SandboxKind,
+    /// What a confined command reaches over the network. Without a
+    /// confinement there is nothing to enforce this and it is not read.
+    pub network: SandboxNetwork,
+    /// Paths a confined command may read although they are in the home
+    /// directory, which it otherwise finds empty. Each is absolute or
+    /// starts with `~/`.
+    pub read_only: Vec<String>,
+    /// Paths a confined command may write, in addition to its working
+    /// tree. Each is absolute or starts with `~/`.
+    pub writable: Vec<String>,
     /// Environment variables passed on to gates, in addition to the basic
     /// ones every command needs.
     pub env_allow: Vec<String>,
@@ -319,6 +329,41 @@ pub enum SandboxKind {
     /// Not at all beyond a process group and a cleared environment.
     #[default]
     None,
+    /// By bubblewrap: namespaces of its own, a read-only file system, an
+    /// empty home directory.
+    Bwrap,
+}
+
+impl SandboxKind {
+    /// The name in the configuration file.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Bwrap => "bwrap",
+        }
+    }
+}
+
+/// What a confined command reaches over the network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SandboxNetwork {
+    /// Nothing but a loopback interface of its own.
+    #[default]
+    Deny,
+    /// Whatever the machine reaches.
+    Host,
+}
+
+impl SandboxNetwork {
+    /// The name in the configuration file.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Host => "host",
+        }
+    }
 }
 
 /// One thing wrong with a configuration.
@@ -751,6 +796,9 @@ struct RawMetric {
 #[serde(deny_unknown_fields)]
 struct RawSandbox {
     kind: Option<String>,
+    network: Option<String>,
+    read_only: Option<Vec<String>>,
+    writable: Option<Vec<String>>,
     env_allow: Option<Vec<String>>,
 }
 
@@ -1552,19 +1600,100 @@ impl RawMetric {
     }
 }
 
+/// Whether `path` is one the confinement can be told about: absolute, or
+/// below the home directory, and without a part that leads back up.
+fn is_sandbox_path(path: &str) -> bool {
+    let rest = match path.strip_prefix("~/") {
+        Some(rest) => rest,
+        None if path.starts_with('/') => path,
+        None => return false,
+    };
+    !rest.contains('\0') && !rest.split('/').any(|part| part == "..")
+}
+
 impl RawSandbox {
     fn check(self, problems: &mut Problems) -> SandboxConfig {
-        match self.kind.as_deref() {
-            None | Some("none") => {}
-            Some(later @ ("bwrap" | "podman")) => problems.add(
-                "sandbox.kind",
-                format!("{later:?} is not supported by this version yet; use \"none\""),
-            ),
-            Some(other) => problems.add(
-                "sandbox.kind",
-                format!("{other:?} is not a sandbox kind; use \"none\""),
-            ),
-        }
+        let kind = match self.kind.as_deref() {
+            None | Some("none") => SandboxKind::None,
+            Some("bwrap") => SandboxKind::Bwrap,
+            Some(later @ "podman") => {
+                problems.add(
+                    "sandbox.kind",
+                    format!(
+                        "{later:?} is not supported by this version yet; \
+                         use \"bwrap\" or \"none\""
+                    ),
+                );
+                SandboxKind::None
+            }
+            Some(other) => {
+                problems.add(
+                    "sandbox.kind",
+                    format!("{other:?} is not a sandbox kind; use \"bwrap\" or \"none\""),
+                );
+                SandboxKind::None
+            }
+        };
+
+        // A key that only a confinement can enforce is an error without
+        // one: a file that says `network = "deny"` and confines nothing
+        // would be believed.
+        let unenforced = |key: &str, problems: &mut Problems| {
+            if kind == SandboxKind::None {
+                problems.add(
+                    format!("sandbox.{key}"),
+                    "this takes a confinement to enforce; set sandbox.kind = \"bwrap\" \
+                     or remove the key",
+                );
+            }
+        };
+        let network = match self.network.as_deref() {
+            None => SandboxNetwork::Deny,
+            Some(name) => {
+                unenforced("network", problems);
+                match name {
+                    "deny" => SandboxNetwork::Deny,
+                    "host" => SandboxNetwork::Host,
+                    "allowlist" => {
+                        problems.add(
+                            "sandbox.network",
+                            "\"allowlist\" is not supported by this version yet; \
+                             use \"deny\" or \"host\"",
+                        );
+                        SandboxNetwork::Deny
+                    }
+                    other => {
+                        problems.add(
+                            "sandbox.network",
+                            format!("{other:?} is not a choice; use \"deny\" or \"host\""),
+                        );
+                        SandboxNetwork::Deny
+                    }
+                }
+            }
+        };
+        let mut paths = |key: &str, given: Option<Vec<String>>| {
+            let mut kept = Vec::new();
+            if given.is_some() {
+                unenforced(key, problems);
+            }
+            for (index, path) in given.unwrap_or_default().into_iter().enumerate() {
+                if !is_sandbox_path(&path) {
+                    problems.add(
+                        format!("sandbox.{key}[{index}]"),
+                        format!(
+                            "{path:?} is not a path the confinement can take: \
+                             it has to start with / or ~/"
+                        ),
+                    );
+                } else if !kept.contains(&path) {
+                    kept.push(path);
+                }
+            }
+            kept
+        };
+        let read_only = paths("read_only", self.read_only);
+        let writable = paths("writable", self.writable);
 
         let mut env_allow = Vec::new();
         for (index, name) in self.env_allow.unwrap_or_default().into_iter().enumerate() {
@@ -1579,7 +1708,10 @@ impl RawSandbox {
         }
 
         SandboxConfig {
-            kind: SandboxKind::None,
+            kind,
+            network,
+            read_only,
+            writable,
             env_allow,
         }
     }
@@ -2270,7 +2402,7 @@ mod tests {
             "[loop]\nbreaker = 3\n",
             "[loop.no_progress]\nflip_flop = true\n",
             "[[gate]]\nname = \"a\"\nrun = \"true\"\ncommand = \"true\"\n",
-            "[sandbox]\nnetwork = \"deny\"\n",
+            "[sandbox]\nnet = \"deny\"\n",
             "[merge]\nmethod = \"squash\"\n",
             "[forge]\ncontrol_label = \"stop\"\n",
             "[[experiment]]\nname = \"play\"\nrun = \"true\"\nseed = \"trial\"\n",
@@ -2893,12 +3025,73 @@ mod tests {
     }
 
     #[test]
+    fn a_confinement_is_read_with_what_it_leaves_open() {
+        let config =
+            Config::from_toml_str(&format!("{MINIMAL}[sandbox]\nkind = \"bwrap\"\n")).unwrap();
+        assert_eq!(config.sandbox.kind, SandboxKind::Bwrap);
+        // Closed unless opened.
+        assert_eq!(config.sandbox.network, SandboxNetwork::Deny);
+        assert!(config.sandbox.read_only.is_empty());
+        assert!(config.sandbox.writable.is_empty());
+
+        let config = Config::from_toml_str(&format!(
+            "{MINIMAL}[sandbox]\nkind = \"bwrap\"\nnetwork = \"host\"\n\
+             read_only = [\"~/.cargo\", \"~/.rustup\", \"~/.cargo\"]\n\
+             writable = [\"/var/cache/build\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(config.sandbox.network, SandboxNetwork::Host);
+        assert_eq!(config.sandbox.read_only, ["~/.cargo", "~/.rustup"]);
+        assert_eq!(config.sandbox.writable, ["/var/cache/build"]);
+        assert_eq!(SandboxKind::Bwrap.as_str(), "bwrap");
+        assert_eq!(SandboxKind::None.as_str(), "none");
+        assert_eq!(SandboxNetwork::Deny.as_str(), "deny");
+        assert_eq!(SandboxNetwork::Host.as_str(), "host");
+    }
+
+    #[test]
     fn sandbox_values_are_checked() {
         assert_problem(
-            "[sandbox]\nkind = \"bwrap\"\n",
+            "[sandbox]\nkind = \"podman\"\n",
             "sandbox.kind",
             "not supported by this version yet",
         );
+        // What only a confinement can enforce is not accepted without one.
+        for (text, key) in [
+            ("network = \"deny\"", "sandbox.network"),
+            ("read_only = []", "sandbox.read_only"),
+            ("writable = [\"/var/cache/x\"]", "sandbox.writable"),
+        ] {
+            assert_problem(&format!("[sandbox]\n{text}\n"), key, "takes a confinement");
+            assert_problem(
+                &format!("[sandbox]\nkind = \"none\"\n{text}\n"),
+                key,
+                "takes a confinement",
+            );
+        }
+        assert_problem(
+            "[sandbox]\nkind = \"bwrap\"\nnetwork = \"allowlist\"\n",
+            "sandbox.network",
+            "not supported by this version yet",
+        );
+        assert_problem(
+            "[sandbox]\nkind = \"bwrap\"\nnetwork = \"lan\"\n",
+            "sandbox.network",
+            "not a choice",
+        );
+        for path in ["relative/path", "~user/x", "", "/a/../b", "~/../other"] {
+            let list = format!("[\"/fine\", \"{path}\"]");
+            assert_problem(
+                &format!("[sandbox]\nkind = \"bwrap\"\nwritable = {list}\n"),
+                "sandbox.writable[1]",
+                "has to start with / or ~/",
+            );
+            assert_problem(
+                &format!("[sandbox]\nkind = \"bwrap\"\nread_only = {list}\n"),
+                "sandbox.read_only[1]",
+                "has to start with / or ~/",
+            );
+        }
         assert_problem(
             "[sandbox]\nkind = \"chroot\"\n",
             "sandbox.kind",

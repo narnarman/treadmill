@@ -35,7 +35,10 @@
 | `gate[].retries` | 정수 | `0` | 0에서 5. 재시도로 통과하면 "불안정"으로 기록 |
 | `gate[].parallel` | 참거짓 | `false` | 이웃한 `parallel` 게이트끼리 동시에 실행 |
 | `gate[].max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
-| `sandbox.kind` | 문자열 | `"none"` | 지금은 `"none"`만 받는다(M6에서 `bwrap`, `podman`) |
+| `sandbox.kind` | `none`, `bwrap` | `"none"` | `bwrap`이면 게이트와 실험을 bubblewrap 안에서 돌린다: 읽기 전용 파일 시스템, 빈 홈 디렉터리, 보이지 않는 상태 디렉터리, 따로 쓰는 프로세스 번호. 쓸 수 있는 곳은 작업 트리와 실험의 결과 디렉터리뿐이다. 에이전트는 아직 가두지 않는다(M6 2부). `podman`은 아직 받지 않는다 |
+| `sandbox.network` | `deny`, `host` | `"deny"` | `kind = "bwrap"`일 때만 적을 수 있다. `deny`는 자기만의 루프백뿐, `host`는 제한 없음. `allowlist`는 아직 받지 않는다 |
+| `sandbox.read_only` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 홈 디렉터리 안에 있어도 읽게 해 줄 경로(예: `~/.cargo`, `~/.rustup`). `/`나 `~/`로 시작한다. 없는 경로는 빠진다 |
+| `sandbox.writable` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 작업 트리 말고도 쓰게 해 줄 경로(예: 빌드 캐시) |
 | `sandbox.env_allow` | 문자열 목록 | `[]` | 게이트에 추가로 넘길 환경 변수 이름 |
 | `executor.<이름>.kind` | 문자열 | 필수(프리셋이 주면 생략) | `"command"`는 에이전트 프로그램을 띄운다. `"openai-compat"`은 엔진의 내장 에이전트가 모델 서버에 직접 묻는다(M5 4부). 한 종류의 키를 다른 종류에 적으면 오류다 |
 | `executor.<이름>.preset` | 문자열 | 없음 | 에이전트 프로그램은 `claude-code`, `codex`. 모델 서버는 `ollama`, `llama-cpp`, `vllm`(종류와 그 서버의 기본 주소를 준다. `model`은 적어야 한다). 아래 키 중 적지 않은 것을 프리셋이 채운다 |
@@ -273,7 +276,8 @@ mirror_branch = "treadmill/ledger"   # treadmill/ 아래. 기본값이 이것
 
 - 모르는 키는 오류다. 오타가 조용히 무시되지 않게 한다. (M1)
 - `merge.mode = "auto"`인데 필수 게이트가 없으면 오류다. (M2) `review`에서 필수 게이트가 없으면 `doctor`가 경고한다.
-- `merge.mode = "auto"`이고 `sandbox.kind = "none"`이면 오류다. `i_understand_the_risk = true`로만 풀 수 있다. (M6. 샌드박스가 `none`뿐인 지금은 이 검사가 없다. 그래서 M6 전의 `auto`는 믿는 에이전트와 믿는 레포에서만 켠다.)
+- `merge.mode = "auto"`이고 `sandbox.kind = "none"`이면 오류다. `i_understand_the_risk = true`로만 풀 수 있다. (M6 2부에서. 지금은 `doctor`의 경고다. 에이전트는 아직 가두지 못하므로, `auto`는 믿는 에이전트와 믿는 레포에서만 켠다.)
+- `sandbox.network`, `sandbox.read_only`, `sandbox.writable`은 `sandbox.kind = "bwrap"`일 때만 적을 수 있다. 가두지 않는 설정에 적으면 오류다. (M6 1부)
 - 지표의 이름은 `<실험 이름>.<키>`이고 그 실험이 설정에 있어야 한다. 없으면 오류다. 실험이 그 키를 실제로 내놓는지는 설정만으로 알 수 없다. `treadmill experiment run`으로 미리 보고, 캠페인에서는 판정에 끼는 지표에 값이 없으면 변경을 닫는다. (M3 4부)
 - `tolerance`는 `ratchet = true`와 함께만 쓴다. `at_least`가 `at_most`보다 크면 오류다. 실험과 지표의 이름은 겹칠 수 없다. (M3 4부)
 - 초안의 `[[experiment]]` 키 `parallel`과 `seed`는 받지 않는다. 모르는 키 오류가 된다([07](07-experiments-and-oracle.md) 3.3절). 내장 지표(`tests.count` 등)도 아직 없다.

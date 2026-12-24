@@ -18,17 +18,20 @@
 //! why the action of every step has to be safe to repeat: it looks at the
 //! world first and does only what is still missing.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use treadmill_agent::{AgentRequest, AgentStatus, Rendered};
 use treadmill_core::{
     CampaignState, Config, Event, FailureKind, GateConfig, IterationState, Phase, PhaseOutcome,
-    StepState, Timestamp, Usage, WAIT_ERROR, WAIT_RATE_LIMIT,
+    SandboxConfig, StepState, Timestamp, Usage, WAIT_ERROR, WAIT_RATE_LIMIT,
 };
 use treadmill_failpoint::failpoint;
 use treadmill_forge::{Forge, ForgeError};
 use treadmill_git::Oid;
+use treadmill_proc::Sandbox;
 
 use crate::error::EngineError;
 use crate::experiments::{ExperimentReport, ExperimentRun};
@@ -327,6 +330,23 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// The confinement for the commands of this campaign: what the
+    /// configuration asks for, with the home directory of the engine's
+    /// user and the engine's state hidden.
+    pub(crate) fn sandbox(&self, config: &SandboxConfig) -> Sandbox {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let home = self
+            .world
+            .host
+            .env_var("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(OsString::from_vec(home)))
+            .filter(|home| home.is_absolute());
+        let state = self.world.host.run_dir("");
+        crate::sandbox::sandbox_of(config, home.as_deref(), &[&state])
+    }
+
     /// What the tick read from the repository. A phase never runs before
     /// that has happened.
     pub(crate) fn loaded(&self) -> Result<&Loaded, Flow> {
@@ -599,10 +619,12 @@ impl Run<'_> {
                 .remaining_wall_clock(self.state(), self.now(), Some(phase));
         let out_dir = self.world.host.run_dir(&names::run_dir(iter, part));
         let workdir = self.world.workspace.tree_dir(iter);
+        let sandbox = self.sandbox(&loaded.config.sandbox);
         let run = GateRun {
             env_allow: &loaded.config.sandbox.env_allow,
             time_limit,
             keep_going,
+            sandbox: &sandbox,
             ..GateRun::new(gates, &workdir, &out_dir)
         };
         let report = self.world.runner.gates(&run, self.world.cancel)?;
@@ -646,9 +668,11 @@ impl Run<'_> {
         let workdir = self.world.workspace.tree_dir(iter);
         // An experiment no metric reads is not run.
         let experiments = loaded.config.measured_experiments();
+        let sandbox = self.sandbox(&loaded.config.sandbox);
         let run = ExperimentRun {
             env_allow: &loaded.config.sandbox.env_allow,
             time_limit,
+            sandbox: &sandbox,
             ..ExperimentRun::new(&experiments, &workdir, &out_dir)
         };
         let report = self.world.runner.experiments(&run, self.world.cancel)?;

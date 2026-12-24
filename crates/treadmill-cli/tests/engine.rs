@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -169,9 +170,12 @@ struct Bench {
 impl Bench {
     /// The project and its remote, and no campaign yet.
     fn unattached(cast: &Cast) -> Self {
-        let bench = Self {
-            dir: tempfile::tempdir().unwrap(),
-        };
+        Self::unattached_in(cast, tempfile::tempdir().unwrap())
+    }
+
+    /// The same in a directory of the caller's choice.
+    fn unattached_in(cast: &Cast, dir: tempfile::TempDir) -> Self {
+        let bench = Self { dir };
         let seed = bench.path("seed");
         for sub in [".treadmill", "src", "tests"] {
             fs::create_dir_all(seed.join(sub)).unwrap();
@@ -194,7 +198,22 @@ impl Bench {
 
     /// The project, its remote, and a campaign attached to the remote.
     fn new(cast: &Cast) -> Self {
-        let bench = Self::unattached(cast);
+        Self::attached(Self::unattached(cast))
+    }
+
+    /// A bench outside `/tmp`, which a confinement empties whatever it was
+    /// told: here the home and the state are hidden only if the engine
+    /// names them.
+    fn outside_tmp(cast: &Cast) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        fs::create_dir_all(root).unwrap();
+        Self::attached(Self::unattached_in(
+            cast,
+            tempfile::tempdir_in(root).unwrap(),
+        ))
+    }
+
+    fn attached(bench: Self) -> Self {
         let remote = bench.remote();
         bench.ok(&[
             "init",
@@ -678,7 +697,12 @@ fn ten_iterations_in_a_row_are_merged() {
     let bench = Bench::new(&Cast::all("good"));
     let doctor = bench.ok(&["doctor"]).stdout;
     assert!(
-        doctor.ends_with("everything a tick needs is in place\n"),
+        doctor.contains("kind none with merge mode auto"),
+        "{doctor}"
+    );
+    // Unattended merging without a confinement is the one thing to look at.
+    assert!(
+        doctor.ends_with("a tick can run; look at the 1 warning\n"),
         "{doctor}"
     );
 
@@ -928,6 +952,16 @@ fn the_doctor_finds_a_missing_program_a_missing_branch_and_a_bad_configuration()
     let json: Value = serde_json::from_str(&bench.run(&["doctor", "--json"]).stdout).unwrap();
     assert_eq!(json["failed"], 1, "{json}");
     assert_eq!(json["warnings"], 1, "{json}");
+    // A person looks at every change here, so running unconfined is said
+    // and is not a warning.
+    assert!(
+        json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["check"] == "sandbox" && check["level"] == "ok"),
+        "{json}"
+    );
     assert!(
         json["checks"]
             .as_array()
@@ -4374,7 +4408,12 @@ fn a_model_on_a_server_builds_and_its_work_is_merged() {
         "{doctor}"
     );
     assert!(
-        doctor.ends_with("everything a tick needs is in place\n"),
+        doctor.contains("kind none with merge mode auto"),
+        "{doctor}"
+    );
+    // Unattended merging without a confinement is the one thing to look at.
+    assert!(
+        doctor.ends_with("a tick can run; look at the 1 warning\n"),
         "{doctor}"
     );
     // The doctor asked for the list of models and asked no model anything.
@@ -4444,4 +4483,184 @@ fn the_doctor_says_when_the_model_server_is_missing_or_lacks_the_model() {
         doctor.stdout
     );
     assert!(doctor.stdout.contains("Is it running"), "{}", doctor.stdout);
+}
+
+/// What a confined campaign adds to its configuration: the confinement, a
+/// gate that looks for what it must not find, and an experiment.
+const CONFINED: &str = r#"
+[sandbox]
+kind = "bwrap"
+
+[[gate]]
+name = "confined"
+run = """
+test "$(ls -A ../..)" = worktrees || { echo "of the state: $(ls -A ../..)"; exit 1; }
+test -z "$(ls -A "$HOME")" || { echo "of the home: $(ls -A "$HOME")"; exit 1; }
+test "$(sed -n '3,$s/:.*//p' /proc/net/dev | tr -d ' ')" = lo || { echo "a network"; exit 1; }
+echo "nothing in reach"
+"""
+
+[[experiment]]
+name = "size"
+run = """
+printf '{"padding": %s}' "$(cat src/*.txt | grep -c PADDING)" > "$TREADMILL_OUT/metrics.json"
+"""
+trials = 2
+
+[[metric]]
+name = "size.padding"
+direction = "down"
+ratchet = true
+tolerance = 1
+"#;
+
+/// Whether bubblewrap runs here. Where it does not, the tests that need it
+/// say so and pass, unless `TREADMILL_REQUIRE_BWRAP` is set.
+fn bwrap_runs() -> bool {
+    let tried = Command::new("bwrap")
+        .args(["--unshare-user", "--unshare-pid", "--ro-bind", "/", "/"])
+        .args(["--", "/bin/sh", "-c", "exit 0"])
+        .output();
+    let why = match tried {
+        Ok(output) if output.status.success() => return true,
+        Ok(output) => String::from_utf8_lossy(&output.stderr).into_owned(),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        std::env::var_os("TREADMILL_REQUIRE_BWRAP").is_none(),
+        "bubblewrap is required here and does not run: {why}"
+    );
+    eprintln!("skipped: bubblewrap does not run here: {why}");
+    false
+}
+
+#[test]
+fn a_confined_campaign_merges_its_work_and_its_gates_see_nothing_of_the_machine() {
+    if !bwrap_runs() {
+        return;
+    }
+    let cast = Cast {
+        measures: CONFINED,
+        ..Cast::all("good")
+    };
+    let bench = Bench::outside_tmp(&cast);
+    fs::write(bench.home().join("token"), "a secret of the user\n").unwrap();
+
+    let check = bench
+        .ok(&["config", "check", "--config", "seed/treadmill.toml"])
+        .stdout;
+    assert!(
+        check.contains("bwrap for gates and experiments, network deny"),
+        "{check}"
+    );
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.contains("bwrap: gates and experiments are confined, network deny"),
+        "{doctor}"
+    );
+    assert!(doctor.contains("the agents are not confined"), "{doctor}");
+    assert!(!doctor.contains("kind none"), "{doctor}");
+
+    let tick: Value = serde_json::from_str(
+        &bench
+            .ok(&["tick", "--max-iterations", "2", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(tick["trouble"], Value::Null, "{tick}");
+    assert_eq!(tick["totals"]["merged"], 2, "{tick}");
+    assert_eq!(bench.outcomes(), ["merged"; 2]);
+
+    // The gate ran, inside, and said what it saw. Its output is where the
+    // output of every gate is.
+    for iter in 1..=2 {
+        assert_eq!(
+            bench.run_file(iter, "build/check.1/confined.1.stdout"),
+            "nothing in reach\n"
+        );
+    }
+    // The measurements came out of the confinement.
+    for iter in 1..=2 {
+        let metric = &bench.step(iter, "experiment.gates")["metrics"][0];
+        assert_eq!(metric["name"], "size.padding", "{metric}");
+        assert_eq!(metric["value"], 0.0, "{metric}");
+    }
+    assert_eq!(
+        fs::read_to_string(bench.home().join("token")).unwrap(),
+        "a secret of the user\n"
+    );
+    bench.assert_ledger_is_sound();
+}
+
+#[test]
+fn the_doctor_says_when_the_confinement_cannot_be_set_up_or_hides_the_tools() {
+    if !bwrap_runs() {
+        return;
+    }
+    let cast = Cast {
+        measures: CONFINED,
+        ..Cast::all("good")
+    };
+    let bench = Bench::new(&cast);
+    let path = std::env::var("PATH").unwrap();
+
+    // Tools in the home directory are not there for a confined gate.
+    let tools = bench.home().join("tools/bin");
+    fs::create_dir_all(&tools).unwrap();
+    let with_tools = format!("{}:{path}", tools.display());
+    let doctor = bench.run_with(&[("PATH", &with_tools)], &["doctor"]);
+    assert_eq!(doctor.code, 0, "{}", doctor.stderr);
+    assert!(
+        doctor.stdout.contains(&format!(
+            "confined commands find empty: {}. List",
+            tools.display()
+        )),
+        "{}",
+        doctor.stdout
+    );
+
+    // A bubblewrap that refuses, as on a machine that does not allow user
+    // namespaces: found before any gate is taken to have failed.
+    let fake = bench.path("fake-bin");
+    fs::create_dir_all(&fake).unwrap();
+    let program = fake.join("bwrap");
+    fs::write(
+        &program,
+        "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = format!("{}:{path}", fake.display());
+    let doctor = bench.run_with(&[("PATH", &refused)], &["doctor"]);
+    assert_ne!(doctor.code, 0);
+    assert!(
+        doctor
+            .stdout
+            .contains("setting up uid map: Permission denied"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(doctor.stdout.contains("user.max_user_namespaces"));
+
+    // The same refusal during a tick is trouble, and nothing is judged: no
+    // attempt is spent on a gate that never ran.
+    let tick = bench.run_with(
+        &[("PATH", &refused)],
+        &["tick", "--max-iterations", "1", "--json"],
+    );
+    let tick_json: Value = serde_json::from_str(&tick.stdout).unwrap();
+    assert!(
+        tick_json["trouble"]
+            .as_str()
+            .is_some_and(|trouble| trouble.contains("cannot confine the commands")),
+        "{tick_json}"
+    );
+    assert_eq!(tick_json["totals"]["merged"], 0, "{tick_json}");
+    assert!(bench.outcomes().is_empty(), "{:?}", bench.outcomes());
+    assert!(
+        bench
+            .run_files(1, "build/check.1")
+            .iter()
+            .all(|name| name.starts_with("sandbox-check."))
+    );
 }

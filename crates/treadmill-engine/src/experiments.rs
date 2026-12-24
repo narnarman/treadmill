@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use treadmill_core::{ExperimentConfig, MAX_METRICS_FILE_BYTES, Trials, parse_metrics_file};
-use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, Stdin};
+use treadmill_proc::{Cancel, Capture, End, Env, Limits, Sandbox, Spec, Stdin};
 
 use crate::gates::{BASE_ENVIRONMENT, CAPTURE_BYTES, GateError};
 
@@ -61,6 +61,9 @@ pub struct ExperimentRun<'a> {
     pub time_limit: Option<Duration>,
     /// Time between `SIGTERM` and `SIGKILL` when a trial has to be stopped.
     pub term_grace: Duration,
+    /// How the commands are confined. Each gets the working tree and its
+    /// trial's own directory to write in and nothing else.
+    pub sandbox: &'a Sandbox,
 }
 
 impl<'a> ExperimentRun<'a> {
@@ -79,6 +82,7 @@ impl<'a> ExperimentRun<'a> {
             env_allow: &[],
             time_limit: None,
             term_grace: DEFAULT_TERM_GRACE,
+            sandbox: &Sandbox::None,
         }
     }
 }
@@ -185,6 +189,10 @@ pub fn run_experiments(
         source,
     })?;
     out_dir(&out_root)?;
+    if !run.experiments.is_empty() {
+        crate::sandbox::check(run.sandbox, run.workdir, &out_root, cancel)
+            .map_err(|reason| GateError::Sandbox { reason })?;
+    }
 
     let started = Instant::now();
     let mut trials = Vec::new();
@@ -264,6 +272,7 @@ pub fn run_experiments(
                     max_bytes: CAPTURE_BYTES,
                 },
             };
+            let spec = run.sandbox.wrap(spec, &[run.workdir, &trial_dir]);
             let outcome =
                 treadmill_proc::run(&spec, cancel).map_err(|source| GateError::Supervisor {
                     gate: format!("{} (an experiment)", experiment.name),
