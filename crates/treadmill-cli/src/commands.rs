@@ -87,8 +87,9 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         Command::Watchdog {
             no_progress,
             max_wait,
+            notify,
             json,
-        } => crate::watchdog::watchdog(&layout()?, no_progress, max_wait, *json, now, io),
+        } => crate::watchdog::watchdog(&layout()?, no_progress, max_wait, *json, *notify, now, io),
         Command::Backlog {
             command: BacklogCommand::Release { item },
         } => release(&layout()?, campaign, item, now, io),

@@ -130,6 +130,13 @@ pub(crate) enum Command {
         /// How long a campaign may wait for one thing.
         #[arg(long, value_name = "DURATION", default_value = crate::watchdog::DEFAULT_MAX_WAIT)]
         max_wait: String,
+        /// Also send what is found to the webhook in
+        /// TREADMILL_WEBHOOK_URL, when that is set. The same trouble is
+        /// sent again after 1h, 2h, 4h, 8h and 16h and then no more; its
+        /// end is sent once. Remembered in watchdog.json in the state
+        /// directory.
+        #[arg(long)]
+        notify: bool,
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,

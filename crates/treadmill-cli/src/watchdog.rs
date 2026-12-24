@@ -15,6 +15,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use treadmill_core::{HaltReason, Timestamp, parse_duration};
 
+use treadmill_proc::Cancel;
+
+use crate::alert::{Alert, Telling, Told, WEBHOOK_ENV, Webhook, telling};
 use crate::campaign::{Layout, SNAPSHOT_FORMAT};
 use crate::commands::{Io, describe_halt};
 use crate::error::CliError;
@@ -64,6 +67,22 @@ pub(crate) struct Seen {
     pub(crate) beat: Option<Beat>,
 }
 
+/// One thing a person should hear about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Finding {
+    /// `halted`, `waiting`, `stuck` or `silent`. The same trouble has the
+    /// same kind from one look to the next, while its sentence changes
+    /// with the time.
+    pub(crate) kind: &'static str,
+    pub(crate) text: String,
+}
+
+impl Finding {
+    fn new(kind: &'static str, text: String) -> Self {
+        Self { kind, text }
+    }
+}
+
 fn between(earlier: Timestamp, later: Timestamp) -> Duration {
     let micros = later.as_micros().saturating_sub(earlier.as_micros());
     Duration::from_micros(u64::try_from(micros).unwrap_or(0))
@@ -95,15 +114,18 @@ pub(crate) fn roughly(length: Duration) -> String {
 ///   reported when nothing was recorded for longer than `no_progress`.
 ///   Whether an engine looks alive decides what the sentence says, and
 ///   nothing else.
-pub(crate) fn findings(seen: &Seen, limits: Limits, now: Timestamp) -> Vec<String> {
+pub(crate) fn found_in(seen: &Seen, limits: Limits, now: Timestamp) -> Vec<Finding> {
     let mut found = Vec::new();
     match &seen.standing {
         Standing::Paused => return found,
         Standing::Halted { since, why } => {
-            found.push(format!(
-                "the campaign is halted{}: {why}. It does nothing until somebody looks into it \
+            found.push(Finding::new(
+                "halted",
+                format!(
+                    "the campaign is halted{}: {why}. It does nothing until somebody looks into it \
                  and runs `treadmill resume`",
-                since.map_or_else(String::new, |since| format!(" since {since}"))
+                    since.map_or_else(String::new, |since| format!(" since {since}"))
+                ),
             ));
             return found;
         }
@@ -115,12 +137,15 @@ pub(crate) fn findings(seen: &Seen, limits: Limits, now: Timestamp) -> Vec<Strin
     if let Some(waiting) = &seen.waiting {
         let waited = between(waiting.since, now);
         if waited > limits.max_wait {
-            found.push(format!(
-                "the campaign has waited for {} since {} ({}), longer than {}",
-                waiting.reason,
-                waiting.since,
-                roughly(waited),
-                roughly(limits.max_wait)
+            found.push(Finding::new(
+                "waiting",
+                format!(
+                    "the campaign has waited for {} since {} ({}), longer than {}",
+                    waiting.reason,
+                    waiting.since,
+                    roughly(waited),
+                    roughly(limits.max_wait)
+                ),
             ));
         }
         match waiting.until {
@@ -143,25 +168,41 @@ pub(crate) fn findings(seen: &Seen, limits: Limits, now: Timestamp) -> Vec<Strin
         .as_ref()
         .filter(|beat| beat.ended_at.is_none() && between(beat.beat_at, now) <= BEAT_INTERVAL * 3);
     found.push(match alive {
-        Some(beat) => format!(
-            "an engine is running (process {}) and has recorded nothing for {}, longer than \
+        Some(beat) => Finding::new(
+            "stuck",
+            format!(
+                "an engine is running (process {}) and has recorded nothing for {}, longer than \
              {}{}. It may be stuck; `treadmill stop` ends what it is running",
-            beat.pid,
-            roughly(quiet),
-            roughly(limits.no_progress),
-            match (&beat.step, beat.step_started_at) {
-                (Some(step), Some(since)) => format!(": it is in the step {step} since {since}"),
-                _ => String::new(),
-            }
+                beat.pid,
+                roughly(quiet),
+                roughly(limits.no_progress),
+                match (&beat.step, beat.step_started_at) {
+                    (Some(step), Some(since)) =>
+                        format!(": it is in the step {step} since {since}"),
+                    _ => String::new(),
+                }
+            ),
         ),
-        None => format!(
-            "nothing was recorded for {}, longer than {}, and no engine shows a sign of life. \
+        None => Finding::new(
+            "silent",
+            format!(
+                "nothing was recorded for {}, longer than {}, and no engine shows a sign of life. \
              Check that whatever runs `treadmill tick` (a timer, cron) still does",
-            roughly(quiet),
-            roughly(limits.no_progress)
+                roughly(quiet),
+                roughly(limits.no_progress)
+            ),
         ),
     });
     found
+}
+
+/// The sentences of [`found_in`].
+#[cfg(test)]
+pub(crate) fn findings(seen: &Seen, limits: Limits, now: Timestamp) -> Vec<String> {
+    found_in(seen, limits, now)
+        .into_iter()
+        .map(|finding| finding.text)
+        .collect()
 }
 
 fn time_at(value: &Value) -> Option<Timestamp> {
@@ -214,6 +255,7 @@ pub(crate) fn watchdog(
     no_progress: &str,
     max_wait: &str,
     as_json: bool,
+    notify: bool,
     now: Timestamp,
     io: &mut Io<'_>,
 ) -> Result<(), CliError> {
@@ -249,13 +291,24 @@ pub(crate) fn watchdog(
         last_event_at,
         beat: heartbeat::read(layout.root()),
     };
-    let found = findings(&seen, limits, now);
+    let found = found_in(&seen, limits, now);
+    let campaign = snapshot["state"]["campaign"]["name"]
+        .as_str()
+        .unwrap_or("?")
+        .to_owned();
+    let told = if notify {
+        tell(layout, &campaign, &found, now, io)
+    } else {
+        "off"
+    };
+    let found: Vec<String> = found.into_iter().map(|finding| finding.text).collect();
 
     if as_json {
         io.json(&json!({
             "checked_at": now,
-            "campaign": snapshot["state"]["campaign"]["name"],
+            "campaign": campaign,
             "findings": found,
+            "alert": told,
         }))?;
     } else if found.is_empty() {
         io.say(format_args!("nothing to report"))?;
@@ -264,6 +317,79 @@ pub(crate) fn watchdog(
         return Ok(());
     }
     Err(CliError::Alarm(found))
+}
+
+/// The file the watchdog keeps of what it told. It is the only thing the
+/// watchdog writes, and only when it is asked to tell.
+const TOLD_FILE: &str = "watchdog.json";
+
+/// Sends what was found to the webhook, unless the same was told lately,
+/// and says that all is well again when it is. Returns what was done, in
+/// a word. Nothing here fails the watchdog: its exit code is the alarm
+/// that does not depend on a network.
+fn tell(
+    layout: &Layout,
+    campaign: &str,
+    found: &[Finding],
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> &'static str {
+    let scratch = layout.root().join(treadmill_engine::world::SCRATCH_DIR);
+    let Some(webhook) = Webhook::to(
+        std::env::var_os(WEBHOOK_ENV).as_deref(),
+        &scratch,
+        Cancel::new(),
+    ) else {
+        return "off";
+    };
+    let path = layout.root().join(TOLD_FILE);
+    let told: Option<Told> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let about = found
+        .iter()
+        .map(|finding| finding.kind)
+        .collect::<Vec<_>>()
+        .join(",");
+    let alert = match telling(told.as_ref(), &about, now) {
+        Telling::Nothing => return "none",
+        Telling::Hold => return "held",
+        Telling::Tell => Alert {
+            kind: "deadman",
+            iter: None,
+            text: found
+                .iter()
+                .map(|finding| finding.text.as_str())
+                .collect::<Vec<_>>()
+                .join(". "),
+        },
+        Telling::AllClear => Alert {
+            kind: "recovered",
+            iter: None,
+            text: "The watchdog has nothing to report any more.".to_owned(),
+        },
+    };
+    if let Err(why) = webhook.send(campaign, now, &alert) {
+        // Nothing is remembered, so the next look tries again.
+        io.note(format_args!("warning: {why}"));
+        return "failed";
+    }
+    if alert.kind == "recovered" {
+        let _ = std::fs::remove_file(&path);
+        return "recovered";
+    }
+    let times = told
+        .filter(|told| told.about == about)
+        .map_or(1, |told| told.times.saturating_add(1));
+    let memory = Told {
+        about,
+        last_at: now,
+        times,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&memory) {
+        let _ = treadmill_ledger::write_atomic(&path, &bytes);
+    }
+    "sent"
 }
 
 #[cfg(test)]
