@@ -221,7 +221,7 @@ ledger/
   state.json                           # 상태 투영. 사람과 도구가 읽기 위한 사본.
   torn-00000000000000000042.bin        # 잘라 낸 미완성 기록의 보관본(있을 때만)
 lock                                   # 실행 락(flock 대상)
-heartbeat.json                         # 생존 신호 (M4)
+heartbeat.json                         # 생존 신호. 일하는 틱이 쓴다. 원장의 일부가 아니다
 control/request.json                   # 일하는 엔진에게 남긴 일시정지, 정지 요청
 runs/i000007/
   plan/  build/  feedback/             # 에이전트 호출마다 <단계>.<시도>.prompt.md, .stdout, .stderr

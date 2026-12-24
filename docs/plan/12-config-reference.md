@@ -242,9 +242,8 @@ env_allow = []                       # 게이트와 실험에 넘길 환경 변�
 beat_interval = "10s"
 tick_max = "0"                       # 0이면 틱 시간 제한 없음(예산이 제한)
 
-[deadman]
-no_progress = "6h"
-max_wait = "24h"
+# 데드맨의 기한은 설정이 아니라 `treadmill watchdog`의 옵션이다
+# (--no-progress, --max-wait). 이유는 04의 6절.
 
 [notify]
 webhook_env = "TREADMILL_WEBHOOK_URL"

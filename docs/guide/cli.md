@@ -9,6 +9,7 @@
 | `tick` | 엔진을 한 번 깨워 캠페인이 쉴 때까지 일하게 하기 | 캠페인, 레포 |
 | `status` | 어디까지 왔는지 읽기 | 캠페인 |
 | `pause`, `stop`, `resume` | 멈추기, 돌던 것까지 끝내며 멈추기, 풀기 | 캠페인 |
+| `watchdog` | 캠페인이 너무 오래 조용한지 보고 종료 코드로 알리기 | 캠페인(읽기만) |
 | `backlog release` | 거듭 실패해 제쳐 둔 작업 항목을 다시 고를 수 있게 하기 | 캠페인 |
 | `ledger verify`, `ledger accept-loss` | 원장 검사와 유실 받아들이기 | 캠페인 |
 | `ledger restore` | 레포에 둔 저널의 사본에서 캠페인 되살리기 | 빈 상태 디렉터리, 레포 |
@@ -50,6 +51,7 @@ Rust 1.89 이상이 필요하다. Linux에서만 시험했다.
     journal-00000000000000000001.jsonl  저널 세그먼트. 이름은 첫 기록의 순번.
     state.json                          상태 사본. 사람과 도구가 읽는 파일.
     torn-<순번>.bin                     잘라 낸 미완성 기록의 보관본(있을 때만).
+  heartbeat.json                        일하는 엔진의 생존 신호. 원장의 일부가 아니다.
   control/request.json                  일하는 엔진에게 남긴 멈춤 요청(있을 때만).
   repo/                                 엔진의 저장소. 대상 레포에서 받아 오고 그리로 푸시한다.
   worktrees/i000007/                    이터레이션 7의 작업 트리. 끝나면 지운다.
@@ -171,7 +173,7 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 | 스텝이 바깥 사정으로 실패했고 나중에 다시 한다 | `waiting`, `trouble`에 사유 | 1 |
 | 캠페인이 정지(halted)돼 있다 | `idle` | 4 |
 
-- **타이머에 걸어 쓴다.** 5분마다 부르든 1분마다 부르든 같다. 앞의 틱이 아직 일하고 있으면 뒤의 틱은 아무것도 하지 않고 0으로 끝난다. 기다리는 캠페인의 틱은 기한을 확인하고 바로 끝난다. cron이나 systemd 타이머의 예는 M4에서 유닛 파일과 함께 넣는다.
+- **타이머에 걸어 쓴다.** 5분마다 부르든 1분마다 부르든 같다. 앞의 틱이 아직 일하고 있으면 뒤의 틱은 아무것도 하지 않고 0으로 끝난다. 기다리는 캠페인의 틱은 기한을 확인하고 바로 끝난다. systemd 타이머와 cron의 예는 [타이머로 굴리기](#타이머로-굴리기)에 있다.
 - **`--time-limit`은 새 스텝을 시작하지 않는 시각이다.** 돌고 있는 스텝을 자르지 않는다. 에이전트 호출을 자르는 것은 실행기의 `timeout`과 예산이다.
 - **`--max-iterations`는 이터레이션을 이만큼 끝내면 틱을 끝낸다.** 하나씩 보면서 돌리고 싶을 때 쓴다.
 - **신호.** `SIGTERM`, `SIGINT`, `SIGHUP`을 받으면 돌던 에이전트나 게이트를 끝내고(먼저 `SIGTERM`, 10초 뒤 `SIGKILL`) 틱이 끝난다. 캠페인은 `active`로 남고 다음 틱이 그 스텝부터 이어 간다. 캠페인을 멈추려면 신호가 아니라 `pause`나 `stop`을 쓴다.
@@ -205,6 +207,7 @@ next        look whether a person has decided the change that is waiting
 ```
 
 - `engine`은 지금 틱이 일하고 있는지다. 일하고 있으면 그 프로세스 번호가 나온다.
+- `heartbeat`는 틱이 일하는 동안에만 나온다. 엔진이 마지막으로 살아 있다고 적은 시각, 지금 스텝과 그 시작 시각, 마지막으로 기록을 더한 시각이다. `heartbeat 2026-12-24T05:40:10.120000Z; in the step build.agent.1 since …; last record at …`처럼 보인다. 첫 시각은 10초 안쪽이어야 한다. `--json`의 `heartbeat`는 파일 내용 그대로이고, 끝난 틱의 것에는 `ended_at`이 있다.
 - `request`는 일하는 엔진이 아직 읽지 않은 멈춤 요청이 있을 때 나온다.
 - `waiting`이 `for the stop signal to be taken off the place the campaign is steered from`이면 GitHub의 제어 이슈에 정지 라벨이 붙어 있는 것이다. 라벨을 떼면 이어 간다([GitHub에서 캠페인 쉬게 하기](#github에서-캠페인-쉬게-하기)).
 - `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
@@ -239,6 +242,31 @@ treadmill resume --campaign demo
 - 엔진이 요청을 읽기 전에 틱이 끝났으면, 다음 틱이 무엇보다 먼저 그 요청을 읽고 일시정지한다. 요청은 사라지지 않는다.
 - `status`와 `doctor`가 기다리는 요청을 보여 준다.
 - 거둘 요청이 없는 `resume`, 그리고 `attach`, `doctor`, `ledger accept-loss`처럼 캠페인을 잠가야 하는 그 밖의 명령은 엔진이 일하는 동안 종료 코드 5로 거절한다.
+
+### watchdog
+
+```
+treadmill watchdog --campaign demo
+treadmill watchdog --campaign demo --no-progress 2h --max-wait 12h --json
+```
+
+캠페인이 너무 오래 조용한지 본다. 틱을 부르는 타이머와 **다른** 타이머에 건다. 엔진이나 그 타이머가 사라졌을 때 사람에게 알려 주는 마지막 줄이다. `state.json`과 `heartbeat.json`만 읽는다. 락을 잡지 않고, 저널과 git과 포지를 건드리지 않고, 아무것도 쓰지 않는다.
+
+알릴 것이 없으면 `nothing to report`와 종료 코드 0이다. 있으면 사유를 표준 오류에 한 줄씩 적고 **종료 코드 7**로 끝난다.
+
+| 알리는 경우 | 말 |
+|---|---|
+| 엔진이 캠페인을 세웠다(차단기, 복구할 수 없는 오류) | `the campaign is halted since …: circuit breaker, after 3 failed iterations in a row. …` |
+| 같은 것을 `--max-wait`(기본 `24h`)보다 오래 기다린다 | `the campaign has waited for human_review since … (1d 1h), longer than 1d` |
+| 할 일이 있는데 `--no-progress`(기본 `6h`)보다 오래 기록이 없고, 엔진이 살아 있다 | `an engine is running (process 4242) and has recorded nothing for 6h 1m, longer than 6h: it is in the step build.agent.1 since …. It may be stuck; …` |
+| 같은데 엔진이 없다 | `nothing was recorded for 6h 1m, longer than 6h, and no engine shows a sign of life. Check that whatever runs treadmill tick (a timer, cron) still does` |
+
+- **알리지 않는 것.** `pause`한 캠페인, 운영자가 정지시킨 캠페인, 끝나는 시각이 아직 남은 대기, `--max-wait` 안쪽의 사람 대기.
+- **기한이 지난 대기는 그 시각부터 센다.** 그때부터는 엔진이 이어 갈 차례이기 때문이다.
+- **`--no-progress`는 가장 긴 스텝보다 길게 잡는다.** 에이전트 호출 하나가 도는 동안에는 기록이 늘지 않는다. 실행기의 `timeout`보다 짧으면 일하는 엔진을 굳었다고 한다.
+- **조건이 이어지면 돌 때마다 7이다.** 이미 알렸는지 기억하지 않는다. 같은 알림을 줄이는 것은 알림을 받는 쪽에서 한다.
+- `--json`은 `{"checked_at", "campaign", "findings": [...]}`를 표준 출력에 내고 종료 코드는 같다.
+- 캠페인이 없거나 `state.json`을 읽지 못하면 7이 아닌 다른 코드로 끝난다. "감시가 고장 났다"와 "캠페인을 봐야 한다"를 구분하기 위해서다.
 
 ### backlog release
 
@@ -913,6 +941,100 @@ now:  the campaign is halted (fatal error: the branch treadmill/ledger at the re
 
 형식이 없고 엔진이 맡지도 않은 비밀은 알아보지 못한다. 에이전트에게 넘기는 비밀은 이름에 위의 말이 든 변수에 담아 `env_allow`로 넘겨야 엔진이 그 값을 안다.
 
+## 타이머로 굴리기
+
+캠페인을 계속 굴리는 방법은 `tick`을 타이머에 거는 것이다. 타이머가 둘 필요하다. 하나는 엔진을 깨우고, 하나는 엔진이 조용하지 않은지 본다. 둘을 따로 두는 것은 깨우는 타이머가 죽었을 때 알려 줄 것이 있어야 하기 때문이다.
+
+레포의 `packaging/systemd/`에 유닛 파일이 있다. 캠페인 이름을 `@` 뒤에 적는 틀 유닛이다.
+
+| 파일 | 하는 일 |
+|---|---|
+| `treadmill@.service` | 틱 하나. 캠페인 이름을 `TREADMILL_CAMPAIGN`으로 넘긴다 |
+| `treadmill@.timer` | 2분마다 위 서비스를 띄운다 |
+| `treadmill-watchdog@.service` | `treadmill watchdog` 한 번. 알릴 것이 있으면 실패(종료 코드 7)한다 |
+| `treadmill-watchdog@.timer` | 15분마다 위 서비스를 띄운다 |
+
+이 유닛들은 `systemd-analyze verify`로 문법을 확인했고, 부르는 명령은 시험이 같은 환경 변수로 돌려 본다. **실제 systemd 아래에서 돌려 본 것은 아니다.** 처음 걸 때는 `systemctl status`와 `journalctl -u`로 한두 바퀴를 지켜보기 바란다.
+
+### 개인 PC에서 (사용자 서비스)
+
+자기 계정으로 돌린다. 에이전트 CLI의 로그인과 로컬 LLM 서버를 그대로 쓴다. 상태는 `~/.local/state/treadmill/<이름>`이다.
+
+```
+mkdir -p ~/.config/systemd/user ~/.config/treadmill
+cp packaging/systemd/user/* ~/.config/systemd/user/
+systemctl --user daemon-reload
+
+treadmill init --campaign demo --mission "…" --repo <레포 주소>
+treadmill doctor --campaign demo
+
+systemctl --user enable --now treadmill@demo.timer treadmill-watchdog@demo.timer
+loginctl enable-linger "$USER"     # 로그아웃해도 계속 돌게
+```
+
+- **바이너리 위치.** 유닛은 `/usr/bin/treadmill`을 부른다. 다른 곳에 있으면 `systemctl --user edit treadmill@.service`로 `ExecStart=`를 비운 뒤 다시 적는다(감시 유닛도 같다).
+- **환경.** 사용자 서비스는 셸의 `PATH`를 물려받지 않는다. 에이전트 CLI가 `~/.local/bin` 같은 곳에 있으면 `~/.config/treadmill/demo.env`에 `PATH=…`를 적는다. 포지 토큰(`TREADMILL_FORGE_TOKEN=…`)도 그 파일에 두고 `chmod 600` 한다. 파일이 없어도 유닛은 돈다.
+
+### 서버에서 (시스템 서비스)
+
+전용 사용자 `treadmill`로 돌린다. 상태는 `/var/lib/treadmill/<이름>`이다(systemd의 `StateDirectory=`). RPM이 나오기 전이라 사용자와 디렉터리는 손으로 만든다.
+
+```
+useradd --system --home-dir /var/lib/treadmill --shell /sbin/nologin treadmill
+install -d -m 0750 -o treadmill -g treadmill /var/lib/treadmill
+install -d -m 0750 /etc/treadmill
+cp packaging/systemd/system/* /etc/systemd/system/
+systemctl daemon-reload
+
+# 캠페인은 그 사용자로, 그 디렉터리에 만든다.
+sudo -u treadmill env STATE_DIRECTORY=/var/lib/treadmill \
+    treadmill init --campaign demo --mission "…" --repo <레포 주소>
+
+systemctl enable --now treadmill@demo.timer treadmill-watchdog@demo.timer
+```
+
+- **환경.** `/etc/treadmill/demo.env`(root만 읽게 `chmod 600`)에 `TREADMILL_FORGE_TOKEN=…`과 필요한 `PATH=…`를 적는다.
+- **홈 디렉터리.** 유닛에 `ProtectHome=yes`가 있어서 `/home` 아래는 보이지 않는다. `treadmill` 사용자의 홈을 `/var/lib/treadmill`로 두는 것은 그래서다. 에이전트 CLI의 설정과 로그인도 그 아래에 있어야 한다.
+- **강화 옵션.** `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`를 걸었다. 에이전트나 게이트가 이 때문에 못 하는 일이 있으면 드롭인으로 푼다. 샌드박스와의 조합은 아직 확인하지 않았다(M6).
+
+### 알림 걸기
+
+`treadmill-watchdog@.service`가 실패하면 알릴 것이 있는 것이다. systemd의 `OnFailure=`에 자기 알림 유닛을 건다. 웹훅과 이슈 코멘트를 엔진이 직접 보내는 것은 아직 없다.
+
+```
+systemctl edit treadmill-watchdog@.service      # 사용자 서비스면 --user
+```
+
+```ini
+[Unit]
+OnFailure=my-alert@%i.service
+```
+
+`my-alert@.service`는 직접 쓴다. 메일을 보내든 메신저 웹훅을 부르든 한 줄짜리 `Type=oneshot`이면 된다. 사유는 `journalctl -u treadmill-watchdog@demo.service -n 5`에 있다. 조건이 이어지는 동안은 15분마다 다시 실패하므로, 알림이 너무 잦으면 감시 타이머의 주기를 늘린다.
+
+기한은 감시 유닛의 `ExecStart`에 옵션으로 준다(유닛 파일 머리의 주석에 예가 있다).
+
+### 무엇을 보나
+
+```
+systemctl list-timers 'treadmill*'              # 다음에 깨어날 시각
+journalctl -u treadmill@demo.service -f         # 틱의 출력
+treadmill status --campaign demo                # 지금 무엇을 하나
+```
+
+- 틱의 종료 코드 1(나중에 다시 함)과 4(정지)는 유닛의 실패로 치지 않게 해 두었다(`SuccessExitStatus=1 4`). `systemctl --failed`에 `treadmill@demo.service`가 보이면 설정을 읽지 못했거나 원장에 문제가 있는 것이다.
+- 틱 하나는 일이 있는 동안 계속 돈다. 타이머는 그동안 새 틱을 띄우지 않는다. 띄워도 뒤의 틱은 바로 끝난다.
+- 캠페인을 쉬게 하려면 타이머를 끄지 말고 `treadmill pause`를 쓴다. 타이머를 끄면 감시가 조용하다고 알린다.
+
+### cron으로
+
+systemd가 없으면 cron으로 같은 구성을 한다. 감시의 종료 코드를 받아 알리는 것은 직접 잇는다.
+
+```
+*/2  * * * *  treadmill tick --campaign demo >>"$HOME/treadmill-demo.log" 2>&1
+*/15 * * * *  treadmill watchdog --campaign demo || <알림 명령>
+```
+
 ## 종료 코드
 
 | 코드 | 뜻 |
@@ -924,8 +1046,9 @@ now:  the campaign is halted (fatal error: the branch treadmill/ledger at the re
 | 4 | `tick`: 캠페인이 정지(halted)돼 있고 `resume`을 기다림. 저널의 사본이 이 저널과 갈라진 경우 포함 |
 | 5 | 다른 treadmill 프로세스가 캠페인을 쓰는 중 |
 | 6 | 캠페인의 상태가 그 명령을 허용하지 않음. 레포에 붙지 않은 캠페인의 `tick`, 받아들일 수 없는 사본에서의 `ledger restore` 포함 |
+| 7 | `watchdog`: 캠페인을 사람이 봐야 함. 정지됐거나 너무 오래 조용함 |
 
-타이머로 틱을 돌릴 때는 4와 1을 구분해 알림을 건다. 1은 대개 저절로 풀린다(원격이나 GitHub에 닿지 않음 같은 것). 저절로 풀리지 않는 1도 있다. 포지의 토큰이 없거나 거절된 경우다. 틱의 출력이 그렇게 말한다. 4는 사람이 원인을 보고 `resume`해야 풀린다.
+타이머로 틱을 돌릴 때 알림은 틱이 아니라 `watchdog`의 7에 건다([타이머로 굴리기](#타이머로-굴리기)). 틱의 1은 대개 저절로 풀린다(원격이나 GitHub에 닿지 않음 같은 것). 저절로 풀리지 않는 1도 있다. 포지의 토큰이 없거나 거절된 경우다. 틱의 출력이 그렇게 말하고, 오래가면 `watchdog`이 조용하다고 알린다. 4는 사람이 원인을 보고 `resume`해야 풀리고, `watchdog`이 바로 알린다.
 
 ## 원장에 문제가 생겼을 때
 
