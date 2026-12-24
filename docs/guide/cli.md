@@ -53,6 +53,7 @@ Rust 1.89 이상이 필요하다. Linux에서만 시험했다.
     state.json                          상태 사본. 사람과 도구가 읽는 파일.
     torn-<순번>.bin                     잘라 낸 미완성 기록의 보관본(있을 때만).
   heartbeat.json                        일하는 엔진의 생존 신호. 원장의 일부가 아니다.
+  watchdog.json                         감시가 웹훅으로 무엇을 언제 알렸는지(`--notify`일 때만).
   control/request.json                  일하는 엔진에게 남긴 멈춤 요청(있을 때만).
   repo/                                 엔진의 저장소. 대상 레포에서 받아 오고 그리로 푸시한다.
   worktrees/i000007/                    이터레이션 7의 작업 트리. 끝나면 지운다.
@@ -268,6 +269,7 @@ treadmill resume --campaign demo
 ```
 treadmill watchdog --campaign demo
 treadmill watchdog --campaign demo --no-progress 2h --max-wait 12h --json
+treadmill watchdog --campaign demo --notify
 ```
 
 캠페인이 너무 오래 조용한지 본다. 틱을 부르는 타이머와 **다른** 타이머에 건다. 엔진이나 그 타이머가 사라졌을 때 사람에게 알려 주는 마지막 줄이다. `state.json`과 `heartbeat.json`만 읽는다. 락을 잡지 않고, 저널과 git과 포지를 건드리지 않고, 아무것도 쓰지 않는다.
@@ -285,7 +287,8 @@ treadmill watchdog --campaign demo --no-progress 2h --max-wait 12h --json
 - **기한이 지난 대기는 그 시각부터 센다.** 그때부터는 엔진이 이어 갈 차례이기 때문이다.
 - **`--no-progress`는 가장 긴 스텝보다 길게 잡는다.** 에이전트 호출 하나가 도는 동안에는 기록이 늘지 않는다. 실행기의 `timeout`보다 짧으면 일하는 엔진을 굳었다고 한다.
 - **조건이 이어지면 돌 때마다 7이다.** 이미 알렸는지 기억하지 않는다. 같은 알림을 줄이는 것은 알림을 받는 쪽에서 한다.
-- `--json`은 `{"checked_at", "campaign", "findings": [...]}`를 표준 출력에 내고 종료 코드는 같다.
+- **`--notify`.** 찾은 것을 웹훅으로도 보낸다([웹훅으로 알림 받기](#웹훅으로-알림-받기)). 같은 문제는 처음 보낸 뒤 1, 2, 4, 8, 16시간 뒤에 한 번씩 다시 보내고 그 뒤로는 보내지 않는다. 문제의 종류가 바뀌면 바로 보내고, 사라지면 한 번 알린다. 보낸 것은 상태 디렉터리의 `watchdog.json`에 적는다. 이 옵션 없이는 감시가 아무것도 쓰지 않는다. 웹훅이 실패해도 종료 코드는 7이고, 경고가 표준 오류에 나오며, 다음 감시가 다시 보낸다.
+- `--json`은 `{"checked_at", "campaign", "findings": [...], "alert"}`를 표준 출력에 내고 종료 코드는 같다. `alert`는 웹훅에 한 일이다. `off`(옵션이 없거나 주소가 없음), `none`(보낼 것이 없음), `sent`, `held`(이미 알렸고 아직 다시 보낼 때가 아님), `failed`, `recovered`.
 - 캠페인이 없거나 `state.json`을 읽지 못하면 7이 아닌 다른 코드로 끝난다. "감시가 고장 났다"와 "캠페인을 봐야 한다"를 구분하기 위해서다.
 
 ### backlog release
@@ -1034,9 +1037,45 @@ systemctl --user status treadmill-run@demo.service         # Status: 줄에 캠�
 - 기록이 오래 없는 엔진까지 다시 띄우게 하려면 드롭인으로 `--stall-limit`을 준다(유닛 파일 머리의 주석에 예가 있다).
 - 어느 쪽을 고르나. 타이머 방식은 프로세스가 남지 않아 단순하고, 바이너리를 바꾸면 다음 틱부터 새것이 돈다. 상주 방식은 CI 결과 같은 짧은 대기에 더 빨리 반응하고 `systemctl status`에 상태가 보인다. 잘 모르겠으면 타이머 방식을 쓴다.
 
-### 알림 걸기
+### 웹훅으로 알림 받기
 
-`treadmill-watchdog@.service`가 실패하면 알릴 것이 있는 것이다. systemd의 `OnFailure=`에 자기 알림 유닛을 건다. 웹훅과 이슈 코멘트를 엔진이 직접 보내는 것은 아직 없다.
+캠페인의 환경 파일(`~/.config/treadmill/demo.env` 또는 `/etc/treadmill/demo.env`)에 주소를 적는다. 그것으로 끝이다. 유닛의 틱과 감시가 그 파일을 읽는다.
+
+```
+TREADMILL_WEBHOOK_URL=https://hooks.example.com/services/…
+```
+
+- **주소는 비밀이다.** 주소만 알면 그 채널에 글을 쓸 수 있다. 그래서 `treadmill.toml`이 아니라 기계의 환경에 두고, 파일은 `chmod 600` 한다. 엔진은 주소를 출력에도 오류에도 원장에도 적지 않는다. `https://`로 시작해야 한다.
+- **무엇이 오나.** 사람이 봐야 하는 순간만 온다.
+
+| `kind` | 언제 | 누가 보내나 |
+|---|---|---|
+| `halted` | 엔진이 캠페인을 세웠다 | 틱 |
+| `escalated` | 변경을 사람에게 넘겼다 | 틱 |
+| `reverted` | 병합이 base를 깨서 되돌렸다 | 틱 |
+| `broken` | base가 깨진 채 남았다 | 틱 |
+| `deadman` | 감시가 알릴 것을 찾았다 | `watchdog --notify` |
+| `recovered` | 알렸던 문제가 사라졌다 | `watchdog --notify` |
+
+- **본문.** JSON 하나다. `text`가 있어서 Slack 같은 서비스의 수신 웹훅에 그대로 쓸 수 있다.
+
+```json
+{
+  "text": "[treadmill demo] Iteration 12 is left to a person: its change waits to be merged or turned down.",
+  "source": "treadmill",
+  "campaign": "demo",
+  "kind": "escalated",
+  "iter": 12,
+  "at": "2026-12-24T07:30:00.000000Z"
+}
+```
+
+- **틱의 알림은 한 번이다.** 닿지 않으면 틱의 출력에 `warning: the webhook answered 500 …` 한 줄이 남고 일은 그대로 간다. 정지는 감시가 이어서 알리므로 놓치지 않는다.
+- 터미널에서 `tick`이나 `run`을 직접 돌릴 때도 그 변수가 환경에 있으면 보낸다.
+
+### 다른 방법으로 알림 걸기
+
+`treadmill-watchdog@.service`가 실패하면 알릴 것이 있는 것이다. 웹훅을 쓰지 않거나 메일 같은 다른 수단을 쓰려면 systemd의 `OnFailure=`에 자기 알림 유닛을 건다.
 
 ```
 systemctl edit treadmill-watchdog@.service      # 사용자 서비스면 --user

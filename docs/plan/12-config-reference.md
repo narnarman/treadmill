@@ -245,9 +245,8 @@ tick_max = "0"                       # 0이면 틱 시간 제한 없음(예산�
 # 데드맨의 기한은 설정이 아니라 `treadmill watchdog`의 옵션이다
 # (--no-progress, --max-wait). 이유는 04의 6절.
 
-[notify]
-webhook_env = "TREADMILL_WEBHOOK_URL"
-on = ["halted", "escalated", "deadman", "reverted"]
+# 알림의 웹훅 주소도 설정이 아니다. 엔진이 도는 기계의 환경 변수
+# TREADMILL_WEBHOOK_URL이다. 주소가 곧 비밀이라 레포에 두지 않는다(04의 6.1절).
 
 # ── 원장 ─────────────────────────────────────────────── M3 5부(mirror)
 [ledger]
