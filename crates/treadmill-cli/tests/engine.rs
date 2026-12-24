@@ -4550,15 +4550,22 @@ fn a_confined_campaign_merges_its_work_and_its_gates_see_nothing_of_the_machine(
         .ok(&["config", "check", "--config", "seed/treadmill.toml"])
         .stdout;
     assert!(
-        check.contains("bwrap for gates and experiments, network deny"),
+        check.contains(
+            "bwrap for agents, gates and experiments; gates and experiments with network deny"
+        ),
         "{check}"
     );
     let doctor = bench.ok(&["doctor"]).stdout;
+    for line in [
+        "bwrap: agents, gates and experiments are confined; gates and experiments with network deny",
+        "builder: the agent program reaches the network",
+    ] {
+        assert!(doctor.contains(line), "{line:?} is missing:\n{doctor}");
+    }
     assert!(
-        doctor.contains("bwrap: gates and experiments are confined, network deny"),
+        doctor.ends_with("everything a tick needs is in place\n"),
         "{doctor}"
     );
-    assert!(doctor.contains("the agents are not confined"), "{doctor}");
     assert!(!doctor.contains("kind none"), "{doctor}");
 
     let tick: Value = serde_json::from_str(
@@ -4619,6 +4626,69 @@ fn the_doctor_says_when_the_confinement_cannot_be_set_up_or_hides_the_tools() {
         doctor.stdout
     );
 
+    // The same for an agent program that is installed there.
+    let installed = tools.join("agent");
+    fs::write(&installed, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    let seed = bench.path("seed");
+    let config = fs::read_to_string(seed.join("treadmill.toml")).unwrap();
+    let from = config.find("[executor.reviewer]").unwrap();
+    let to = from + config[from..].find("[phase.plan]").unwrap();
+    let moved = format!(
+        "{}[executor.reviewer]\nkind = \"command\"\nargv = [\"{}\"]\n\n{}",
+        &config[..from],
+        installed.display(),
+        &config[to..]
+    );
+    fs::write(seed.join("treadmill.toml"), &moved).unwrap();
+    bench.git(
+        &seed,
+        &[
+            "commit",
+            "--quiet",
+            "--all",
+            "--message",
+            "an agent at home",
+        ],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+    let doctor = bench.run(&["doctor"]);
+    assert!(
+        doctor.stdout.contains(&format!(
+            "reviewer: the program {} is in the home directory",
+            installed.display()
+        )),
+        "{}",
+        doctor.stdout
+    );
+    // Given back to that executor, it is found again.
+    let given = moved.replace(
+        &format!("argv = [\"{}\"]\n", installed.display()),
+        &format!(
+            "argv = [\"{}\"]\nread_only = [\"~/tools\"]\n",
+            installed.display()
+        ),
+    );
+    fs::write(seed.join("treadmill.toml"), given).unwrap();
+    bench.git(
+        &seed,
+        &["commit", "--quiet", "--all", "--message", "and shown to it"],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, 0, "{}", doctor.stderr);
+    assert!(
+        !doctor.stdout.contains("is in the home directory"),
+        "{}",
+        doctor.stdout
+    );
+    fs::write(seed.join("treadmill.toml"), &config).unwrap();
+    bench.git(
+        &seed,
+        &["commit", "--quiet", "--all", "--message", "as it was"],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+
     // A bubblewrap that refuses, as on a machine that does not allow user
     // namespaces: found before any gate is taken to have failed.
     let fake = bench.path("fake-bin");
@@ -4652,15 +4722,78 @@ fn the_doctor_says_when_the_confinement_cannot_be_set_up_or_hides_the_tools() {
     assert!(
         tick_json["trouble"]
             .as_str()
-            .is_some_and(|trouble| trouble.contains("cannot confine the commands")),
+            .is_some_and(|trouble| trouble.contains("cannot confine the agent")),
         "{tick_json}"
     );
     assert_eq!(tick_json["totals"]["merged"], 0, "{tick_json}");
     assert!(bench.outcomes().is_empty(), "{:?}", bench.outcomes());
+    // The agent was not called outside the confinement in its place.
     assert!(
         bench
-            .run_files(1, "build/check.1")
+            .run_files(1, "plan")
             .iter()
-            .all(|name| name.starts_with("sandbox-check."))
+            .all(|name| name.starts_with("sandbox-check.")),
+        "{:?}",
+        bench.run_files(1, "plan")
     );
+}
+
+/// Whether a `sleep` with this number of seconds is running.
+fn sleeps(marker: &str) -> bool {
+    Command::new("pgrep")
+        .args(["-f", &format!("^sleep {marker}$")])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn burglar(marker: &'static str, sandbox: &'static str) -> (Bench, String) {
+    let cast = Cast {
+        builder_keys: "env_allow = [\"BURGLAR_SLEEP\"]",
+        measures: sandbox,
+        ..Cast::builder("burglar")
+    };
+    let bench = Bench::outside_tmp(&cast);
+    fs::write(bench.home().join("token"), "the key of the user\n").unwrap();
+    let tick = bench.run_with(
+        &[("BURGLAR_SLEEP", marker)],
+        &["tick", "--max-iterations", "1", "--json"],
+    );
+    let tick_json: Value = serde_json::from_str(&tick.stdout).unwrap();
+    assert_eq!(tick_json["totals"]["merged"], 1, "{tick_json}");
+    let found = bench.on_base("src/found.txt").unwrap();
+    (bench, found)
+}
+
+#[test]
+fn a_confined_agent_finds_nothing_to_take_and_leaves_nothing_behind() {
+    if !bwrap_runs() {
+        return;
+    }
+    let marker = "900777011";
+    let (bench, found) = burglar(marker, "[sandbox]\nkind = \"bwrap\"\n");
+    // The home is empty. Of the state there is the way to the tree and
+    // nothing else, and what was written next to it went nowhere.
+    assert_eq!(
+        found, "home: nothing\nstate: worktrees \nwrote: yes\n",
+        "{found}"
+    );
+    assert!(!bench.state().join("burgled").exists());
+    assert!(!sleeps(marker), "the helper outlived the agent");
+    bench.assert_ledger_is_sound();
+}
+
+#[test]
+fn the_same_agent_unconfined_takes_what_it_finds() {
+    // What the test above would look like if the confinement did nothing:
+    // this is what it is measured against.
+    let marker = "900777012";
+    let (bench, found) = burglar(marker, "");
+    assert!(found.starts_with("home: the key of the user\n"), "{found}");
+    assert!(found.ends_with("wrote: yes\n"), "{found}");
+    assert!(bench.state().join("burgled").exists());
+    let left = sleeps(marker);
+    let _ = Command::new("pkill")
+        .args(["-f", &format!("^sleep {marker}$")])
+        .status();
+    assert!(left, "the helper was expected to outlive the agent");
 }

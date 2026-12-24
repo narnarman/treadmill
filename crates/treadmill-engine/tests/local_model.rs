@@ -25,7 +25,7 @@ use treadmill_core::{Config, ExecutorConfig, Phase};
 use treadmill_engine::ports::Runner as _;
 use treadmill_engine::wire::CurlWire;
 use treadmill_engine::world::ProcessRunner;
-use treadmill_proc::{Cancel, End};
+use treadmill_proc::{Cancel, End, Sandbox};
 
 /// What the server does with one connection, after it has read the request.
 enum Play {
@@ -263,6 +263,7 @@ impl Desk {
             workdir: tree,
             out_dir: out,
             time_left: None,
+            sandbox: &Sandbox::None,
         }
     }
 
@@ -864,4 +865,52 @@ fn a_preset_names_the_server_and_the_instructions_can_be_spelled_out() {
     let detailed = system(&server);
     assert!(detailed.starts_with(&short), "{detailed}");
     assert!(detailed.contains("Follow these steps"), "{detailed}");
+}
+
+#[test]
+fn what_a_model_asks_to_run_is_run_inside_the_confinement_of_the_call() {
+    // Needs bubblewrap. Where it does not run this says so and passes,
+    // unless `TREADMILL_REQUIRE_BWRAP` is set.
+    let desk = Desk::new();
+    let (tree, out) = (desk.tree(), desk.out());
+    let sandbox = Sandbox::Bwrap(treadmill_proc::Bwrap::default());
+    fs::create_dir_all(&out).unwrap();
+    if let Err(why) = treadmill_engine::sandbox::check(&sandbox, &tree, &out, &Cancel::new()) {
+        assert!(
+            std::env::var_os("TREADMILL_REQUIRE_BWRAP").is_none(),
+            "bubblewrap is required here and does not run: {why}"
+        );
+        eprintln!("skipped: bubblewrap does not run here: {why}");
+        return;
+    }
+    // Next to the tree, in a directory the confinement empties.
+    let secret = desk.dir.path().join("secret");
+    fs::write(&secret, "the key of the user\n").unwrap();
+
+    let server = Server::start(vec![
+        calls(
+            "run",
+            &json!({"command": format!("cat {}", secret.display())}),
+        ),
+        calls("run", &json!({"command": "cat notes.txt"})),
+        finishes("Looked around."),
+    ]);
+    let executor = Desk::executor(&server.base_url, "run_allow = [\"cat\"]\n");
+    let request = AgentRequest {
+        sandbox: &sandbox,
+        ..desk.request(&tree, &out)
+    };
+    let outcome = ProcessRunner
+        .agent(&executor, &request, &Cancel::new())
+        .unwrap();
+    assert_eq!(outcome.status, AgentStatus::Completed, "{outcome:?}");
+
+    // What went back to the model: the first program found nothing, the
+    // second read the tree.
+    let said = server.bodies()[2]["messages"].to_string();
+    assert!(!said.contains("the key of the user"), "{said}");
+    assert!(said.contains("exit code 1"), "{said}");
+    assert!(said.contains("one\\ntwo"), "{said}");
+    // And nothing of it is in the record of the call either.
+    assert!(!desk.record("stdout").contains("the key of the user"));
 }

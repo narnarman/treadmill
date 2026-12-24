@@ -103,9 +103,41 @@ impl Sandbox {
     /// directory.
     #[must_use]
     pub fn wrap(&self, spec: Spec, workspace: &[&Path]) -> Spec {
+        self.wrap_with(spec, workspace, &[])
+    }
+
+    /// As [`Sandbox::wrap`], and the one child may also read `readable`:
+    /// files the supervisor made for it in a place it does not see
+    /// otherwise. Those have to exist.
+    #[must_use]
+    pub fn wrap_with(&self, spec: Spec, workspace: &[&Path], readable: &[&Path]) -> Spec {
         match self {
             Self::None => spec,
-            Self::Bwrap(bwrap) => bwrap.wrap(spec, workspace),
+            Self::Bwrap(bwrap) => bwrap.wrap(spec, workspace, readable),
+        }
+    }
+
+    /// This confinement with more left open: another answer about the
+    /// network when `network` is one, and further paths to read and to
+    /// write. No confinement stays none.
+    #[must_use]
+    pub fn opened(
+        &self,
+        network: Option<Network>,
+        read_only: &[PathBuf],
+        writable: &[PathBuf],
+    ) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Bwrap(bwrap) => {
+                let mut bwrap = bwrap.clone();
+                if let Some(network) = network {
+                    bwrap.network = network;
+                }
+                bwrap.read_only.extend_from_slice(read_only);
+                bwrap.writable.extend_from_slice(writable);
+                Self::Bwrap(bwrap)
+            }
         }
     }
 }
@@ -115,7 +147,7 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 impl Bwrap {
-    fn wrap(&self, spec: Spec, workspace: &[&Path]) -> Spec {
+    fn wrap(&self, spec: Spec, workspace: &[&Path], readable: &[&Path]) -> Spec {
         let mut args: Vec<OsString> = Vec::new();
         let mut flag = |name: &str| args.push(name.into());
         for name in [
@@ -177,6 +209,10 @@ impl Bwrap {
         for path in &self.writable {
             let path = absolute(path);
             mount("--bind-try", &[&path, &path]);
+        }
+        for path in readable {
+            let path = absolute(path);
+            mount("--ro-bind", &[&path, &path]);
         }
         for path in workspace {
             let path = absolute(path);
@@ -379,6 +415,65 @@ mod tests {
                 assert!(at(&["--tmpfs", always]).unwrap() < read);
             }
         }
+    }
+
+    #[test]
+    fn what_one_child_may_read_is_given_after_the_hiding_and_stays_read_only() {
+        let home = tempfile::tempdir().unwrap();
+        let tree = home.path().join("tree");
+        let prompt = home.path().join("prompt.md");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(&prompt, "do it").unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let sandbox = Sandbox::Bwrap(Bwrap {
+            hidden: vec![home.path().to_owned()],
+            ..Bwrap::default()
+        });
+        let words = words(&sandbox.wrap_with(spec(&tree), &[&tree], &[&prompt]));
+        let hide = position(&words, &["--tmpfs", &text(home.path())]).unwrap();
+        let read = position(&words, &["--ro-bind", &text(&prompt), &text(&prompt)]).unwrap();
+        assert!(hide < read);
+        assert!(position(&words, &["--bind", &text(&prompt)]).is_none());
+
+        // Without a confinement there is nothing to give.
+        let plain = spec(&tree);
+        assert_eq!(
+            Sandbox::None.wrap_with(plain.clone(), &[&tree], &[&prompt]),
+            plain
+        );
+    }
+
+    #[test]
+    fn a_confinement_can_be_opened_further_for_one_kind_of_child() {
+        let base = Sandbox::Bwrap(Bwrap {
+            read_only: vec!["/opt/tools".into()],
+            writable: vec!["/var/cache".into()],
+            ..Bwrap::default()
+        });
+        let Sandbox::Bwrap(opened) = base.opened(
+            Some(Network::Host),
+            &["/opt/more".into()],
+            &["/var/agent".into()],
+        ) else {
+            panic!("expected a confinement");
+        };
+        assert_eq!(opened.network, Network::Host);
+        assert_eq!(
+            opened.read_only,
+            [Path::new("/opt/tools"), Path::new("/opt/more")]
+        );
+        assert_eq!(
+            opened.writable,
+            [Path::new("/var/cache"), Path::new("/var/agent")]
+        );
+
+        // Nothing said about the network leaves it as it was.
+        assert_eq!(base.opened(None, &[], &[]), base);
+        // And no confinement is not turned into one.
+        assert_eq!(
+            Sandbox::None.opened(Some(Network::Deny), &["/a".into()], &[]),
+            Sandbox::None
+        );
     }
 
     #[test]

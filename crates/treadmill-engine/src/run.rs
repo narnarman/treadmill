@@ -25,8 +25,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use treadmill_agent::{AgentRequest, AgentStatus, Rendered};
 use treadmill_core::{
-    CampaignState, Config, Event, FailureKind, GateConfig, IterationState, Phase, PhaseOutcome,
-    SandboxConfig, StepState, Timestamp, Usage, WAIT_ERROR, WAIT_RATE_LIMIT,
+    CampaignState, Config, Event, ExecutorConfig, FailureKind, GateConfig, IterationState, Phase,
+    PhaseOutcome, SandboxConfig, StepState, Timestamp, Usage, WAIT_ERROR, WAIT_RATE_LIMIT,
 };
 use treadmill_failpoint::failpoint;
 use treadmill_forge::{Forge, ForgeError};
@@ -347,6 +347,25 @@ impl Run<'_> {
         crate::sandbox::sandbox_of(config, home.as_deref(), &[&state])
     }
 
+    /// The confinement for what `executor` runs.
+    pub(crate) fn sandbox_of_executor(
+        &self,
+        config: &SandboxConfig,
+        executor: &ExecutorConfig,
+    ) -> Sandbox {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let home = self
+            .world
+            .host
+            .env_var("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(OsString::from_vec(home)))
+            .filter(|home| home.is_absolute());
+        let state = self.world.host.run_dir("");
+        crate::sandbox::sandbox_of_executor(config, executor, home.as_deref(), &[&state])
+    }
+
     /// What the tick read from the repository. A phase never runs before
     /// that has happened.
     pub(crate) fn loaded(&self) -> Result<&Loaded, Flow> {
@@ -543,6 +562,7 @@ impl Run<'_> {
             .host
             .run_dir(&names::run_dir(iter, phase.as_str()));
         let workdir = self.world.workspace.tree_dir(iter);
+        let sandbox = self.sandbox_of_executor(&loaded.config.sandbox, executor);
         let request = AgentRequest {
             iter,
             phase,
@@ -551,6 +571,7 @@ impl Run<'_> {
             workdir: &workdir,
             out_dir: &out_dir,
             time_left,
+            sandbox: &sandbox,
         };
         let name = executor.name.clone();
         let outcome = self

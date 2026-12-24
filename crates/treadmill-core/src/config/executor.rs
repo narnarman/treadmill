@@ -14,7 +14,8 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::{
-    MAX_NAME_LEN, Problems, is_valid_env_name, is_valid_gate_name, parse_size, positive_duration,
+    MAX_NAME_LEN, Problems, SandboxNetwork, is_valid_env_name, is_valid_gate_name, parse_size,
+    positive_duration,
 };
 use crate::Phase;
 
@@ -114,6 +115,31 @@ impl UsageParser {
     }
 }
 
+/// The confinement keys of one `[executor.<name>]` table. They are read
+/// only where `sandbox.kind` confines at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecutorSandbox {
+    /// What the executor's programs reach over the network. `None` leaves
+    /// it to the kind: an agent program reaches what the machine reaches,
+    /// because it has to call its own service; what the engine's own agent
+    /// runs gets what `sandbox.network` says.
+    pub network: Option<SandboxNetwork>,
+    /// Paths the programs may read although they are in the home
+    /// directory. Each is absolute or starts with `~/`.
+    pub read_only: Vec<String>,
+    /// Paths the programs may write in addition to the working tree: where
+    /// an agent program keeps its own settings and sign-in.
+    pub writable: Vec<String>,
+}
+
+impl ExecutorSandbox {
+    /// Whether the table of the executor says anything about confinement.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.network.is_none() && self.read_only.is_empty() && self.writable.is_empty()
+    }
+}
+
 /// One `[executor.<name>]` table, with its preset filled in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutorConfig {
@@ -142,6 +168,9 @@ pub struct ExecutorConfig {
     /// an allowance is used up and trying again right away is pointless.
     /// Compared without regard to ASCII case.
     pub limit_patterns: Vec<String>,
+    /// What this executor's programs get that the `[sandbox]` table does
+    /// not give every command.
+    pub sandbox: ExecutorSandbox,
     /// Set for `kind = "openai-compat"`: the work is done by the engine's
     /// own agent, which asks a model on a server. `argv` is empty then, and
     /// `idle_timeout` is the longest silence of the server within one
@@ -339,6 +368,9 @@ pub(super) struct RawExecutor {
     idle_timeout: Option<String>,
     max_output: Option<String>,
     limit_patterns: Option<Vec<String>>,
+    network: Option<String>,
+    read_only: Option<Vec<String>>,
+    writable: Option<Vec<String>>,
     base_url: Option<String>,
     model: Option<String>,
     api_key_env: Option<String>,
@@ -379,6 +411,9 @@ impl RawExecutor {
             prompt_via: self.prompt_via.or(base.prompt_via),
             usage_parser: self.usage_parser.or(base.usage_parser),
             env_allow: self.env_allow.or(base.env_allow),
+            network: self.network.or(base.network),
+            read_only: self.read_only.or(base.read_only),
+            writable: self.writable.or(base.writable),
             timeout: self.timeout.or(base.timeout),
             idle_timeout: self.idle_timeout.or(base.idle_timeout),
             max_output: self.max_output.or(base.max_output),
@@ -802,6 +837,41 @@ impl RawExecutor {
             }
         }
 
+        let network = match raw.network.as_deref() {
+            None => None,
+            Some("deny") => Some(SandboxNetwork::Deny),
+            Some("host") => Some(SandboxNetwork::Host),
+            Some(other) => {
+                problems.add(
+                    key("network"),
+                    format!("{other:?} is not a choice; use \"deny\" or \"host\""),
+                );
+                None
+            }
+        };
+        let mut paths = |field: &str, given: Option<Vec<String>>| {
+            let mut kept = Vec::new();
+            for (index, path) in given.unwrap_or_default().into_iter().enumerate() {
+                if !super::is_sandbox_path(&path) {
+                    problems.add(
+                        format!("executor.{name}.{field}[{index}]"),
+                        format!(
+                            "{path:?} is not a path the confinement can take: \
+                             it has to start with / or ~/"
+                        ),
+                    );
+                } else if !kept.contains(&path) {
+                    kept.push(path);
+                }
+            }
+            kept
+        };
+        let sandbox = ExecutorSandbox {
+            network,
+            read_only: paths("read_only", raw.read_only.take()),
+            writable: paths("writable", raw.writable.take()),
+        };
+
         ExecutorConfig {
             name: name.to_owned(),
             preset,
@@ -813,6 +883,7 @@ impl RawExecutor {
             idle_timeout,
             max_output,
             limit_patterns,
+            sandbox,
             api,
         }
     }
@@ -1004,6 +1075,7 @@ mod tests {
                 idle_timeout: None,
                 max_output: 256 * 1024 * 1024,
                 limit_patterns: vec![],
+                sandbox: ExecutorSandbox::default(),
                 api: None,
             }]
         );
@@ -1047,6 +1119,7 @@ mod tests {
                 idle_timeout: Some(Duration::from_secs(90)),
                 max_output: 1024 * 1024,
                 limit_patterns: vec!["quota".into(), "Try again later".into()],
+                sandbox: ExecutorSandbox::default(),
                 api: None,
             }]
         );
@@ -1353,6 +1426,7 @@ mod tests {
                 idle_timeout: Some(Duration::from_secs(10 * 60)),
                 max_output: 256 * 1024 * 1024,
                 limit_patterns: vec![],
+                sandbox: ExecutorSandbox::default(),
                 api: Some(ApiConfig {
                     // The slash at the end is gone.
                     base_url: "http://127.0.0.1:11434/v1".into(),

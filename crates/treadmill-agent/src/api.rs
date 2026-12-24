@@ -388,7 +388,8 @@ impl Executor for ApiExecutor<'_> {
             ToolLimits::default(),
             api.run_allow.clone(),
         )
-        .map_err(io_error("cannot prepare the tools in", &workdir))?;
+        .map_err(io_error("cannot prepare the tools in", &workdir))?
+        .confined(request.sandbox.clone());
 
         let log = OpenOptions::new()
             .append(true)

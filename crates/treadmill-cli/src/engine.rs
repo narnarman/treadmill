@@ -1269,16 +1269,61 @@ fn check_sandbox(
         "sandbox",
         Level::Ok,
         format!(
-            "bwrap: gates and experiments are confined, network {}",
+            "bwrap: agents, gates and experiments are confined; gates and experiments \
+             with network {}",
             config.sandbox.network.as_str()
         ),
     );
-    findings.add(
-        "sandbox",
-        Level::Warn,
-        "the agents are not confined by this version: they run as this user. Only what \
-         the gates and experiments run is confined",
-    );
+    // What each executor's programs reach: an agent program is left the
+    // network unless its table says otherwise.
+    for executor in &config.executors {
+        let Sandbox::Bwrap(own) =
+            sandbox::sandbox_of_executor(&config.sandbox, executor, home.as_deref(), &[&state])
+        else {
+            continue;
+        };
+        let what = if executor.api.is_some() {
+            "what the model has run"
+        } else {
+            "the agent program"
+        };
+        let network = match own.network {
+            treadmill_proc::Network::Deny => "has no network",
+            treadmill_proc::Network::Host => "reaches the network",
+        };
+        let also = if executor.sandbox.writable.is_empty() {
+            String::new()
+        } else {
+            format!(", and may write {}", executor.sandbox.writable.join(", "))
+        };
+        findings.add(
+            "sandbox",
+            Level::Ok,
+            format!("{}: {what} {network}{also}", executor.name),
+        );
+        // A program that lives in the home directory is not there for
+        // itself once it is confined.
+        let program = executor
+            .argv
+            .first()
+            .and_then(|program| find_program(program, path));
+        if let (Some(program), Some(home)) = (program, &home) {
+            let given = own.read_only.iter().chain(&own.writable);
+            if program.starts_with(home) && !given.into_iter().any(|dir| program.starts_with(dir)) {
+                findings.add(
+                    "sandbox",
+                    Level::Warn,
+                    format!(
+                        "{}: the program {} is in the home directory, which it finds empty \
+                         once confined. List where it is installed under read_only of this \
+                         executor",
+                        executor.name,
+                        program.display()
+                    ),
+                );
+            }
+        }
+    }
 
     if let Some(home) = &home {
         let Sandbox::Bwrap(bwrap) = &sandbox else {

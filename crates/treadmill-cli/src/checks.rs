@@ -344,7 +344,7 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
         match config.sandbox.kind {
             SandboxKind::None => "none: commands run as the engine's user".to_owned(),
             SandboxKind::Bwrap => format!(
-                "bwrap for gates and experiments, network {}{}{}",
+                "bwrap for agents, gates and experiments; gates and experiments with network {}{}{}",
                 config.sandbox.network.as_str(),
                 if config.sandbox.read_only.is_empty() {
                     String::new()
