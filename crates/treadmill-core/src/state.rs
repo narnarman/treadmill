@@ -11,8 +11,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::budget::{BudgetState, Scope, Usage};
-use crate::event::{Disposition, Event, HaltReason, IterationOutcome, PhaseOutcome, WAIT_BACKOFF};
+use crate::event::{
+    Disposition, Event, FailureKind, HaltReason, IterationOutcome, PhaseOutcome, WAIT_BACKOFF,
+};
 use crate::phase::Phase;
+use crate::plan::WorkKind;
 use crate::time::Timestamp;
 
 /// Longest accepted step key, in bytes.
@@ -44,8 +47,61 @@ pub struct CampaignState {
     /// looked after.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broken_base: Option<u64>,
+    /// What the finished iterations say about the backlog: which items
+    /// keep failing, and what kind of work was merged lately.
+    #[serde(skip_serializing_if = "WorkHistory::is_empty")]
+    pub work: WorkHistory,
     /// Time of the last applied event.
     pub last_event_at: Option<Timestamp>,
+}
+
+/// The key of the step whose result is the plan an iteration was judged
+/// by. Its result names the backlog item under `item` and the kind of the
+/// work under `kind`; [`WorkHistory`] is kept from those two.
+pub const PLAN_ACCEPT_STEP: &str = "plan.accept";
+
+/// What the finished iterations say about the work that is chosen.
+///
+/// Both parts are counted from the ledger and from nothing else. A failed
+/// iteration closes its change, so nothing it could write into the
+/// repository would ever reach the base branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WorkHistory {
+    /// For each backlog item, how many iterations that had it in their
+    /// accepted plan failed since the item was last merged or released.
+    /// An item that is not here has not failed.
+    ///
+    /// Only failures that say something about the item count: see
+    /// [`CampaignState::apply`] on `iteration.finished`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_failures: BTreeMap<String, u32>,
+    /// The kind of work of the last merged iteration, and how many merged
+    /// iterations in a row had it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind_streak: Option<KindStreak>,
+}
+
+impl WorkHistory {
+    /// Whether nothing is on record.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.item_failures.is_empty() && self.kind_streak.is_none()
+    }
+
+    /// How often the item failed since it was last merged or released.
+    #[must_use]
+    pub fn failures_of(&self, item: &str) -> u32 {
+        self.item_failures.get(item).copied().unwrap_or(0)
+    }
+}
+
+/// Merged iterations in a row whose work was of one kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct KindStreak {
+    /// The kind.
+    pub kind: WorkKind,
+    /// How many merged iterations in a row had it. At least 1.
+    pub merged: u32,
 }
 
 /// Identity of a campaign.
@@ -174,7 +230,73 @@ pub struct IterationState {
     pub phase_usage: [Usage; 4],
 }
 
+impl WorkHistory {
+    /// Takes in the end of an iteration that had `item` in its accepted
+    /// plan.
+    fn note(&mut self, item: &str, kind: WorkKind, outcome: IterationOutcome, blamed: bool) {
+        match outcome {
+            IterationOutcome::Merged => {
+                self.item_failures.remove(item);
+                self.kind_streak = Some(match self.kind_streak {
+                    Some(streak) if streak.kind == kind => KindStreak {
+                        kind,
+                        merged: streak.merged.saturating_add(1),
+                    },
+                    _ => KindStreak { kind, merged: 1 },
+                });
+            }
+            // A person has the change. Whatever they decide, the engine
+            // has no verdict on the item.
+            IterationOutcome::Escalated => {}
+            IterationOutcome::Rejected
+            | IterationOutcome::Abandoned
+            | IterationOutcome::Reverted
+            | IterationOutcome::Broken => {
+                if blamed {
+                    let count = self.item_failures.entry(item.to_owned()).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
 impl IterationState {
+    /// The backlog item and the kind of work of the accepted plan, when
+    /// there is one on record.
+    #[must_use]
+    pub fn planned(&self) -> Option<(String, WorkKind)> {
+        let Some(StepState::Done { result }) = self.steps.get(PLAN_ACCEPT_STEP) else {
+            return None;
+        };
+        let item = result.get("item")?.as_str()?;
+        let kind = WorkKind::parse(result.get("kind")?.as_str()?)?;
+        Some((item.to_owned(), kind))
+    }
+
+    /// Whether the way this iteration failed says something about the
+    /// item it worked on. A phase that failed because the agent program
+    /// could not be run, because the engine itself kept dying, or because
+    /// of a fault inside the engine or its surroundings says nothing about
+    /// the item: the same item may well go through the next time.
+    ///
+    /// An iteration none of whose phases failed, and which still did not
+    /// end merged, was turned down or undone after its phases: that is
+    /// about the item.
+    fn failure_blames_the_item(&self) -> bool {
+        let first_failure = self.phases.iter().find_map(|phase| match phase {
+            PhaseState::Finished {
+                outcome: PhaseOutcome::Failed { reason, .. },
+                ..
+            } => Some(*reason),
+            _ => None,
+        });
+        !matches!(
+            first_failure,
+            Some(FailureKind::ExecutorError | FailureKind::ResumeLimit | FailureKind::Internal)
+        )
+    }
+
     fn new(iter: u64, started_at: Timestamp) -> Self {
         Self {
             iter,
@@ -816,9 +938,14 @@ impl CampaignState {
                         actual: iteration.phases[position].name(),
                     });
                 }
+                let planned = iteration.planned();
+                let blames_the_item = iteration.failure_blames_the_item();
                 self.current = None;
                 self.next_iter = self.next_iter.saturating_add(1);
                 self.totals.iterations += 1;
+                if let Some((item, kind)) = planned {
+                    self.work.note(&item, kind, *outcome, blames_the_item);
+                }
                 match outcome {
                     IterationOutcome::Merged => {
                         self.totals.merged += 1;
@@ -849,11 +976,22 @@ impl CampaignState {
                 if reason == WAIT_BACKOFF {
                     self.breaker.backoff_due = false;
                 }
+                // Waiting on for the same thing is one wait, however often
+                // the time of the next look is moved. Its beginning is
+                // what tells how long the campaign has waited.
+                let since = self
+                    .wait
+                    .as_ref()
+                    .filter(|wait| wait.reason == *reason)
+                    .map_or(at, |wait| wait.since);
                 self.wait = Some(Wait {
                     until: *until,
                     reason: reason.clone(),
-                    since: at,
+                    since,
                 });
+            }
+            Event::ItemReleased { item } => {
+                self.work.item_failures.remove(item);
             }
             Event::WaitCleared {} => {
                 if self.wait.is_none() {
@@ -1131,6 +1269,201 @@ mod tests {
         };
         events.push(Event::IterationFinished { iter, outcome });
         events
+    }
+
+    /// One whole iteration that planned `item` as work of `kind` and ended
+    /// with `outcome`. With `failing`, that phase fails for that reason and
+    /// the phases after it are skipped, except the feedback.
+    fn worked_on(
+        iter: u64,
+        item: &str,
+        kind: &str,
+        outcome: IterationOutcome,
+        failing: Option<(Phase, FailureKind)>,
+    ) -> Vec<Event> {
+        let mut events = vec![Event::IterationStarted { iter }];
+        let mut broken = false;
+        for phase in Phase::ALL {
+            if broken && phase != Phase::Feedback {
+                events.push(Event::PhaseSkipped {
+                    iter,
+                    phase,
+                    reason: "an earlier phase failed".into(),
+                });
+                continue;
+            }
+            events.push(started(iter, phase));
+            if phase == Phase::Plan {
+                events.push(Event::StepIntent {
+                    iter,
+                    key: PLAN_ACCEPT_STEP.into(),
+                    detail: Value::Null,
+                });
+                events.push(Event::StepDone {
+                    iter,
+                    key: PLAN_ACCEPT_STEP.into(),
+                    result: json!({"item": item, "kind": kind, "title": "t"}),
+                });
+            }
+            match failing {
+                Some((failed, reason)) if failed == phase => {
+                    broken = true;
+                    events.push(Event::PhaseFinished {
+                        iter,
+                        phase,
+                        outcome: PhaseOutcome::Failed {
+                            reason,
+                            detail: String::new(),
+                        },
+                    });
+                }
+                _ => events.push(passed(iter, phase)),
+            }
+        }
+        events.push(Event::IterationFinished { iter, outcome });
+        events
+    }
+
+    #[test]
+    fn failures_are_counted_for_the_item_an_iteration_planned() {
+        let mut state = created();
+        let gates = Some((Phase::Build, FailureKind::GateFailed));
+        apply_all(
+            &mut state,
+            &worked_on(1, "hard", "bug", IterationOutcome::Abandoned, gates),
+        );
+        apply_all(
+            &mut state,
+            &worked_on(2, "other", "feature", IterationOutcome::Rejected, None),
+        );
+        apply_all(
+            &mut state,
+            &worked_on(3, "hard", "bug", IterationOutcome::Reverted, None),
+        );
+        assert_eq!(state.work.failures_of("hard"), 2);
+        assert_eq!(state.work.failures_of("other"), 1);
+        assert_eq!(state.work.failures_of("never-planned"), 0);
+        assert_eq!(state.work.kind_streak, None);
+
+        // An iteration without an accepted plan worked on no item.
+        let mut events = full_iteration(4, Disposition::Closed);
+        events.retain(|event| !matches!(event, Event::ChangeDisposed { .. }));
+        let before = state.work.clone();
+        apply_all(&mut state, &events);
+        assert_eq!(state.work, before);
+    }
+
+    #[test]
+    fn a_failure_that_says_nothing_about_the_item_is_not_counted() {
+        for reason in [
+            FailureKind::ExecutorError,
+            FailureKind::ResumeLimit,
+            FailureKind::Internal,
+        ] {
+            let mut state = created();
+            apply_all(
+                &mut state,
+                &worked_on(
+                    1,
+                    "item",
+                    "feature",
+                    IterationOutcome::Abandoned,
+                    Some((Phase::Build, reason)),
+                ),
+            );
+            assert_eq!(state.work.failures_of("item"), 0, "{reason:?}");
+        }
+        for reason in [
+            FailureKind::BudgetExhausted,
+            FailureKind::NoProgress,
+            FailureKind::GateFailed,
+            FailureKind::Regression,
+            FailureKind::AcceptanceUnmet,
+            FailureKind::InvalidOutput,
+            FailureKind::PolicyRejected,
+            FailureKind::SecretFound,
+        ] {
+            let mut state = created();
+            apply_all(
+                &mut state,
+                &worked_on(
+                    1,
+                    "item",
+                    "feature",
+                    IterationOutcome::Abandoned,
+                    Some((Phase::Build, reason)),
+                ),
+            );
+            assert_eq!(state.work.failures_of("item"), 1, "{reason:?}");
+        }
+        // A change a person was left with is not a verdict on the item.
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &worked_on(1, "item", "feature", IterationOutcome::Escalated, None),
+        );
+        assert_eq!(state.work.failures_of("item"), 0);
+    }
+
+    #[test]
+    fn a_merge_and_a_release_both_start_the_count_of_an_item_again() {
+        let mut state = created();
+        let gates = Some((Phase::Experiment, FailureKind::GateFailed));
+        apply_all(
+            &mut state,
+            &worked_on(1, "a", "bug", IterationOutcome::Abandoned, gates),
+        );
+        apply_all(
+            &mut state,
+            &worked_on(2, "b", "bug", IterationOutcome::Abandoned, gates),
+        );
+        apply_all(
+            &mut state,
+            &worked_on(3, "a", "bug", IterationOutcome::Merged, None),
+        );
+        assert_eq!(state.work.failures_of("a"), 0);
+        assert_eq!(state.work.failures_of("b"), 1);
+
+        apply_all(&mut state, &[Event::ItemReleased { item: "b".into() }]);
+        assert_eq!(state.work.failures_of("b"), 0);
+        // Releasing what was never set aside is not an error.
+        apply_all(&mut state, &[Event::ItemReleased { item: "z".into() }]);
+        assert!(state.work.item_failures.is_empty());
+        // It needs a campaign, like everything else.
+        assert_eq!(
+            CampaignState::new().apply(T0, &Event::ItemReleased { item: "z".into() }),
+            Err(TransitionError::NotCreated)
+        );
+    }
+
+    #[test]
+    fn merged_iterations_of_one_kind_in_a_row_are_counted() {
+        let mut state = created();
+        let merged = IterationOutcome::Merged;
+        apply_all(&mut state, &worked_on(1, "a", "docs", merged, None));
+        apply_all(&mut state, &worked_on(2, "b", "docs", merged, None));
+        assert_eq!(
+            state.work.kind_streak,
+            Some(KindStreak {
+                kind: WorkKind::Docs,
+                merged: 2
+            })
+        );
+        // What was not merged neither adds to the row nor ends it.
+        apply_all(
+            &mut state,
+            &worked_on(3, "c", "feature", IterationOutcome::Rejected, None),
+        );
+        apply_all(&mut state, &worked_on(4, "d", "docs", merged, None));
+        assert_eq!(state.work.kind_streak.map(|streak| streak.merged), Some(3));
+        apply_all(&mut state, &worked_on(5, "e", "feature", merged, None));
+        assert_eq!(
+            state.work.kind_streak,
+            Some(KindStreak {
+                kind: WorkKind::Feature,
+                merged: 1
+            })
+        );
     }
 
     #[test]
@@ -1743,6 +2076,36 @@ mod tests {
                 backoff_due: false,
             }
         );
+    }
+
+    #[test]
+    fn a_wait_that_goes_on_for_the_same_thing_keeps_its_beginning() {
+        let later = |seconds: u64| {
+            T0.checked_add(std::time::Duration::from_secs(seconds))
+                .unwrap()
+        };
+        let wait = |until: Option<Timestamp>, reason: &str| Event::WaitSet {
+            until,
+            reason: reason.into(),
+        };
+        let mut state = created();
+        state.apply(later(10), &wait(None, "human_review")).unwrap();
+        // The forge takes no requests for a while: the same wait, with a
+        // time for the next look, and then without one again.
+        state
+            .apply(later(20), &wait(Some(later(60)), "human_review"))
+            .unwrap();
+        state.apply(later(70), &wait(None, "human_review")).unwrap();
+        let waiting = state.wait.clone().unwrap();
+        assert_eq!((waiting.since, waiting.until), (later(10), None));
+
+        // Waiting for something else is another wait.
+        state.apply(later(80), &wait(None, "checks")).unwrap();
+        assert_eq!(state.wait.as_ref().unwrap().since, later(80));
+        // So is waiting for the same thing after the wait was over.
+        state.apply(later(90), &Event::WaitCleared {}).unwrap();
+        state.apply(later(95), &wait(None, "checks")).unwrap();
+        assert_eq!(state.wait.as_ref().unwrap().since, later(95));
     }
 
     #[test]

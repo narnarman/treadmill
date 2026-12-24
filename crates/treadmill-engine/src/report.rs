@@ -8,7 +8,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use treadmill_core::{
-    Config, DependencyPolicy, GateStatus, IterationOutcome, MergeMode, strip_control_sequences,
+    Config, DependencyPolicy, GateStatus, IterationOutcome, Measured, MergeMode, show_number,
+    strip_control_sequences,
 };
 
 use crate::gates::GateReport;
@@ -145,6 +146,62 @@ pub(crate) fn merge_rules(config: &Config) -> String {
         if deciding.len() > LISTED_METRICS {
             let _ = writeln!(text, "- And {} more.", deciding.len() - LISTED_METRICS);
         }
+    }
+    text.trim_end().to_owned()
+}
+
+/// Where the campaign's metrics stand on the commit an iteration starts
+/// from, as a section of the plan prompt. `measured` is what is on record
+/// for that commit, if anything is. Empty in a campaign without metrics.
+///
+/// The planner is told the numbers so that it can choose work that moves
+/// them, and stay away from work that cannot keep to them. Nothing is
+/// measured for this: a commit without a record is said to have none.
+pub(crate) fn metrics_now(config: &Config, measured: Option<&[Measured]>) -> String {
+    if config.metrics.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("## Where the measurements stand\n\n");
+    let _ = writeln!(
+        text,
+        "{}\n",
+        match measured {
+            Some(_) => "On the commit this iteration starts from, the campaign measured:",
+            None =>
+                "The commit this iteration starts from has not been measured yet. The campaign \
+                 measures:",
+        }
+    );
+    for metric in config.metrics.iter().take(LISTED_METRICS) {
+        let found = measured.and_then(|all| all.iter().find(|one| one.name == metric.name));
+        let value = match found {
+            Some(Measured {
+                value: Some(value), ..
+            }) => format!("{} ", show_number(*value)),
+            Some(Measured {
+                note: Some(note), ..
+            }) => format!("no value ({note}) "),
+            Some(_) => "no value ".to_owned(),
+            None => String::new(),
+        };
+        let _ = writeln!(
+            text,
+            "- `{}`: {value}({}{})",
+            metric.name,
+            metric.rule(),
+            if metric.decides() {
+                ""
+            } else {
+                "; recorded, and decides nothing"
+            }
+        );
+    }
+    if config.metrics.len() > LISTED_METRICS {
+        let _ = writeln!(
+            text,
+            "- And {} more.",
+            config.metrics.len() - LISTED_METRICS
+        );
     }
     text.trim_end().to_owned()
 }
@@ -458,6 +515,58 @@ mod tests {
         assert_eq!(list.lines().count(), 6);
         assert!(list.ends_with("- and 2 more"));
         assert_eq!(indent("a\n\nb"), "    a\n\n    b");
+    }
+
+    #[test]
+    fn the_planner_is_told_where_the_measurements_stand() {
+        let parsed = |more: &str| {
+            Config::from_toml_str(&format!(
+                "version = 1\n\n[campaign]\nname = \"demo\"\n\n[[gate]]\nname = \"test\"\nrun = \
+                 \"true\"\n{more}"
+            ))
+            .unwrap()
+        };
+        // A campaign that measures nothing has no such section.
+        assert_eq!(metrics_now(&parsed(""), None), "");
+
+        let config = parsed(
+            "\n[[experiment]]\nname = \"play\"\nrun = \"true\"\n\n\
+             [[metric]]\nname = \"play.rate\"\ndirection = \"up\"\nratchet = true\n\
+             tolerance = 0.02\n\n\
+             [[metric]]\nname = \"play.size\"\ndirection = \"down\"\n\n\
+             [[metric]]\nname = \"play.time\"\ndirection = \"down\"\nat_most = 30\n",
+        );
+        let measured = [
+            Measured {
+                name: "play.rate".to_owned(),
+                value: Some(0.75),
+                note: None,
+            },
+            Measured {
+                name: "play.size".to_owned(),
+                value: None,
+                note: Some("trial 2 reported no number".to_owned()),
+            },
+        ];
+        assert_eq!(
+            metrics_now(&config, Some(&measured)),
+            "## Where the measurements stand\n\n\
+             On the commit this iteration starts from, the campaign measured:\n\n\
+             - `play.rate`: 0.75 (higher is better, may not fall by more than 0.02)\n\
+             - `play.size`: no value (trial 2 reported no number) (lower is better; recorded, \
+             and decides nothing)\n\
+             - `play.time`: (lower is better, at most 30)"
+        );
+        let unmeasured = metrics_now(&config, None);
+        assert!(
+            unmeasured.contains("has not been measured yet. The campaign measures:"),
+            "{unmeasured}"
+        );
+        assert!(
+            unmeasured
+                .contains("- `play.rate`: (higher is better, may not fall by more than 0.02)"),
+            "{unmeasured}"
+        );
     }
 
     #[test]

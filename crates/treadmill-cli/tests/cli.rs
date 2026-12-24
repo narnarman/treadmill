@@ -914,6 +914,67 @@ fn status_names_the_next_step_of_an_interrupted_iteration() {
     );
 }
 
+/// The unit files that ship with the engine call it the way it is called
+/// here: the campaign's name in the environment, the state under the
+/// directory systemd hands over.
+#[test]
+fn the_shipped_units_call_commands_that_exist_and_find_the_campaign() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.dir.path().to_str().unwrap();
+    let env = [("STATE_DIRECTORY", root), ("TREADMILL_CAMPAIGN", "demo")];
+    let made = sandbox.run_with(&env, &["init", "--mission", "m"]);
+    assert_eq!(made.code, OK, "{}", made.stderr);
+    assert!(sandbox.dir.path().join("demo/ledger").is_dir());
+
+    let units = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/systemd");
+    let mut seen = Vec::new();
+    for kind in ["system", "user"] {
+        for name in [
+            "treadmill@.service",
+            "treadmill-run@.service",
+            "treadmill-watchdog@.service",
+        ] {
+            let text = fs::read_to_string(units.join(kind).join(name)).unwrap();
+            assert!(
+                text.contains("\nEnvironment=TREADMILL_CAMPAIGN=%i\n"),
+                "{kind}/{name}"
+            );
+            let commands: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("ExecStart=/usr/bin/treadmill "))
+                .collect();
+            assert_eq!(commands.len(), 1, "{kind}/{name}");
+            let args: Vec<&str> = commands[0].split_whitespace().collect();
+            let run = sandbox.run_with(&env, &args);
+            // A campaign that is attached to no repository cannot tick, and
+            // says so. What matters here is that the command was understood
+            // and the campaign found.
+            let expected = if args[0] == "watchdog" {
+                OK
+            } else {
+                NOT_ALLOWED
+            };
+            assert_eq!(run.code, expected, "{kind}/{name}: {}", run.stderr);
+            seen.push(args[0].to_owned());
+            // The engine that stays needs no timer. It tells its manager
+            // how it is, and the unit has to say that it will.
+            if args[0] == "run" {
+                assert!(text.contains("\nType=notify\n"), "{kind}/{name}");
+                assert!(text.contains("\nWatchdogSec="), "{kind}/{name}");
+                continue;
+            }
+            // Every timer starts a service that is there.
+            let timer = name.replace(".service", ".timer");
+            let timer = fs::read_to_string(units.join(kind).join(&timer)).unwrap();
+            assert!(
+                timer.contains("\n[Install]\nWantedBy=timers.target\n"),
+                "{kind}/{name}"
+            );
+        }
+    }
+    assert_eq!(seen, ["tick", "run", "watchdog", "tick", "run", "watchdog"]);
+}
+
 #[test]
 fn the_version_is_printed() {
     let sandbox = Sandbox::new();

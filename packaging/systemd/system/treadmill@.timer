@@ -1,0 +1,18 @@
+# Wakes the campaign named after the "@" every two minutes.
+#
+# A tick that finds another one at work, or a campaign that waits, ends at
+# once, so waking often costs next to nothing. The times come from the
+# calendar and not from when the last tick ended: such a timer goes on
+# whatever became of the service.
+
+[Unit]
+Description=Treadmill campaign %i: wake the engine
+Documentation=https://github.com/narnarman/treadmill/blob/main/docs/guide/cli.md
+
+[Timer]
+OnBootSec=1min
+OnCalendar=*:0/2
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

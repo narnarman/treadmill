@@ -16,9 +16,12 @@ use treadmill_ledger::{Error as LedgerError, Head, RunLock, ScanReport, scan_anc
 
 use crate::campaign::{AnchorPolicy, Campaign, Layout, OpenNotes, read_anchor, replay_read_only};
 use crate::checks;
-use crate::cli::{Cli, Command, ConfigCommand, ExperimentCommand, GateCommand, LedgerCommand};
+use crate::cli::{
+    BacklogCommand, Cli, Command, ConfigCommand, ExperimentCommand, GateCommand, LedgerCommand,
+};
 use crate::engine;
 use crate::error::CliError;
+use crate::heartbeat::{self, Beat};
 use crate::paths::{Env, resolve_state_dir, validate_campaign_name};
 
 /// Longest accepted mission, in bytes. A mission is a sentence or a
@@ -75,11 +78,20 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         ),
         Command::Attach { repo, base } => engine::attach(&layout()?, campaign, repo, base, now, io),
         Command::Tick(args) => engine::tick(&layout()?, campaign, args, now, io),
+        Command::Run(args) => crate::daemon::run(&layout()?, campaign, args, io),
         Command::Doctor { json } => engine::doctor(&layout()?, campaign, *json, now, io),
         Command::Status { json } => status(&layout()?, campaign, *json, now, io),
         Command::Pause { reason } => hold(&layout()?, campaign, StopAction::Pause, reason, now, io),
         Command::Stop { reason } => hold(&layout()?, campaign, StopAction::Stop, reason, now, io),
         Command::Resume => resume(&layout()?, campaign, now, io),
+        Command::Watchdog {
+            no_progress,
+            max_wait,
+            json,
+        } => crate::watchdog::watchdog(&layout()?, no_progress, max_wait, *json, now, io),
+        Command::Backlog {
+            command: BacklogCommand::Release { item },
+        } => release(&layout()?, campaign, item, now, io),
         Command::Ledger { command } => match command {
             LedgerCommand::Verify { json } => verify(&layout()?, *json, io),
             LedgerCommand::AcceptLoss { confirm } => accept_loss(&layout()?, *confirm, now, io),
@@ -260,6 +272,33 @@ fn withdraw_request(layout: &Layout) -> Result<bool, CliError> {
     Ok(waiting)
 }
 
+fn release(
+    layout: &Layout,
+    expected: Option<&str>,
+    item: &str,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let mut campaign = open_existing(layout, expected, now, io)?;
+    let failures = campaign.state().work.failures_of(item);
+    if failures == 0 {
+        return io.say(format_args!(
+            "nothing is held against {item}: no iteration that planned it has failed since it \
+             was last merged or released"
+        ));
+    }
+    campaign.record(
+        now,
+        &Event::ItemReleased {
+            item: item.to_owned(),
+        },
+    )?;
+    io.say(format_args!(
+        "released {item} ({} forgotten); it can be planned again",
+        plural(u64::from(failures), "failed iteration", "failed iterations")
+    ))
+}
+
 fn resume(
     layout: &Layout,
     expected: Option<&str>,
@@ -423,15 +462,18 @@ fn status(
                 "torn_tail_bytes": report.torn_tail.as_ref().map_or(0, |tail| tail.bytes),
             },
             "state": state,
+            "heartbeat": heartbeat::read(layout.root()),
             "next": next,
             "warnings": warnings,
         }));
     }
 
+    let beat = heartbeat::read(layout.root());
     let seen = Seen {
         engine,
         engine_pid,
         request: request.as_ref(),
+        beat: beat.as_ref(),
     };
     for line in render_status(&state, &report, &seen, &next) {
         io.say(format_args!("{line}"))?;
@@ -454,6 +496,7 @@ struct Seen<'a> {
     engine: Engine,
     engine_pid: Option<u32>,
     request: Option<&'a StopRequest>,
+    beat: Option<&'a Beat>,
 }
 
 pub(crate) fn plural(count: u64, one: &str, many: &str) -> String {
@@ -647,6 +690,23 @@ fn render_status(
             (Engine::Unknown, _) => "unknown (the lock cannot be probed)".to_owned(),
         },
     );
+    // What a running engine says about itself. Left out when none runs:
+    // the file of an engine that is gone says nothing about now.
+    if let (Engine::Running, Some(beat)) = (seen.engine, seen.beat) {
+        row(
+            "heartbeat",
+            format!(
+                "{}{}{}",
+                beat.beat_at,
+                match (&beat.step, beat.step_started_at) {
+                    (Some(step), Some(since)) => format!("; in the step {step} since {since}"),
+                    _ => String::new(),
+                },
+                beat.last_progress_at
+                    .map_or_else(String::new, |at| format!("; last record at {at}"))
+            ),
+        );
+    }
     if let Some(request) = seen.request {
         row(
             "request",
@@ -732,6 +792,27 @@ fn render_status(
                 );
             }
         }
+    }
+    for (item, failures) in &state.work.item_failures {
+        row(
+            "failing",
+            format!(
+                "{item}: {} since it was last merged or released",
+                plural(
+                    u64::from(*failures),
+                    "failed iteration",
+                    "failed iterations"
+                )
+            ),
+        );
+    }
+    if !state.work.item_failures.is_empty() {
+        row(
+            "",
+            "an item is set aside at loop.item_max_attempts failures (2 unless the \
+             configuration says otherwise); `treadmill backlog release <item>` forgets them"
+                .to_owned(),
+        );
     }
     let totals = state.totals;
     row(

@@ -125,9 +125,11 @@ breaker_threshold = 3                # 연속 실패 시 정지
 breaker_auto_reset = false           # M4
 backoff_initial = "1m"
 backoff_max = "1h"
-item_max_attempts = 2                # 같은 작업 항목 실패 시 격리. M2
-kind_max_streak = 3                  # 같은 종류 연속 상한. M2
-backlog_min = 5                      # 이보다 적으면 발굴. M2
+item_max_attempts = 2                # 한 작업 항목의 이터레이션이 이만큼 실패하면 격리. 0이면 끔. M3 7부
+kind_max_streak = 3                  # 아래 종류가 병합으로 이만큼 이어지면 물러섬. 0이면 끔. M3 7부
+streak_kinds = ["docs", "refactor", "chore"]   # 연속 상한을 두는 종류. M3 7부
+backlog_min = 5                      # 이보다 적으면 발굴. 아직 없음
+learnings_max_bytes = 16384          # .treadmill/LEARNINGS.md에서 프롬프트에 넣는 양(끝부분부터). 0이면 넣지 않음. 최대 262144. M3 8부
 
 [loop.no_progress]
 unchanged_tree = 2                   # 변경 없는 시도 연속 횟수
@@ -240,9 +242,8 @@ env_allow = []                       # 게이트와 실험에 넘길 환경 변�
 beat_interval = "10s"
 tick_max = "0"                       # 0이면 틱 시간 제한 없음(예산이 제한)
 
-[deadman]
-no_progress = "6h"
-max_wait = "24h"
+# 데드맨의 기한은 설정이 아니라 `treadmill watchdog`의 옵션이다
+# (--no-progress, --max-wait). 이유는 04의 6절.
 
 [notify]
 webhook_env = "TREADMILL_WEBHOOK_URL"

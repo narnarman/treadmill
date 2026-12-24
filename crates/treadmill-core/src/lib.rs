@@ -37,6 +37,7 @@ mod config;
 mod decide;
 mod event;
 mod fingerprint;
+mod lessons;
 mod merge;
 mod metrics;
 mod normalize;
@@ -44,6 +45,7 @@ mod phase;
 mod plan;
 mod progress;
 mod secrets;
+mod select;
 mod state;
 mod time;
 mod verdict;
@@ -74,6 +76,7 @@ pub use event::{
     WAIT_REVIEW, WAIT_STOP, waits_for_a_person,
 };
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
+pub use lessons::{DEFAULT_LEARNINGS_MAX_BYTES, Lessons, MAX_LEARNINGS_MAX_BYTES};
 pub use merge::{
     ChangedPath, Concern, DEFAULT_DEPENDENCY_PATHS, DEFAULT_PROTECTED_PATHS, DependencyPolicy,
     MAX_LISTED_PATHS, MAX_PATTERN_LEN, MergeConfig, MergeDecision, MergeInput, MergeMode,
@@ -99,9 +102,14 @@ pub use secrets::{
     KNOWN_SECRET_RULE, MAX_FINDINGS, MIN_KNOWN_SECRET_LEN, REMOVED_SECRET, SecretFinding,
     address_holds_credential, scan_secrets, scrub_secrets,
 };
+pub use select::{
+    Candidates, DEFAULT_ITEM_MAX_ATTEMPTS, DEFAULT_KIND_MAX_STREAK, DEFAULT_STREAK_KINDS,
+    SelectionPolicy, SetAside,
+};
 pub use state::{
-    Breaker, CampaignInfo, CampaignState, CampaignStatus, IterationState, MAX_STEP_KEY_LEN,
-    PhaseState, Source, StepState, Totals, TransitionError, Wait,
+    Breaker, CampaignInfo, CampaignState, CampaignStatus, IterationState, KindStreak,
+    MAX_STEP_KEY_LEN, PLAN_ACCEPT_STEP, PhaseState, Source, StepState, Totals, TransitionError,
+    Wait, WorkHistory,
 };
 pub use time::{ParseTimestampError, Timestamp, TimestampRangeError};
 pub use verdict::{GateOutcome, GateStatus, Verdict, gate_verdict};

@@ -14,6 +14,11 @@ pub const ENGINE_DIR: &str = ".treadmill";
 /// The directory of the backlog items.
 pub const BACKLOG_DIR: &str = ".treadmill/backlog";
 
+/// The file a campaign keeps what it learned in: what works in this
+/// repository and what does not. Agents add to it, and every prompt
+/// carries it.
+pub const LEARNINGS_FILE: &str = ".treadmill/LEARNINGS.md";
+
 /// The directory of the documents of all iterations.
 pub const ITERATIONS_DIR: &str = ".treadmill/iterations";
 
@@ -125,16 +130,16 @@ pub fn run_report_file(iter: u64) -> String {
 }
 
 /// Whether `path` is one of the files an iteration keeps its own books in:
-/// its documents and the backlog. The planning phase may write nothing
-/// else, and a commit that changes nothing else does not need to be judged
-/// again.
+/// its documents, the backlog and the lessons. The planning phase may
+/// write nothing else, and a commit that changes nothing else does not
+/// need to be judged again.
 #[must_use]
 pub fn is_bookkeeping(path: &str, iter: u64) -> bool {
     let under = |dir: &str| {
         path.strip_prefix(dir)
             .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
     };
-    under(&iteration_dir(iter)) || under(BACKLOG_DIR)
+    under(&iteration_dir(iter)) || under(BACKLOG_DIR) || path == LEARNINGS_FILE
 }
 
 #[cfg(test)]
@@ -164,11 +169,12 @@ mod tests {
     }
 
     #[test]
-    fn bookkeeping_is_the_iterations_own_documents_and_the_backlog() {
+    fn bookkeeping_is_the_iterations_own_documents_the_backlog_and_the_lessons() {
         for path in [
             ".treadmill/iterations/000007/plan.json",
             ".treadmill/iterations/000007/notes/more.md",
             ".treadmill/backlog/0001-dice.md",
+            ".treadmill/LEARNINGS.md",
         ] {
             assert!(is_bookkeeping(path, 7), "{path}");
         }
@@ -181,6 +187,8 @@ mod tests {
             ".treadmill/backlog",
             ".treadmill/backlog/",
             ".treadmill/backlogs/x.md",
+            ".treadmill/LEARNINGS.md/x",
+            "docs/.treadmill/LEARNINGS.md",
         ] {
             assert!(!is_bookkeeping(path, 7), "{path}");
         }

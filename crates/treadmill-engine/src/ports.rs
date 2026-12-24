@@ -282,6 +282,20 @@ pub trait Workspace {
     /// Returns an error when the file exists and cannot be read.
     fn read(&self, iter: u64, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, PortError>;
 
+    /// Reads the end of a file of the working tree: its last `max_bytes`
+    /// bytes at most, and how long the whole file is. `None` as for
+    /// [`read`](Self::read).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file exists and cannot be read.
+    fn read_end(
+        &self,
+        iter: u64,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, PortError>;
+
     /// Writes a file of the working tree, making its directories. A
     /// symbolic link on the way is an error: the engine writes inside the
     /// tree or not at all.

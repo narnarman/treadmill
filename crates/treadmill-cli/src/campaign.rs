@@ -27,9 +27,10 @@ use treadmill_ledger::{
 };
 
 use crate::error::CliError;
+use crate::heartbeat::Pulse;
 
 /// Version of the snapshot file's layout.
-const SNAPSHOT_FORMAT: u32 = 1;
+pub(crate) const SNAPSHOT_FORMAT: u32 = 1;
 
 /// The failpoint between the append of a record and everything that
 /// follows it. With a count (`ledger.record@7`) it names the seventh record
@@ -180,6 +181,8 @@ pub(crate) enum AnchorPolicy {
 pub(crate) struct Campaign {
     layout: Layout,
     state: CampaignState,
+    /// Told about every record, when an engine shows a sign of life.
+    pulse: Option<Pulse>,
     // Field order matters: the journal is closed before the lock is released.
     journal: Journal,
     _lock: RunLock,
@@ -235,6 +238,7 @@ impl Campaign {
         let mut campaign = Self {
             layout: layout.clone(),
             state,
+            pulse: None,
             journal,
             _lock: lock,
         };
@@ -316,7 +320,20 @@ impl Campaign {
         // never learned that it was written.
         failpoint(RECORD_FAILPOINT);
         self.state = next;
+        if let Some(pulse) = &self.pulse {
+            pulse.note(at, self.seq(), &self.state, event);
+        }
         self.write_snapshot(at)
+    }
+
+    /// The number of the journal's last record. Zero for an empty journal.
+    pub(crate) fn seq(&self) -> u64 {
+        self.journal.head().map_or(0, |head| head.seq)
+    }
+
+    /// Has `pulse` told about every record from now on.
+    pub(crate) fn watch(&mut self, pulse: Pulse) {
+        self.pulse = Some(pulse);
     }
 
     fn write_snapshot(&self, at: Timestamp) -> Result<(), CliError> {

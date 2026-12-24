@@ -277,6 +277,16 @@ pub enum Event {
         /// Sequence number the journal ended at in that commit.
         head_seq: u64,
     },
+    /// An operator let a backlog item be planned again that had been set
+    /// aside because the iterations that worked on it kept failing.
+    ///
+    /// The count of those failures starts again at nothing. Legal at any
+    /// time, also for an item that was never set aside.
+    #[serde(rename = "item.released")]
+    ItemReleased {
+        /// The identifier of the backlog item.
+        item: String,
+    },
 }
 
 /// For `skip_serializing_if`, which passes a reference.
@@ -442,7 +452,7 @@ pub enum EventCodecError {
 }
 
 /// Every kind string, in declaration order.
-const KINDS: [&str; 22] = [
+const KINDS: [&str; 23] = [
     "campaign.created",
     "campaign.paused",
     "campaign.resumed",
@@ -465,6 +475,7 @@ const KINDS: [&str; 22] = [
     "campaign.attached",
     "phase.suspended",
     "ledger.restored",
+    "item.released",
 ];
 
 impl Event {
@@ -494,6 +505,7 @@ impl Event {
             Self::CampaignAttached { .. } => KINDS[19],
             Self::PhaseSuspended { .. } => KINDS[20],
             Self::LedgerRestored { .. } => KINDS[21],
+            Self::ItemReleased { .. } => KINDS[22],
         }
     }
 
@@ -782,6 +794,13 @@ mod tests {
                     "commit": "cd".repeat(20),
                     "head_seq": 63,
                 }),
+            ),
+            (
+                Event::ItemReleased {
+                    item: "0012-advantage".into(),
+                },
+                "item.released",
+                json!({"item": "0012-advantage"}),
             ),
             (
                 Event::BudgetCharged {

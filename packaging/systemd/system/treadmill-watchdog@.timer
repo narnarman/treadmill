@@ -1,0 +1,13 @@
+# Runs the watchdog of the campaign named after the "@" every 15 minutes.
+
+[Unit]
+Description=Treadmill campaign %i: run the watchdog
+Documentation=https://github.com/narnarman/treadmill/blob/main/docs/guide/cli.md
+
+[Timer]
+OnBootSec=10min
+OnCalendar=*:0/15
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

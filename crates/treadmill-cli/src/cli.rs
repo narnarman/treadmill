@@ -70,6 +70,17 @@ pub(crate) enum Command {
     /// it from a timer; when another tick is still at work, this one does
     /// nothing and reports success.
     Tick(TickArgs),
+    /// Stay and run the engine: a tick, a rest, the next tick.
+    ///
+    /// The other way to keep a campaign going, instead of `tick` from a
+    /// timer. Use one of the two. Between ticks nothing is held, so
+    /// `pause`, `stop` and `resume` work as they do with a timer. It ends
+    /// on SIGTERM, SIGINT or SIGHUP, after ending the step that is
+    /// running; the next start takes that step up again. It ends by itself
+    /// only when the ledger is damaged or the campaign is not attached.
+    /// Under systemd (Type=notify) it reports when it is ready, what it is
+    /// doing, and that it is well.
+    Run(RunArgs),
     /// Check that everything a tick needs is in place. Changes nothing in
     /// the campaign.
     Doctor {
@@ -102,6 +113,32 @@ pub(crate) enum Command {
     },
     /// Let a paused or halted campaign continue.
     Resume,
+    /// Say whether the campaign has been quiet for too long.
+    ///
+    /// For a timer of its own, beside the one that runs `tick`: this is
+    /// what tells a person when the engine or its timer is gone. It reads
+    /// the snapshot of the state and the engine's sign of life, takes no
+    /// lock and changes nothing. It ends with exit code 7, and says why,
+    /// when the campaign is halted, when an active campaign has recorded
+    /// nothing for longer than --no-progress, or when it has waited for
+    /// the same thing for longer than --max-wait. A paused campaign is
+    /// never reported.
+    Watchdog {
+        /// How long an active campaign may record nothing.
+        #[arg(long, value_name = "DURATION", default_value = crate::watchdog::DEFAULT_NO_PROGRESS)]
+        no_progress: String,
+        /// How long a campaign may wait for one thing.
+        #[arg(long, value_name = "DURATION", default_value = crate::watchdog::DEFAULT_MAX_WAIT)]
+        max_wait: String,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decide about items of the backlog.
+    Backlog {
+        #[command(subcommand)]
+        command: BacklogCommand,
+    },
     /// Inspect and maintain the ledger.
     Ledger {
         #[command(subcommand)]
@@ -136,6 +173,23 @@ pub(crate) struct TickArgs {
     /// Print machine-readable JSON.
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RunArgs {
+    /// How long to rest between two ticks. The rest is shorter when the
+    /// campaign waits for a time that comes sooner.
+    #[arg(long, value_name = "DURATION", default_value = "1m")]
+    pub(crate) poll: String,
+    /// End after this many iterations in all. Default: no limit.
+    #[arg(long, value_name = "N")]
+    pub(crate) max_iterations: Option<u64>,
+    /// Stop telling the service manager that the engine is well once
+    /// nothing was recorded for this long, so that it ends the engine and
+    /// starts it again. Give more than the longest step may take. Default:
+    /// the engine is reported well for as long as the process lives.
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) stall_limit: Option<String>,
 }
 
 /// Which configuration file to read.
@@ -248,6 +302,23 @@ pub(crate) struct ExperimentRunArgs {
 pub(crate) enum StageArg {
     Build,
     Experiment,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum BacklogCommand {
+    /// Let an item that was set aside be planned again.
+    ///
+    /// An item whose iterations failed `loop.item_max_attempts` times is
+    /// set aside: no plan for it is accepted, and the campaign goes on
+    /// with other work. `treadmill status` lists the failures on record.
+    /// This forgets them for one item, and the count starts again. It is
+    /// recorded in the ledger. Change the item first if the failures said
+    /// something about it.
+    Release {
+        /// The identifier of the item, as in its file.
+        #[arg(value_name = "ITEM")]
+        item: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -188,6 +188,7 @@ impl SimLedger {
         view: Rc<JournalView>,
         signals: Rc<Signals>,
         breaker_threshold: u32,
+        item_max_attempts: u32,
         keep_events: bool,
     ) -> Self {
         let mut ledger = Self {
@@ -195,7 +196,7 @@ impl SimLedger {
             view,
             signals,
             state: CampaignState::new(),
-            checker: Checker::new(breaker_threshold),
+            checker: Checker::new(breaker_threshold, item_max_attempts),
             events: keep_events.then(Vec::new),
             times: Vec::new(),
             recorded: 0,
@@ -1484,6 +1485,22 @@ impl Workspace for Sim {
                 files.get(path).map(|blob| {
                     let end = blob.bytes.len().min(max_bytes.saturating_add(1));
                     blob.bytes[..end].to_vec()
+                })
+            }))
+        })
+    }
+
+    fn read_end(
+        &self,
+        iter: u64,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, PortError> {
+        self.look(|inner| {
+            Ok(inner.worktrees.get(&iter).and_then(|files| {
+                files.get(path).map(|blob| {
+                    let start = blob.bytes.len().saturating_sub(max_bytes);
+                    (blob.bytes[start..].to_vec(), blob.bytes.len() as u64)
                 })
             }))
         })

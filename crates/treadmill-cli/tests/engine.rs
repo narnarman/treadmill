@@ -26,6 +26,7 @@ const FAILURE: i32 = 1;
 const USAGE: i32 = 2;
 const HALTED: i32 = 4;
 const NOT_ALLOWED: i32 = 6;
+const ALARM: i32 = 7;
 const DIED: i32 = treadmill_failpoint::EXIT_CODE;
 
 const MISSION: &str = "Keep adding small pieces of work.";
@@ -1026,6 +1027,19 @@ fn an_agent_that_does_nothing_halts_the_campaign_through_the_breaker() {
     let again = bench.run(&["tick"]);
     assert_eq!(again.code, HALTED);
     assert_eq!(bench.records().len(), records);
+    // The watchdog says so however short the halt has been, and writes
+    // nothing either.
+    let alarm = bench.run(&["watchdog"]);
+    assert_eq!(alarm.code, ALARM, "{}", alarm.stderr);
+    assert!(
+        alarm.stderr.contains("the campaign is halted since ")
+            && alarm
+                .stderr
+                .contains(": circuit breaker, after 3 failed iterations in a row."),
+        "{}",
+        alarm.stderr
+    );
+    assert_eq!(bench.records().len(), records);
 
     let resume = bench.ok(&["resume"]).stdout;
     assert!(resume.contains("on probation"), "{resume}");
@@ -1054,6 +1068,114 @@ fn a_builder_that_changes_nothing_is_stopped_early() {
     assert!(bench.changes().is_empty(), "nothing was proposed");
     // The plan that was never built is kept where a person can find it.
     bench.assert_tidy(&["treadmill/i000001"], &[]);
+}
+
+#[test]
+fn an_item_that_fails_twice_is_set_aside_until_it_is_released() {
+    let bench = Bench::new(&Cast {
+        loop_keys: "breaker_threshold = 0",
+        ..Cast::builder("noop")
+    });
+    // The backlog has one item, which a person wrote.
+    let seed = bench.path("seed");
+    fs::create_dir_all(seed.join(".treadmill/backlog")).unwrap();
+    fs::write(
+        seed.join(".treadmill/backlog/stubborn.md"),
+        "+++\nid = \"stubborn\"\ntitle = \"Work nobody gets done\"\nkind = \"feature\"\n\
+         status = \"open\"\n+++\n\nAdd src/stubborn.txt.\n",
+    )
+    .unwrap();
+    bench.git(&seed, &["add", "--all"]);
+    bench.git(&seed, &["commit", "--quiet", "--message", "an item"]);
+    bench.git(
+        &seed,
+        &["push", "--quiet", bench.remote().to_str().unwrap(), "main"],
+    );
+    let planned = |iter: u64| {
+        bench.step(iter, "plan.accept")["item"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    bench.tick_until(2);
+    let item = planned(1);
+    assert_eq!(item, "stubborn");
+    assert_eq!(planned(2), item);
+    assert_eq!(bench.outcomes(), ["abandoned"; 2]);
+    assert_eq!(
+        bench.status()["state"]["work"]["item_failures"][&item],
+        2,
+        "{}",
+        bench.status()
+    );
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains(&format!(
+            "{item}: 2 failed iterations since it was last merged or released"
+        )),
+        "{status}"
+    );
+
+    // The third iteration is told to leave the item alone, and does.
+    bench.tick_until(3);
+    assert_ne!(planned(3), item);
+    assert_eq!(bench.calls(3, "plan"), 1);
+    let prompt = bench.run_file(3, "plan/plan.1.prompt.md");
+    assert!(
+        prompt.contains(&format!("- `{item}`: 2 iterations failed")),
+        "{prompt}"
+    );
+
+    // A person lets it be planned again. That is one record, once.
+    let records = bench.records().len();
+    let released = bench.ok(&["backlog", "release", &item]).stdout;
+    assert!(
+        released.contains(&format!("released {item} (2 failed iterations forgotten)")),
+        "{released}"
+    );
+    assert_eq!(bench.events("item.released").len(), 1);
+    let again = bench.ok(&["backlog", "release", &item]).stdout;
+    assert!(again.contains("nothing is held against"), "{again}");
+    assert_eq!(bench.records().len(), records + 1);
+
+    bench.tick_until(4);
+    assert_eq!(planned(4), item);
+    bench.assert_ledger_is_sound();
+}
+
+#[test]
+fn what_one_iteration_writes_down_the_next_is_told() {
+    let bench = Bench::new(&Cast::all("learner"));
+    bench.tick_until(2);
+    assert_eq!(bench.outcomes(), ["merged"; 2]);
+    // The lessons are merged with the work, and writing them is no reason
+    // to judge the change again.
+    let lessons = bench.on_base(".treadmill/LEARNINGS.md").unwrap();
+    assert_eq!(
+        lessons,
+        "- Iteration 1: the work of task-000001 is one text file under src.\n\
+         - Iteration 2: the work of task-000002 is one text file under src.\n"
+    );
+    assert!(
+        !bench
+            .events("step.done")
+            .iter()
+            .any(|done| done["key"] == "feedback.gates.1")
+    );
+
+    let first = bench.run_file(1, "plan/plan.1.prompt.md");
+    assert!(
+        first.contains("(`.treadmill/LEARNINGS.md` has no lessons yet.)"),
+        "{first}"
+    );
+    for prompt in ["plan/plan.1.prompt.md", "build/build.1.prompt.md"] {
+        let second = bench.run_file(2, prompt);
+        assert!(
+            second.contains("- Iteration 1: the work of task-000001 is one text file under src."),
+            "{prompt}: {second}"
+        );
+    }
+    bench.assert_tidy(&[], &[]);
 }
 
 #[test]
@@ -1661,6 +1783,267 @@ fn wait_until_building(bench: &Bench) {
 
 fn let_the_builder_go(bench: &Bench) {
     fs::write(bench.home().join("go"), "").unwrap();
+}
+
+#[test]
+fn an_engine_at_work_shows_a_sign_of_life_and_a_watchdog_says_when_it_is_quiet() {
+    let bench = patient_bench();
+    // A campaign nothing was asked of yet has nothing to be late with.
+    let quiet = bench.ok(&["watchdog"]);
+    assert!(
+        quiet.stdout.contains("nothing to report"),
+        "{}",
+        quiet.stdout
+    );
+
+    let child = bench.spawn(&["tick", "--max-iterations", "1"]);
+    let pid = child.id();
+    wait_until_building(&bench);
+    let at_work = wait_for("the heartbeat to name the step", || {
+        let status = bench.status();
+        (status["heartbeat"]["step"] == "build.agent.1").then_some(status)
+    });
+    let beat = &at_work["heartbeat"];
+    assert_eq!(beat["pid"], pid, "{beat}");
+    assert_eq!(
+        (&beat["iter"], &beat["phase"]),
+        (&1.into(), &"build".into())
+    );
+    assert!(beat["ended_at"].is_null(), "{beat}");
+    assert_eq!(beat["seq"], at_work["ledger"]["head"]["seq"], "{at_work}");
+    let shown = bench.ok(&["status"]).stdout;
+    assert!(
+        shown.contains("; in the step build.agent.1 since "),
+        "{shown}"
+    );
+
+    // An engine that is alive and records nothing for too long may be
+    // stuck. The watchdog says so, and by its exit code.
+    std::thread::sleep(Duration::from_millis(1100));
+    let stuck = bench.run(&["watchdog", "--no-progress", "1s", "--json"]);
+    assert_eq!(stuck.code, ALARM, "{}\n{}", stuck.stdout, stuck.stderr);
+    let said: Value = serde_json::from_str(&stuck.stdout).unwrap();
+    assert_eq!(said["campaign"], "demo");
+    let finding = said["findings"][0].as_str().unwrap();
+    assert!(
+        finding.starts_with(&format!(
+            "an engine is running (process {pid}) and has recorded nothing for "
+        )),
+        "{finding}"
+    );
+    assert!(
+        finding.contains("it is in the step build.agent.1 since "),
+        "{finding}"
+    );
+    // With the limits it has unless it is told otherwise, all is well.
+    bench.ok(&["watchdog"]);
+
+    let_the_builder_go(&bench);
+    let tick = finish(child);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert_eq!(bench.outcomes(), ["merged"]);
+
+    // The engine said when it let go, and nothing speaks for it now.
+    let after = bench.status();
+    assert!(after["heartbeat"]["ended_at"].is_string(), "{after}");
+    assert!(!bench.ok(&["status"]).stdout.contains("heartbeat"));
+
+    // Nobody runs the next tick. After long enough that is worth a word.
+    std::thread::sleep(Duration::from_millis(1100));
+    let gone = bench.run(&["watchdog", "--no-progress", "1s"]);
+    assert_eq!(gone.code, ALARM, "{}\n{}", gone.stdout, gone.stderr);
+    assert!(
+        gone.stderr.contains("and no engine shows a sign of life"),
+        "{}",
+        gone.stderr
+    );
+    // A campaign a person paused is quiet on purpose.
+    bench.ok(&["pause"]);
+    bench.ok(&["watchdog", "--no-progress", "1s"]);
+    bench.ok(&["resume"]);
+    let wrong = bench.run(&["watchdog", "--no-progress", "soon"]);
+    assert_eq!(wrong.code, USAGE, "{}", wrong.stderr);
+}
+
+/// Where a service manager would listen, and what it heard so far.
+struct Manager {
+    socket: std::os::unix::net::UnixDatagram,
+    path: PathBuf,
+    heard: Vec<String>,
+}
+
+impl Manager {
+    fn at(bench: &Bench) -> Self {
+        let path = bench.path("notify");
+        let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Self {
+            socket,
+            path,
+            heard: Vec::new(),
+        }
+    }
+
+    /// Everything said so far.
+    fn heard(&mut self) -> &[String] {
+        let mut buffer = [0_u8; 2048];
+        while let Ok(length) = self.socket.recv(&mut buffer) {
+            self.heard
+                .push(String::from_utf8_lossy(&buffer[..length]).into_owned());
+        }
+        &self.heard
+    }
+
+    /// Waits until something that begins with `message` was said.
+    fn wait_for(&mut self, message: &str) {
+        let started = Instant::now();
+        while !self.heard().iter().any(|heard| heard.starts_with(message)) {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "waited too long for {message:?}; heard {:?}",
+                self.heard
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn an_engine_that_stays_takes_up_what_changed_while_it_rested() {
+    // The builder deletes a test, so the first change is left to a person.
+    let bench = Bench::new(&Cast::builder("cheater"));
+    let mut manager = Manager::at(&bench);
+    let child = bench
+        .command(&["run", "--poll", "200ms", "--max-iterations", "2"])
+        .env("NOTIFY_SOCKET", &manager.path)
+        .env("WATCHDOG_USEC", "200000")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    manager.wait_for("READY=1");
+    manager.wait_for(
+        "STATUS=waiting for a person to decide the change of iteration 1 (branch \
+         treadmill/i000001)",
+    );
+    assert_eq!(bench.outcomes(), ["escalated"]);
+
+    // It goes on looking, tick after tick, writes nothing while nothing
+    // changes, and holds nothing in between: a person's command gets in.
+    let records = bench.records().len();
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        bench.records().len(),
+        records,
+        "a waiting tick wrote records"
+    );
+    let status = bench.status();
+    assert_eq!(status["state"]["status"]["state"], "active");
+    manager.wait_for("WATCHDOG=1");
+
+    // The person takes the change. Nobody calls the engine: it sees it.
+    let remote = bench.remote();
+    bench.git(
+        &remote,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            "refs/heads/treadmill/i000001",
+        ],
+    );
+    // There is no test left to delete, so the next change is merged, and
+    // that is as many iterations as it was asked for. The manager goes on
+    // reading meanwhile, as a real one does.
+    let mut child = child;
+    wait_for("the engine to end", || {
+        manager.heard();
+        child.try_wait().unwrap().map(|_| ())
+    });
+    let run = finish(child);
+    assert_eq!(run.code, OK, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(bench.outcomes(), ["escalated", "merged"]);
+    bench.assert_tidy(&[], &[]);
+    manager.wait_for("STOPPING=1");
+
+    // What a waiting campaign says tick after tick is in the log once,
+    // and the service manager was told once.
+    let said = run
+        .stdout
+        .matches("tick: 0 iterations finished, 0 records written")
+        .count();
+    assert_eq!(said, 1, "{}", run.stdout);
+    let told = manager
+        .heard()
+        .iter()
+        .filter(|heard| heard.starts_with("STATUS=waiting for a person"))
+        .count();
+    assert_eq!(told, 1, "{:?}", manager.heard);
+}
+
+#[test]
+fn an_engine_that_stays_ends_on_a_signal_and_not_on_a_request_to_stop() {
+    let bench = patient_bench();
+    let mut manager = Manager::at(&bench);
+    let spawn = |bench: &Bench, manager: &Manager| {
+        bench
+            .command(&["run", "--poll", "200ms"])
+            .env("NOTIFY_SOCKET", &manager.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut child = spawn(&bench, &manager);
+    wait_until_building(&bench);
+
+    // A request to stop ends the step and holds the campaign. The engine
+    // stays: it is the campaign that was stopped.
+    bench.ok(&["stop", "--reason", "a look at it"]);
+    wait_for("the campaign to be held", || {
+        (bench.status()["state"]["status"]["state"] != "active").then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none(), "the engine ended");
+    // No watchdog was asked for, so none is fed.
+    assert!(!manager.heard().iter().any(|heard| heard == "WATCHDOG=1"));
+
+    // Resumed, the next tick takes the step up again without being called.
+    fs::remove_file(bench.home().join("started")).unwrap();
+    bench.ok(&["resume"]);
+    wait_until_building(&bench);
+
+    // A signal ends the step, and then the engine. Nothing is lost: the
+    // campaign stays active and the next engine goes on from the ledger.
+    signal("TERM", child.id());
+    let run = finish(child);
+    assert_eq!(run.code, OK, "{}\n{}", run.stdout, run.stderr);
+    manager.wait_for("STOPPING=1");
+    let status = bench.status();
+    assert_eq!(status["state"]["status"]["state"], "active");
+    assert_eq!(status["engine"], "not_running", "{status}");
+    assert!(bench.outcomes().is_empty());
+
+    let_the_builder_go(&bench);
+    child = spawn(&bench, &manager);
+    wait_for("the first iteration to be merged", || {
+        (bench.outcomes().first().map(String::as_str) == Some("merged")).then_some(())
+    });
+    signal("TERM", child.id());
+    assert_eq!(finish(child).code, OK);
+
+    // What it cannot get past by itself ends it, with the usual code.
+    let nowhere = bench.run_with(
+        &[(
+            "TREADMILL_STATE_DIR",
+            bench.path("nowhere").to_str().unwrap(),
+        )],
+        &["run"],
+    );
+    assert_eq!(nowhere.code, NOT_ALLOWED, "{}", nowhere.stderr);
+    let wrong = bench.run(&["run", "--poll", "0s"]);
+    assert_eq!(wrong.code, USAGE, "{}", wrong.stderr);
 }
 
 #[test]
