@@ -38,6 +38,7 @@ use crate::cli::TickArgs;
 use crate::commands::{Io, check_name, describe_halt, plural, report_open_notes};
 use crate::error::CliError;
 use crate::heartbeat::Heartbeat;
+use crate::notify::Activity;
 use crate::signals::cancel_on_termination;
 
 /// How often a running tick looks for a request to stop.
@@ -364,13 +365,16 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn start(state_dir: &Path, cancel: Cancel) -> Self {
+    /// `outer` is the flag of whoever runs the ticks, when that is not the
+    /// tick itself. Once it is set, the tick is to end as well.
+    fn start(state_dir: &Path, cancel: Cancel, outer: Option<Cancel>) -> Self {
         let (stop, stopped) = mpsc::channel::<()>();
         let dir = state_dir.to_owned();
         let thread = thread::spawn(move || {
             loop {
-                if control::read_request(&dir)
-                    .is_some_and(|request| request.action == StopAction::Stop)
+                if outer.as_ref().is_some_and(Cancel::is_cancelled)
+                    || control::read_request(&dir)
+                        .is_some_and(|request| request.action == StopAction::Stop)
                 {
                     cancel.cancel();
                     return;
@@ -518,6 +522,45 @@ pub(crate) fn tick(
     now: Timestamp,
     io: &mut Io<'_>,
 ) -> Result<(), CliError> {
+    let cancel = cancel_on_termination()?;
+    let ended = tick_under(layout, expected, args, now, io, &cancel, None)?;
+    ended.failed.map_or(Ok(()), Err)
+}
+
+/// How a tick ended, for whoever decides when the next one is due.
+#[derive(Debug)]
+pub(crate) struct Ended {
+    /// Iterations the tick finished.
+    pub(crate) iterations: u64,
+    /// When the campaign's wait ends by itself, if it waits for a time.
+    pub(crate) wake_at: Option<Timestamp>,
+    /// What a scheduler should hear of although the tick did its part: a
+    /// step that waits to be tried again, or a campaign that is halted.
+    pub(crate) failed: Option<CliError>,
+    /// The campaign in a sentence.
+    pub(crate) summary: String,
+}
+
+/// Who runs ticks one after another, and what it wants from each.
+pub(crate) struct Keeper<'a> {
+    /// Set when the keeper itself is told to end. The tick's own flag is
+    /// separate, because a request to stop one step must not end the
+    /// keeper.
+    pub(crate) terminate: &'a Cancel,
+    /// Told about every record.
+    pub(crate) activity: &'a Activity,
+}
+
+/// One tick. `cancel` ends the step that is running.
+pub(crate) fn tick_under(
+    layout: &Layout,
+    expected: Option<&str>,
+    args: &TickArgs,
+    now: Timestamp,
+    io: &mut Io<'_>,
+    cancel: &Cancel,
+    keeper: Option<&Keeper<'_>>,
+) -> Result<Ended, CliError> {
     let time_limit = args
         .time_limit
         .as_deref()
@@ -545,12 +588,16 @@ pub(crate) fn tick(
                  that one",
                 holder.map_or_else(String::new, |pid| format!(" ({pid})"))
             ));
-            return Ok(());
+            return Ok(Ended {
+                iterations: 0,
+                wake_at: None,
+                failed: None,
+                summary: "another treadmill process is at work on the campaign".to_owned(),
+            });
         }
         other => other?,
     };
 
-    let cancel = cancel_on_termination()?;
     let parts = Parts::new(layout, campaign.state(), cancel.clone())?;
     parts
         .git
@@ -562,11 +609,20 @@ pub(crate) fn tick(
         .map_err(|error| CliError::World(error.message))?;
 
     let result = {
-        let _watcher = Watcher::start(layout.root(), cancel.clone());
+        let _watcher = Watcher::start(
+            layout.root(),
+            cancel.clone(),
+            keeper.map(|keeper| keeper.terminate.clone()),
+        );
         // The sign of life is given while the engine has the campaign, and
         // ends with a last word when it lets go.
-        let (_heartbeat, pulse) =
-            Heartbeat::start(layout.root(), now, campaign.seq(), campaign.state());
+        let (_heartbeat, pulse) = Heartbeat::start(
+            layout.root(),
+            now,
+            campaign.seq(),
+            campaign.state(),
+            keeper.map(|keeper| keeper.activity.clone()),
+        );
         campaign.watch(pulse);
         treadmill_engine::tick(
             World {
@@ -576,7 +632,7 @@ pub(crate) fn tick(
                 runner: &ProcessRunner,
                 forges: &parts.forges,
                 mirror: &parts.mirror,
-                cancel: &cancel,
+                cancel,
             },
             &TickOptions {
                 time_limit,
@@ -591,19 +647,25 @@ pub(crate) fn tick(
         io.note(format_args!("warning: {warning}"));
     }
 
-    if let Some(trouble) = report.trouble {
-        return Err(CliError::Trouble(trouble));
-    }
-    if let (
+    let failed = if let Some(trouble) = report.trouble.clone() {
+        Some(CliError::Trouble(trouble))
+    } else if let (
         TickEnd::Idle {
             reason: IdleReason::Halted,
         },
         CampaignStatus::Halted { reason, .. },
     ) = (&report.end, &campaign.state().status)
     {
-        return Err(CliError::Halted(describe_halt(reason)));
-    }
-    Ok(())
+        Some(CliError::Halted(describe_halt(reason)))
+    } else {
+        None
+    };
+    Ok(Ended {
+        iterations: report.iterations,
+        wake_at: campaign.state().wait.as_ref().and_then(|wait| wait.until),
+        failed,
+        summary: describe_end(&report.end, campaign.state()),
+    })
 }
 
 fn show_tick(

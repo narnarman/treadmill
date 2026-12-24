@@ -1865,6 +1865,187 @@ fn an_engine_at_work_shows_a_sign_of_life_and_a_watchdog_says_when_it_is_quiet()
     assert_eq!(wrong.code, USAGE, "{}", wrong.stderr);
 }
 
+/// Where a service manager would listen, and what it heard so far.
+struct Manager {
+    socket: std::os::unix::net::UnixDatagram,
+    path: PathBuf,
+    heard: Vec<String>,
+}
+
+impl Manager {
+    fn at(bench: &Bench) -> Self {
+        let path = bench.path("notify");
+        let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        Self {
+            socket,
+            path,
+            heard: Vec::new(),
+        }
+    }
+
+    /// Everything said so far.
+    fn heard(&mut self) -> &[String] {
+        let mut buffer = [0_u8; 2048];
+        while let Ok(length) = self.socket.recv(&mut buffer) {
+            self.heard
+                .push(String::from_utf8_lossy(&buffer[..length]).into_owned());
+        }
+        &self.heard
+    }
+
+    /// Waits until something that begins with `message` was said.
+    fn wait_for(&mut self, message: &str) {
+        let started = Instant::now();
+        while !self.heard().iter().any(|heard| heard.starts_with(message)) {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "waited too long for {message:?}; heard {:?}",
+                self.heard
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn an_engine_that_stays_takes_up_what_changed_while_it_rested() {
+    // The builder deletes a test, so the first change is left to a person.
+    let bench = Bench::new(&Cast::builder("cheater"));
+    let mut manager = Manager::at(&bench);
+    let child = bench
+        .command(&["run", "--poll", "200ms", "--max-iterations", "2"])
+        .env("NOTIFY_SOCKET", &manager.path)
+        .env("WATCHDOG_USEC", "200000")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    manager.wait_for("READY=1");
+    manager.wait_for(
+        "STATUS=waiting for a person to decide the change of iteration 1 (branch \
+         treadmill/i000001)",
+    );
+    assert_eq!(bench.outcomes(), ["escalated"]);
+
+    // It goes on looking, tick after tick, writes nothing while nothing
+    // changes, and holds nothing in between: a person's command gets in.
+    let records = bench.records().len();
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        bench.records().len(),
+        records,
+        "a waiting tick wrote records"
+    );
+    let status = bench.status();
+    assert_eq!(status["state"]["status"]["state"], "active");
+    manager.wait_for("WATCHDOG=1");
+
+    // The person takes the change. Nobody calls the engine: it sees it.
+    let remote = bench.remote();
+    bench.git(
+        &remote,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            "refs/heads/treadmill/i000001",
+        ],
+    );
+    // There is no test left to delete, so the next change is merged, and
+    // that is as many iterations as it was asked for. The manager goes on
+    // reading meanwhile, as a real one does.
+    let mut child = child;
+    wait_for("the engine to end", || {
+        manager.heard();
+        child.try_wait().unwrap().map(|_| ())
+    });
+    let run = finish(child);
+    assert_eq!(run.code, OK, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(bench.outcomes(), ["escalated", "merged"]);
+    bench.assert_tidy(&[], &[]);
+    manager.wait_for("STOPPING=1");
+
+    // What a waiting campaign says tick after tick is in the log once,
+    // and the service manager was told once.
+    let said = run
+        .stdout
+        .matches("tick: 0 iterations finished, 0 records written")
+        .count();
+    assert_eq!(said, 1, "{}", run.stdout);
+    let told = manager
+        .heard()
+        .iter()
+        .filter(|heard| heard.starts_with("STATUS=waiting for a person"))
+        .count();
+    assert_eq!(told, 1, "{:?}", manager.heard);
+}
+
+#[test]
+fn an_engine_that_stays_ends_on_a_signal_and_not_on_a_request_to_stop() {
+    let bench = patient_bench();
+    let mut manager = Manager::at(&bench);
+    let spawn = |bench: &Bench, manager: &Manager| {
+        bench
+            .command(&["run", "--poll", "200ms"])
+            .env("NOTIFY_SOCKET", &manager.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut child = spawn(&bench, &manager);
+    wait_until_building(&bench);
+
+    // A request to stop ends the step and holds the campaign. The engine
+    // stays: it is the campaign that was stopped.
+    bench.ok(&["stop", "--reason", "a look at it"]);
+    wait_for("the campaign to be held", || {
+        (bench.status()["state"]["status"]["state"] != "active").then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none(), "the engine ended");
+    // No watchdog was asked for, so none is fed.
+    assert!(!manager.heard().iter().any(|heard| heard == "WATCHDOG=1"));
+
+    // Resumed, the next tick takes the step up again without being called.
+    fs::remove_file(bench.home().join("started")).unwrap();
+    bench.ok(&["resume"]);
+    wait_until_building(&bench);
+
+    // A signal ends the step, and then the engine. Nothing is lost: the
+    // campaign stays active and the next engine goes on from the ledger.
+    signal("TERM", child.id());
+    let run = finish(child);
+    assert_eq!(run.code, OK, "{}\n{}", run.stdout, run.stderr);
+    manager.wait_for("STOPPING=1");
+    let status = bench.status();
+    assert_eq!(status["state"]["status"]["state"], "active");
+    assert_eq!(status["engine"], "not_running", "{status}");
+    assert!(bench.outcomes().is_empty());
+
+    let_the_builder_go(&bench);
+    child = spawn(&bench, &manager);
+    wait_for("the first iteration to be merged", || {
+        (bench.outcomes().first().map(String::as_str) == Some("merged")).then_some(())
+    });
+    signal("TERM", child.id());
+    assert_eq!(finish(child).code, OK);
+
+    // What it cannot get past by itself ends it, with the usual code.
+    let nowhere = bench.run_with(
+        &[(
+            "TREADMILL_STATE_DIR",
+            bench.path("nowhere").to_str().unwrap(),
+        )],
+        &["run"],
+    );
+    assert_eq!(nowhere.code, NOT_ALLOWED, "{}", nowhere.stderr);
+    let wrong = bench.run(&["run", "--poll", "0s"]);
+    assert_eq!(wrong.code, USAGE, "{}", wrong.stderr);
+}
+
 #[test]
 fn a_pause_lets_the_running_step_finish_and_loses_no_work() {
     let bench = patient_bench();

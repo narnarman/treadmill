@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use treadmill_core::{CampaignState, Event, Timestamp};
 use treadmill_ledger::write_atomic;
 
+use crate::notify::Activity;
+
 /// The name of the file, in the state directory.
 pub(crate) const FILE: &str = "heartbeat.json";
 
@@ -106,12 +108,17 @@ enum Signal {
 pub(crate) struct Pulse {
     progress: Arc<Mutex<Progress>>,
     signal: mpsc::Sender<Signal>,
+    /// Who else wants to know that something was recorded.
+    activity: Option<Activity>,
 }
 
 impl Pulse {
     /// Notes a record that was written at `at` as number `seq`, and the
     /// state it led to.
     pub(crate) fn note(&self, at: Timestamp, seq: u64, state: &CampaignState, event: &Event) {
+        if let Some(activity) = &self.activity {
+            activity.mark();
+        }
         {
             let mut progress = lock(&self.progress);
             progress.seq = seq;
@@ -163,6 +170,7 @@ impl Heartbeat {
         started_at: Timestamp,
         seq: u64,
         state: &CampaignState,
+        activity: Option<Activity>,
     ) -> (Self, Pulse) {
         let progress = Arc::new(Mutex::new(Progress {
             seq,
@@ -173,6 +181,7 @@ impl Heartbeat {
         let pulse = Pulse {
             progress: Arc::clone(&progress),
             signal: signal.clone(),
+            activity,
         };
         let path = path(state_dir);
         let pid = std::process::id();
@@ -284,7 +293,7 @@ mod tests {
             },
         );
 
-        let (heartbeat, pulse) = Heartbeat::start(dir.path(), later(1), 1, &created);
+        let (heartbeat, pulse) = Heartbeat::start(dir.path(), later(1), 1, &created, None);
         let first = wait_for(dir.path(), |_| true);
         assert_eq!(first.pid, std::process::id());
         assert_eq!(first.started_at, later(1));

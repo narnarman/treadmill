@@ -1,0 +1,50 @@
+# The engine of the campaign named after the "@", as a process that stays.
+# The other way to keep a campaign going, instead of treadmill@.timer: use
+# one of the two. treadmill-watchdog@.timer goes with either.
+#
+# The campaign's state is /var/lib/treadmill/<name>. Settings that belong to
+# one machine (the forge token, PATH for the agent's CLI) go in
+# /etc/treadmill/<name>.env, readable by root only.
+#
+# To have an engine that records nothing for too long ended and started
+# again, give `run` a --stall-limit longer than the longest step in a
+# drop-in:
+#   ExecStart=
+#   ExecStart=/usr/bin/treadmill run --stall-limit 3h
+
+[Unit]
+Description=Treadmill campaign %i: the engine
+Documentation=https://github.com/narnarman/treadmill/blob/main/docs/guide/cli.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=treadmill
+Group=treadmill
+StateDirectory=treadmill
+StateDirectoryMode=0750
+Environment=TREADMILL_CAMPAIGN=%i
+EnvironmentFile=-/etc/treadmill/%i.env
+ExecStart=/usr/bin/treadmill run
+
+# The engine says that it is well twice in this time.
+WatchdogSec=2min
+# It ends by itself only on what no restart gets past: a wrong command
+# line (2), a damaged ledger (3), a campaign that is not attached (6).
+Restart=on-failure
+RestartSec=30s
+RestartPreventExitStatus=2 3 6
+# On a stop the engine ends the step that is running first.
+TimeoutStopSec=90s
+# Whatever the engine started ends with it.
+KillMode=control-group
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

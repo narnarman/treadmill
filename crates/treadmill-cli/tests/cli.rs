@@ -929,7 +929,11 @@ fn the_shipped_units_call_commands_that_exist_and_find_the_campaign() {
     let units = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/systemd");
     let mut seen = Vec::new();
     for kind in ["system", "user"] {
-        for name in ["treadmill@.service", "treadmill-watchdog@.service"] {
+        for name in [
+            "treadmill@.service",
+            "treadmill-run@.service",
+            "treadmill-watchdog@.service",
+        ] {
             let text = fs::read_to_string(units.join(kind).join(name)).unwrap();
             assert!(
                 text.contains("\nEnvironment=TREADMILL_CAMPAIGN=%i\n"),
@@ -945,9 +949,20 @@ fn the_shipped_units_call_commands_that_exist_and_find_the_campaign() {
             // A campaign that is attached to no repository cannot tick, and
             // says so. What matters here is that the command was understood
             // and the campaign found.
-            let expected = if args[0] == "tick" { NOT_ALLOWED } else { OK };
+            let expected = if args[0] == "watchdog" {
+                OK
+            } else {
+                NOT_ALLOWED
+            };
             assert_eq!(run.code, expected, "{kind}/{name}: {}", run.stderr);
             seen.push(args[0].to_owned());
+            // The engine that stays needs no timer. It tells its manager
+            // how it is, and the unit has to say that it will.
+            if args[0] == "run" {
+                assert!(text.contains("\nType=notify\n"), "{kind}/{name}");
+                assert!(text.contains("\nWatchdogSec="), "{kind}/{name}");
+                continue;
+            }
             // Every timer starts a service that is there.
             let timer = name.replace(".service", ".timer");
             let timer = fs::read_to_string(units.join(kind).join(&timer)).unwrap();
@@ -957,7 +972,7 @@ fn the_shipped_units_call_commands_that_exist_and_find_the_campaign() {
             );
         }
     }
-    assert_eq!(seen, ["tick", "watchdog", "tick", "watchdog"]);
+    assert_eq!(seen, ["tick", "run", "watchdog", "tick", "run", "watchdog"]);
 }
 
 #[test]

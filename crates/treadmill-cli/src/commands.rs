@@ -78,6 +78,7 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         ),
         Command::Attach { repo, base } => engine::attach(&layout()?, campaign, repo, base, now, io),
         Command::Tick(args) => engine::tick(&layout()?, campaign, args, now, io),
+        Command::Run(args) => crate::daemon::run(&layout()?, campaign, args, io),
         Command::Doctor { json } => engine::doctor(&layout()?, campaign, *json, now, io),
         Command::Status { json } => status(&layout()?, campaign, *json, now, io),
         Command::Pause { reason } => hold(&layout()?, campaign, StopAction::Pause, reason, now, io),
