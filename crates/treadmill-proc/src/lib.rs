@@ -62,7 +62,7 @@ pub mod sandbox;
 mod supervise;
 
 pub use capture::StreamReport;
-pub use sandbox::{Bwrap, Network, Sandbox};
+pub use sandbox::{Bounds, Bwrap, KEPT_FILES, Network, Sandbox};
 pub use supervise::{
     BASE_ENVIRONMENT, Cancel, Capture, End, Env, Error, Input, Limits, MAX_INPUT_BYTES, Outcome,
     Spec, Stdin, run,

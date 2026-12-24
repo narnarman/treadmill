@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use treadmill_core::{ExecutorConfig, SandboxConfig, SandboxKind, SandboxNetwork};
 use treadmill_proc::{
-    BASE_ENVIRONMENT, Bwrap, Cancel, Capture, End, Env, Limits, Network, Sandbox, Spec, Stdin,
+    BASE_ENVIRONMENT, Bounds, Bwrap, Cancel, Capture, End, Env, Limits, Network, Sandbox, Spec,
+    Stdin,
 };
 
 /// How long the trial run of a confinement may take.
@@ -60,6 +61,12 @@ pub fn sandbox_of(config: &SandboxConfig, home: Option<&Path>, private: &[&Path]
                     .collect(),
                 read_only: paths(&config.read_only),
                 writable: paths(&config.writable),
+                bounds: Bounds {
+                    memory_max: config.memory_max,
+                    cpu_percent: config.cpu_percent,
+                    tasks_max: config.tasks_max,
+                    ..Bounds::default()
+                },
                 ..Bwrap::default()
             })
         }
@@ -136,13 +143,29 @@ pub fn check(
             max_bytes: CHECK_NOTE_BYTES,
         },
     };
-    let outcome = treadmill_proc::run(&sandbox.wrap(spec, &[workdir]), cancel)
-        .map_err(|error| format!("the confinement could not be started: {error}"))?;
+    // First whether the group holds what was asked of it, then whether a
+    // command runs confined in such a group.
+    if let Some(bounds) = sandbox.bounds() {
+        trial(&bounds.probe(spec.clone()), &file, cancel)
+            .and_then(|said| bounds.kept(&said))
+            .map_err(|why| format!("no group with the bounds can be had here: {why}"))?;
+    }
+    trial(&sandbox.wrap(spec, &[workdir]), &file, cancel)
+        .map(|_| ())
+        .map_err(|why| format!("the confinement cannot be set up here: {why}"))
+}
+
+/// One trial run. Its standard output when it ended well, with its files
+/// removed; what it said on standard error otherwise.
+fn trial(spec: &Spec, file: &dyn Fn(&str) -> PathBuf, cancel: &Cancel) -> Result<String, String> {
+    let outcome = treadmill_proc::run(spec, cancel)
+        .map_err(|error| format!("it could not be started: {error}"))?;
     match outcome.end {
         End::Exited { code: 0 } => {
+            let said = std::fs::read(file("stdout")).unwrap_or_default();
             let _ = std::fs::remove_file(file("stdout"));
             let _ = std::fs::remove_file(file("stderr"));
-            Ok(())
+            Ok(String::from_utf8_lossy(&said).into_owned())
         }
         End::Cancelled => Err("the run was cancelled".to_owned()),
         end => {
@@ -150,9 +173,9 @@ pub fn check(
             let said = String::from_utf8_lossy(&said);
             let said = said.trim();
             Err(if said.is_empty() {
-                format!("the confinement cannot be set up here ({end:?})")
+                format!("{end:?}")
             } else {
-                format!("the confinement cannot be set up here ({end:?}): {said}")
+                format!("{end:?}: {said}")
             })
         }
     }
@@ -170,7 +193,7 @@ mod tests {
             network: SandboxNetwork::Host,
             read_only: vec!["~/.cargo".to_owned(), "/opt/tools".to_owned()],
             writable: vec!["~/cache".to_owned()],
-            env_allow: Vec::new(),
+            ..SandboxConfig::default()
         }
     }
 
@@ -205,6 +228,40 @@ mod tests {
             panic!("expected a confinement");
         };
         assert_eq!(bwrap.network, Network::Deny);
+    }
+
+    #[test]
+    fn the_bounds_of_the_table_are_the_bounds_of_every_command() {
+        let home = Path::new("/home/someone");
+        let Sandbox::Bwrap(bwrap) = sandbox_of(&config(SandboxKind::Bwrap), Some(home), &[]) else {
+            panic!("expected a confinement");
+        };
+        assert!(bwrap.bounds.is_empty());
+
+        let mut bounded = config(SandboxKind::Bwrap);
+        bounded.memory_max = Some(4 << 30);
+        bounded.cpu_percent = Some(150);
+        bounded.tasks_max = Some(256);
+        let expected = Bounds {
+            memory_max: Some(4 << 30),
+            cpu_percent: Some(150),
+            tasks_max: Some(256),
+            ..Bounds::default()
+        };
+        let Sandbox::Bwrap(bwrap) = sandbox_of(&bounded, Some(home), &[]) else {
+            panic!("expected a confinement");
+        };
+        assert_eq!(bwrap.bounds, expected);
+        // An executor's own table opens paths and the network, not the
+        // bounds.
+        let executor = executor(
+            "[executor.cli]\nkind = \"command\"\nargv = [\"agent\"]\nwritable = [\"~/.agent\"]\n",
+        );
+        let Sandbox::Bwrap(bwrap) = sandbox_of_executor(&bounded, &executor, Some(home), &[])
+        else {
+            panic!("expected a confinement");
+        };
+        assert_eq!(bwrap.bounds, expected);
     }
 
     fn executor(text: &str) -> ExecutorConfig {

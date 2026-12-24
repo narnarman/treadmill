@@ -35,7 +35,7 @@ use treadmill_forge::http::{
 use treadmill_forge::{Forge, GithubForge, GithubOptions, LocalForge, STOP_LABEL};
 use treadmill_git::{Credential, Git, Options as GitOptions, is_valid_branch_name};
 use treadmill_ledger::RunLock;
-use treadmill_proc::{Cancel, Sandbox};
+use treadmill_proc::{Bounds, Bwrap, Cancel, Sandbox};
 
 use crate::alert::{WEBHOOK_ENV, Webhook};
 use crate::campaign::{AnchorPolicy, Campaign, Layout, replay_into};
@@ -1238,7 +1238,15 @@ fn check_sandbox(
 
     let home = home_dir();
     let state = treadmill_engine::ports::Host::run_dir(&parts.host, "");
-    let sandbox = sandbox_of(&config.sandbox, home.as_deref(), &[&state]);
+    let bounded = sandbox_of(&config.sandbox, home.as_deref(), &[&state]);
+    // First without the bounds, to say which of the two cannot be had.
+    let sandbox = match &bounded {
+        Sandbox::Bwrap(bwrap) => Sandbox::Bwrap(Bwrap {
+            bounds: Bounds::default(),
+            ..bwrap.clone()
+        }),
+        Sandbox::None => Sandbox::None,
+    };
     if find_program("bwrap", path).is_none() {
         findings.add(
             "sandbox",
@@ -1274,6 +1282,36 @@ fn check_sandbox(
             config.sandbox.network.as_str()
         ),
     );
+    match crate::checks::bounds_in_words(&config.sandbox) {
+        None => findings.add(
+            "sandbox",
+            Level::Ok,
+            "no bound on memory, processor time or tasks: a confined command can use what \
+             the machine has until its time is up (sandbox.memory_max, cpu_max, tasks_max)",
+        ),
+        Some(bounds) => match sandbox::check(&bounded, scratch, scratch, &parts.forges.cancel) {
+            Ok(()) => findings.add(
+                "sandbox",
+                Level::Ok,
+                format!("each confined command is bounded: {bounds}"),
+            ),
+            Err(why) => {
+                findings.add(
+                    "sandbox",
+                    Level::Fail,
+                    format!(
+                        "{why}. The bounds are kept by a control group that \
+                             `systemd-run --user --scope` makes: that takes the service \
+                             manager of this user (`systemctl --user status`; for a user \
+                             that is not logged in, `loginctl enable-linger`), \
+                             XDG_RUNTIME_DIR in the environment of this process, and \
+                             control groups of the second version"
+                    ),
+                );
+                return;
+            }
+        },
+    }
     // What each executor's programs reach: an agent program is left the
     // network unless its table says otherwise.
     for executor in &config.executors {

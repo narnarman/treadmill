@@ -42,6 +42,9 @@
 | `executor.<이름>.writable` | 경로 목록 | `[]` | `sandbox.kind = "bwrap"`일 때만. 이 실행기의 프로그램이 쓰는 경로. 에이전트 프로그램이 로그인 정보와 설정을 두는 디렉터리를 여기에 적는다 |
 | `sandbox.read_only` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 홈 디렉터리 안에 있어도 읽게 해 줄 경로(예: `~/.cargo`, `~/.rustup`). `/`나 `~/`로 시작한다. 없는 경로는 빠진다 |
 | `sandbox.writable` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 작업 트리 말고도 쓰게 해 줄 경로(예: 빌드 캐시) |
+| `sandbox.memory_max` | 크기 | 없음 | `kind = "bwrap"`일 때만. 가둔 명령 하나와 그것이 띄운 것 전부가 쓰는 메모리의 상한(예: `"4G"`). 넘으면 커널이 프로세스를 끝낸다. 스왑으로 밀지 않는다 |
+| `sandbox.cpu_max` | 백분율 | 없음 | `kind = "bwrap"`일 때만. 프로세서 하나의 백분율로 적는 CPU 시간의 상한. `"200%"`가 둘이다. 1%부터 100000%까지 |
+| `sandbox.tasks_max` | 정수 | 없음 | `kind = "bwrap"`일 때만. 한꺼번에 있을 수 있는 프로세스와 스레드의 수 |
 | `sandbox.env_allow` | 문자열 목록 | `[]` | 게이트에 추가로 넘길 환경 변수 이름 |
 | `executor.<이름>.kind` | 문자열 | 필수(프리셋이 주면 생략) | `"command"`는 에이전트 프로그램을 띄운다. `"openai-compat"`은 엔진의 내장 에이전트가 모델 서버에 직접 묻는다(M5 4부). 한 종류의 키를 다른 종류에 적으면 오류다 |
 | `executor.<이름>.preset` | 문자열 | 없음 | 에이전트 프로그램은 `claude-code`, `codex`. 모델 서버는 `ollama`, `llama-cpp`, `vllm`(종류와 그 서버의 기본 주소를 준다. `model`은 적어야 한다). 아래 키 중 적지 않은 것을 프리셋이 채운다 |
@@ -280,7 +283,8 @@ mirror_branch = "treadmill/ledger"   # treadmill/ 아래. 기본값이 이것
 - 모르는 키는 오류다. 오타가 조용히 무시되지 않게 한다. (M1)
 - `merge.mode = "auto"`인데 필수 게이트가 없으면 오류다. (M2) `review`에서 필수 게이트가 없으면 `doctor`가 경고한다.
 - `merge.mode = "auto"`이고 `sandbox.kind = "none"`이면 오류다. `i_understand_the_risk = true`로만 풀 수 있다. (만들지 않았다. `doctor`의 경고로 둔다. 이유는 [11](11-milestones.md)의 M6 2부.)
-- `sandbox.network`, `sandbox.read_only`, `sandbox.writable`은 `sandbox.kind = "bwrap"`일 때만 적을 수 있다. 가두지 않는 설정에 적으면 오류다. 실행기의 `network`, `read_only`, `writable`도 같다. (M6 1부, 2부)
+- `sandbox.network`, `sandbox.read_only`, `sandbox.writable`은 `sandbox.kind = "bwrap"`일 때만 적을 수 있다. 가두지 않는 설정에 적으면 오류다. 실행기의 `network`, `read_only`, `writable`도, 상한 셋(`memory_max`, `cpu_max`, `tasks_max`)도 같다. (M6 1부, 2부, 3부)
+- 상한 셋 가운데 하나라도 적으면 가둔 명령을 `systemd-run --user --scope` 안에서 띄운다. 사용자의 systemd와 cgroup v2가 있어야 하고, 없으면 틱이 곤란으로 끝난다. (M6 3부)
 - 지표의 이름은 `<실험 이름>.<키>`이고 그 실험이 설정에 있어야 한다. 없으면 오류다. 실험이 그 키를 실제로 내놓는지는 설정만으로 알 수 없다. `treadmill experiment run`으로 미리 보고, 캠페인에서는 판정에 끼는 지표에 값이 없으면 변경을 닫는다. (M3 4부)
 - `tolerance`는 `ratchet = true`와 함께만 쓴다. `at_least`가 `at_most`보다 크면 오류다. 실험과 지표의 이름은 겹칠 수 없다. (M3 4부)
 - 초안의 `[[experiment]]` 키 `parallel`과 `seed`는 받지 않는다. 모르는 키 오류가 된다([07](07-experiments-and-oracle.md) 3.3절). 내장 지표(`tests.count` 등)도 아직 없다.

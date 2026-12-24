@@ -359,6 +359,9 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
             ),
         },
     )?;
+    if let Some(bounds) = bounds_in_words(&config.sandbox) {
+        row("bounds", format!("each confined command: {bounds}"))?;
+    }
     if !config.sandbox.env_allow.is_empty() {
         row(
             "environment",
@@ -1040,6 +1043,32 @@ fn tail_of(file: &Path) -> String {
         tail = format!("...{}", &tail[cut..]);
     }
     tail
+}
+
+/// What the configuration bounds for a confined command, in words. `None`
+/// when it bounds nothing.
+pub(crate) fn bounds_in_words(sandbox: &treadmill_core::SandboxConfig) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(bytes) = sandbox.memory_max {
+        parts.push(format!("memory {}", bytes_in_words(bytes)));
+    }
+    if let Some(percent) = sandbox.cpu_percent {
+        parts.push(format!("processor time {percent}%"));
+    }
+    if let Some(tasks) = sandbox.tasks_max {
+        parts.push(format!("{tasks} tasks"));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// A number of bytes with the largest binary unit that divides it.
+fn bytes_in_words(bytes: u64) -> String {
+    for (unit, name) in [(1_u64 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
+        if bytes.is_multiple_of(unit) {
+            return format!("{} {name}", bytes / unit);
+        }
+    }
+    format!("{bytes} B")
 }
 
 #[cfg(test)]
