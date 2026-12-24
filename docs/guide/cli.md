@@ -335,6 +335,7 @@ treadmill resume --campaign demo
 - 엔진이 요청을 읽기 전에 틱이 끝났으면, 다음 틱이 무엇보다 먼저 그 요청을 읽고 일시정지한다. 요청은 사라지지 않는다.
 - `status`와 `doctor`가 기다리는 요청을 보여 준다.
 - 거둘 요청이 없는 `resume`, 그리고 `attach`, `doctor`, `ledger accept-loss`처럼 캠페인을 잠가야 하는 그 밖의 명령은 엔진이 일하는 동안 종료 코드 5로 거절한다.
+- **`resume`과 `backlog release`는 3초까지 기다린다.** 상주하는 엔진(`treadmill run`)은 쉬는 캠페인도 주기마다 들여다보고, 그때마다 잠금을 잠깐 잡는다. 그 순간에 마주친 것은 일하는 엔진을 만난 것이 아니므로 기다렸다가 한다. 엔진이 정말 일하는 중이면 3초 뒤에 종료 코드 5다.
 
 ### watchdog
 
@@ -1129,7 +1130,7 @@ TREADMILL_WEBHOOK_URL=https://hooks.example.com/services/…
 | `deadman` | 감시가 알릴 것을 찾았다 | `watchdog --notify` |
 | `recovered` | 알렸던 문제가 사라졌다 | `watchdog --notify` |
 
-- **본문.** JSON 하나다. `text`가 있어서 Slack 같은 서비스의 수신 웹훅에 그대로 쓸 수 있다.
+- **본문.** JSON 하나다. `text`가 있어서 Slack 같은 서비스의 수신 웹훅에 그대로 쓸 수 있다. `at`은 그 일이 원장에 기록된 시각이다. 보낸 시각이 아니다.
 
 ```json
 {

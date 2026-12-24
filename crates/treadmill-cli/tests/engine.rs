@@ -2154,7 +2154,13 @@ fn a_change_left_to_a_person_is_told_to_the_webhook_and_its_address_is_shown_now
         "[treadmill demo] Iteration 1 is left to a person: its change waits to be merged or \
          turned down."
     );
-    assert!(alert["at"].is_string(), "{alert}");
+    // It is dated as the record is, not as the tick that sent it.
+    let finished = bench
+        .records()
+        .into_iter()
+        .find(|record| record["kind"] == "iteration.finished")
+        .unwrap();
+    assert_eq!(alert["at"], finished["ts"], "{alert}");
 
     // A tick that records nothing of the kind sends nothing.
     bench.run_with(&inbox.env(), &["tick"]);
