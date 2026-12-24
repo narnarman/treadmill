@@ -94,6 +94,31 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List the iterations: when each ran, how long it took, how it ended,
+    /// why it failed and what it spent. Reads only; safe at any time.
+    History {
+        /// How many of the newest iterations to list; 0 lists all.
+        #[arg(long, value_name = "N", default_value_t = crate::history::DEFAULT_LAST, conflicts_with = "iter")]
+        last: u64,
+        /// Show one iteration with its phases.
+        #[arg(long, value_name = "N")]
+        iter: Option<u64>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sum up a period: how many iterations ended how, why they failed,
+    /// what was spent and how long things took. Reads only; safe at any
+    /// time.
+    Report {
+        /// How far back the period starts, such as 24h or 7d. Without it
+        /// the period is the whole campaign.
+        #[arg(long, value_name = "DURATION")]
+        since: Option<String>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop new work from starting until `resume`.
     ///
     /// An engine that is running finishes the step it is at (an agent call

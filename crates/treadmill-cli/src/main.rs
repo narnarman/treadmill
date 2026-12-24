@@ -14,6 +14,8 @@ mod daemon;
 mod engine;
 mod error;
 mod heartbeat;
+mod history;
+mod journal;
 mod notify;
 mod paths;
 mod signals;
@@ -34,12 +36,16 @@ fn main() -> ExitCode {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
 
+    let leveled = journal::stderr_is_the_journal();
+    let level = journal::Level::Error.prefix(leveled);
+
     let result = Timestamp::try_from(SystemTime::now())
         .map_err(|_| CliError::Clock)
         .and_then(|now| {
             let mut io = commands::Io {
                 out: &mut out,
                 err: &mut err,
+                leveled,
             };
             commands::run(&cli, &paths::Env::from_process(), now, &mut io)
         })
@@ -51,19 +57,19 @@ fn main() -> ExitCode {
         Err(error) if error.is_broken_pipe() => ExitCode::SUCCESS,
         Err(error) => {
             let mut shown = error.to_string();
-            let _ = writeln!(err, "treadmill: {shown}");
+            let _ = writeln!(err, "{level}treadmill: {shown}");
             let mut source = error.source();
             while let Some(cause) = source {
                 // Many messages already end with their cause; say it once.
                 let text = cause.to_string();
                 if !shown.contains(&text) {
-                    let _ = writeln!(err, "  caused by: {text}");
+                    let _ = writeln!(err, "{level}  caused by: {text}");
                     shown = text;
                 }
                 source = cause.source();
             }
             if let Some(hint) = error.hint() {
-                let _ = writeln!(err, "  {hint}");
+                let _ = writeln!(err, "{level}  {hint}");
             }
             ExitCode::from(error.exit_code())
         }

@@ -69,7 +69,7 @@ fn seconds(millis: u64) -> String {
 }
 
 /// `$5.00`, or with as many decimals as the amount needs.
-fn dollars(micros: u64) -> String {
+pub(crate) fn dollars(micros: u64) -> String {
     let (whole, fraction) = (micros / 1_000_000, micros % 1_000_000);
     if fraction % 10_000 == 0 {
         format!("${whole}.{:02}", fraction / 10_000)

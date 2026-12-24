@@ -595,6 +595,9 @@ fn a_damaged_journal_stops_every_command_and_is_left_alone() {
 /// into a process that holds the run lock of the directory it names.
 const HOLD_LOCK: &str = "TREADMILL_TEST_HOLD_LOCK";
 
+/// With [`HOLD_LOCK`]: for how many milliseconds the lock is held.
+const HOLD_LOCK_FOR: &str = "TREADMILL_TEST_HOLD_LOCK_FOR_MS";
+
 /// Not a test of its own: [`a_running_engine_blocks_writers_but_not_status`]
 /// starts this test binary again with [`HOLD_LOCK`] set, and this is what
 /// the copy does. It stands in for a running engine: it takes the run lock,
@@ -608,8 +611,48 @@ fn engine_stand_in() {
         .unwrap()
         .expect("free");
     println!("locked");
+    // For a given time, or until standard input ends.
+    if let Some(millis) = std::env::var(HOLD_LOCK_FOR)
+        .ok()
+        .and_then(|millis| millis.parse().ok())
+    {
+        std::thread::sleep(Duration::from_millis(millis));
+        return;
+    }
     let mut rest = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut rest);
+}
+
+/// An engine that stays looks at a held campaign at every poll and holds
+/// the lock for an instant. A command that needs the lock for a moment
+/// itself waits that out, where it used to end as busy.
+#[test]
+fn a_command_waits_out_an_engine_that_only_looks_in() {
+    let sandbox = Sandbox::new();
+    sandbox.init();
+    sandbox.ok(&["pause", "--reason", "a look at it"]);
+
+    let mut engine = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "engine_stand_in", "--nocapture"])
+        .env(HOLD_LOCK, sandbox.state())
+        .env(HOLD_LOCK_FOR, "700")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(engine.stdout.take().unwrap()).lines();
+    assert!(
+        said.by_ref().any(|line| line.unwrap().contains("locked")),
+        "the stand-in for the engine did not take the lock"
+    );
+
+    let started = Instant::now();
+    let resume = sandbox.run(&["resume"]);
+    assert_eq!(resume.code, OK, "{}", resume.stderr);
+    assert_eq!(resume.stdout, "resumed (was paused: a look at it)\n");
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    engine.wait().unwrap();
+    assert_eq!(sandbox.status_json()["state"]["status"]["state"], "active");
 }
 
 #[test]

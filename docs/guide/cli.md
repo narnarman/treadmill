@@ -238,6 +238,78 @@ next        look whether a person has decided the change that is waiting
 
 경고는 표준 오류로, `--json`에서는 `warnings` 배열로 나온다.
 
+### history
+
+이터레이션을 하나씩 보여 준다. 언제 시작했고, 얼마나 걸렸고, 어떻게 끝났고, 왜 실패했고, 얼마를 썼는지다. 저널을 처음부터 읽기만 하고 잠금을 잡지 않으므로 엔진이 도는 중에도 쓸 수 있다.
+
+```
+treadmill history --campaign demo
+treadmill history --campaign demo --last 0        # 전부
+treadmill history --campaign demo --iter 12       # 하나를 단계까지
+treadmill history --campaign demo --json
+```
+
+```
+the last 3 of 14 iterations (--last 0 shows all), times in UTC
+   12  2026-12-24 05:10      41m  merged     task-000012: Parse the header
+       spent $0.42, 15k tokens, 3 agent runs
+   13  2026-12-24 05:52      12m  rejected   task-000013: Add the cache
+       build failed, gate_failed: the gate `test` failed; spent $0.18, 6.1k tokens, 2 agent runs
+   14  2026-12-24 06:05        -  open, in build  task-000014: Speed up the lexer
+```
+
+- 오래된 것이 위, 새것이 아래다. 기본은 마지막 20개이고 `--last N`으로 바꾼다.
+- **걸린 시간은 시작부터 끝까지다.** 일시 정지, 대기, 엔진이 없던 시간이 들어 있다. 프로세스가 실제로 돈 시간은 쓴 것 쪽에 있다(`--json`의 `spent.wall_clock_ms`).
+- 끝은 `merged`, `rejected`(검증에서 떨어져 닫음), `abandoned`(변경을 열기 전에 그만둠), `escalated`(사람에게 넘김), `reverted`, `broken`, 그리고 아직 열려 있으면 `open`이다.
+- 실패한 이유는 마지막으로 실패한 단계와 그 종류, 설명의 첫 줄이다. 단계가 실패했다가 다시 해서 병합된 이터레이션에는 적지 않는다.
+- `--iter N`은 이터레이션 하나를 단계별로 보여 준다. 단계마다 몇 번째 시도인지, 걸린 시간, 끊겼다가 이어받은 횟수, 쓴 것이 나오고, 실패의 설명 전체와 변경의 주소가 나온다.
+- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `spent`, `estimated`, `phases[]`.
+
+### report
+
+기간을 정해 합쳐서 보여 준다. 몇 개가 어떻게 끝났는지, 왜 실패했는지, 얼마를 썼는지, 얼마나 걸렸는지다. `history`처럼 읽기만 한다.
+
+```
+treadmill report --campaign demo                 # 캠페인 전체
+treadmill report --campaign demo --since 24h
+treadmill report --campaign demo --since 7d --json
+```
+
+```
+campaign demo, 2026-12-17 07:00 to 2026-12-24 07:00 UTC
+
+finished: 42 iterations (1 open)
+  abandoned      2    5%
+  escalated      1    2%
+  merged        31   74%
+  rejected       8   19%
+
+why the ones that were not merged failed:
+  build      gate_failed            6
+  experiment regression             2
+  plan       invalid_output         2
+
+spent: 9h 12m of process time, 1.4M tokens in, 310k out, $13.02, 151 agent runs
+  for each merged change: 17m of process time, 55k tokens, $0.42
+  build      6h 40m of process time, 1.1M tokens in, 250k out, $10.10, 71 agent runs
+  ...
+
+how long an iteration took, start to finish: median 22m, nine in ten within 1h 5m, shortest 4m, longest 3h 10m
+  build      median 14m, nine in ten within 40m, shortest 2m, longest 2h 2m (45 runs)
+  ...
+
+waited:
+  rate_limited: 3 times, 2h 10m in all
+```
+
+- **기간.** `--since`는 지금부터 얼마나 거슬러 갈지다(`24h`, `7d`, `90m`). 없으면 캠페인 전체다.
+- **무엇을 세나.** 이터레이션은 그 기간에 *끝난* 것을 센다. 쓴 것은 그 기간에 기록된 것을 모두 더한다. 그래서 기간 앞에서 시작해 안에서 끝난 이터레이션은 개수에는 들어가고, 그 비용은 기간 안에 쓴 만큼만 들어간다.
+- **병합 하나에 든 것**은 기간에 쓴 것 전부를 병합된 수로 나눈 값이다. 실패한 이터레이션에 쓴 것도 들어 있다. 병합 하나를 얻는 데 실제로 든 값이기 때문이다.
+- **걸린 시간의 분포**는 중앙값, 열에 아홉이 들어온 값, 가장 짧은 것과 긴 것이다. 모두 실제로 잰 값 가운데 하나다(보간하지 않는다). `timeouts`와 `budget`의 한도를 정할 때 이 값을 본다.
+- **대기**는 기간과 겹친 만큼만 더한다. 사유는 원장에 적힌 그대로다.
+- 엔진이 캠페인을 세운 횟수는 마지막 줄에 나온다. 사람이 세운 것은 세지 않는다.
+- `--json`은 `finished`, `open`, `outcomes{}`, `failures[[단계, 종류, 횟수]]`, `spent`, `estimated`, `spent_by_phase{}`, `iteration_took{count, shortest_ms, median_ms, p90_ms, longest_ms}`, `phase_took{}`, `waits[[사유, 횟수, ms]]`, `halts`를 낸다.
+
 ### pause, stop, resume
 
 ```
@@ -263,6 +335,7 @@ treadmill resume --campaign demo
 - 엔진이 요청을 읽기 전에 틱이 끝났으면, 다음 틱이 무엇보다 먼저 그 요청을 읽고 일시정지한다. 요청은 사라지지 않는다.
 - `status`와 `doctor`가 기다리는 요청을 보여 준다.
 - 거둘 요청이 없는 `resume`, 그리고 `attach`, `doctor`, `ledger accept-loss`처럼 캠페인을 잠가야 하는 그 밖의 명령은 엔진이 일하는 동안 종료 코드 5로 거절한다.
+- **`resume`과 `backlog release`는 3초까지 기다린다.** 상주하는 엔진(`treadmill run`)은 쉬는 캠페인도 주기마다 들여다보고, 그때마다 잠금을 잠깐 잡는다. 그 순간에 마주친 것은 일하는 엔진을 만난 것이 아니므로 기다렸다가 한다. 엔진이 정말 일하는 중이면 3초 뒤에 종료 코드 5다.
 
 ### watchdog
 
@@ -1057,7 +1130,7 @@ TREADMILL_WEBHOOK_URL=https://hooks.example.com/services/…
 | `deadman` | 감시가 알릴 것을 찾았다 | `watchdog --notify` |
 | `recovered` | 알렸던 문제가 사라졌다 | `watchdog --notify` |
 
-- **본문.** JSON 하나다. `text`가 있어서 Slack 같은 서비스의 수신 웹훅에 그대로 쓸 수 있다.
+- **본문.** JSON 하나다. `text`가 있어서 Slack 같은 서비스의 수신 웹훅에 그대로 쓸 수 있다. `at`은 그 일이 원장에 기록된 시각이다. 보낸 시각이 아니다.
 
 ```json
 {
@@ -1095,8 +1168,13 @@ OnFailure=my-alert@%i.service
 ```
 systemctl list-timers 'treadmill*'              # 다음에 깨어날 시각
 journalctl -u treadmill@demo.service -f         # 틱의 출력
+journalctl -u 'treadmill*' -p warning           # 경고와 실패만
 treadmill status --campaign demo                # 지금 무엇을 하나
+treadmill history --campaign demo               # 이터레이션마다 한 줄
+treadmill report --campaign demo --since 24h    # 하루의 합계
 ```
+
+- **저널의 수준.** 표준 오류가 systemd 저널로 가는 스트림이면(systemd가 `JOURNAL_STREAM`으로 알려 준다) 엔진이 줄마다 수준을 붙인다. 경고는 `warning`, 명령이나 틱의 실패는 `err`, 나머지는 `info`다. 그래서 `journalctl -p warning`이 사람이 볼 것만 고른다. 터미널, 파이프, 파일로 갈 때는 아무것도 붙이지 않는다.
 
 - 틱의 종료 코드 1(나중에 다시 함)과 4(정지)는 유닛의 실패로 치지 않게 해 두었다(`SuccessExitStatus=1 4`). `systemctl --failed`에 `treadmill@demo.service`가 보이면 설정을 읽지 못했거나 원장에 문제가 있는 것이다.
 - 틱 하나는 일이 있는 동안 계속 돈다. 타이머는 그동안 새 틱을 띄우지 않는다. 띄워도 뒤의 틱은 바로 끝난다.

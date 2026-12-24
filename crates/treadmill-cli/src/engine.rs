@@ -533,7 +533,7 @@ pub(crate) fn tick(
 /// warning and nothing more: the record is in the ledger, `status` shows
 /// it, and a halted campaign is what the watchdog reports for as long as
 /// it lasts.
-fn send_alerts(layout: &Layout, campaign: &mut Campaign, now: Timestamp, io: &mut Io<'_>) {
+fn send_alerts(layout: &Layout, campaign: &mut Campaign, io: &mut Io<'_>) {
     let alerts = campaign.take_alerts();
     if alerts.is_empty() {
         return;
@@ -550,8 +550,10 @@ fn send_alerts(layout: &Layout, campaign: &mut Campaign, now: Timestamp, io: &mu
         .campaign
         .as_ref()
         .map_or_else(|| "?".to_owned(), |info| info.name.clone());
-    for alert in &alerts {
-        if let Err(why) = webhook.send(&name, now, alert) {
+    // Each alert is dated as its record is: a tick can run for hours, and
+    // what it sends at its end did not happen when it began.
+    for (at, alert) in &alerts {
+        if let Err(why) = webhook.send(&name, *at, alert) {
             io.note(format_args!("warning: {why}"));
         }
     }
@@ -672,7 +674,7 @@ pub(crate) fn tick_under(
     };
     // What the tick handed over to a person is told whether or not the
     // tick itself ended well: the records are made.
-    send_alerts(layout, &mut campaign, now, io);
+    send_alerts(layout, &mut campaign, io);
     let report = result.map_err(from_engine)?;
     show_tick(&report, campaign.state(), args.json, io)?;
     // Said on standard error either way: a timer's log keeps it.

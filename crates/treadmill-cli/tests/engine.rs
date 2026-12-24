@@ -2154,7 +2154,13 @@ fn a_change_left_to_a_person_is_told_to_the_webhook_and_its_address_is_shown_now
         "[treadmill demo] Iteration 1 is left to a person: its change waits to be merged or \
          turned down."
     );
-    assert!(alert["at"].is_string(), "{alert}");
+    // It is dated as the record is, not as the tick that sent it.
+    let finished = bench
+        .records()
+        .into_iter()
+        .find(|record| record["kind"] == "iteration.finished")
+        .unwrap();
+    assert_eq!(alert["at"], finished["ts"], "{alert}");
 
     // A tick that records nothing of the kind sends nothing.
     bench.run_with(&inbox.env(), &["tick"]);
@@ -3967,4 +3973,209 @@ fn what_a_lost_engine_left_at_the_remote_is_cleared_away_by_the_one_that_takes_o
     }
     assert_eq!(records_on(&bench, MIRROR), bench.records());
     bench.ok(&["ledger", "verify"]);
+}
+
+#[test]
+fn the_history_and_the_report_say_what_the_journal_says() {
+    let bench = Bench::new(&Cast::all("good"));
+    assert_eq!(
+        bench.ok(&["history"]).stdout,
+        "no iteration has started yet\n"
+    );
+    bench.ok(&["tick", "--max-iterations", "3"]);
+    let records = bench.records().len();
+
+    // One line for each iteration, the oldest first.
+    let history = bench.ok(&["history"]).stdout;
+    let lines: Vec<&str> = history.lines().collect();
+    assert_eq!(lines[0], "3 iterations, times in UTC", "{history}");
+    for (iter, line) in (1..=3).zip(lines[1..].iter().filter(|line| !line.contains("spent"))) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(words[0], iter.to_string(), "{history}");
+        assert_eq!(words[4], "merged", "{history}");
+    }
+    let step = bench.step(2, "plan.accept");
+    let title = step["title"].as_str().unwrap();
+    assert!(history.contains(title), "{history}");
+
+    let last = bench.ok(&["history", "--last", "1"]).stdout;
+    assert!(
+        last.starts_with("the last 1 of 3 iterations (--last 0 shows all), times in UTC\n    3  "),
+        "{last}"
+    );
+    assert_eq!(
+        last.lines().filter(|line| line.contains("merged")).count(),
+        1
+    );
+
+    let rows: Value = serde_json::from_str(&bench.ok(&["history", "--json"]).stdout).unwrap();
+    assert_eq!(rows["campaign"], "demo");
+    assert_eq!(rows["iterations"], 3);
+    let rows = rows["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, iter) in rows.iter().zip(1..) {
+        assert_eq!(row["iter"], iter);
+        assert_eq!(row["outcome"], "merged");
+        assert_eq!(row["change"], "merged");
+        assert_eq!(row["change_url"], bench.step(iter, "build.change")["url"]);
+        let phases: Vec<&str> = row["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| {
+                assert_eq!(run["passed"], true, "{run}");
+                run["phase"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(phases, ["plan", "build", "experiment", "feedback"]);
+        // The stand-in agents ran, and that is charged to the iteration.
+        assert!(row["spent"]["agent_runs"].as_u64().unwrap() >= 2, "{row}");
+    }
+
+    let one = bench.ok(&["history", "--iter", "2"]).stdout;
+    assert!(one.starts_with("iteration 2: merged\n"), "{one}");
+    assert!(one.contains("  change:   merged\n"), "{one}");
+    assert!(one.contains("    build      attempt 1"), "{one}");
+    let none = bench.run(&["history", "--iter", "9"]);
+    assert_eq!(none.code, NOT_ALLOWED);
+    assert!(
+        none.stderr
+            .contains("the journal has no iteration 9; it has 3 iterations"),
+        "{}",
+        none.stderr
+    );
+
+    // The report agrees with the totals the engine keeps.
+    let report: Value = serde_json::from_str(&bench.ok(&["report", "--json"]).stdout).unwrap();
+    assert_eq!(report["finished"], 3);
+    assert_eq!(report["open"], 0);
+    assert_eq!(report["outcomes"], serde_json::json!({"merged": 3}));
+    assert_eq!(report["failures"], serde_json::json!([]));
+    assert_eq!(report["halts"], 0);
+    assert_eq!(report["iteration_took"]["count"], 3);
+    assert_eq!(report["phase_took"]["build"]["count"], 3);
+    let total = &bench.status()["state"]["budget"]["total"];
+    for dimension in [
+        "wall_clock_ms",
+        "tokens_in",
+        "tokens_out",
+        "cost_micros",
+        "agent_runs",
+    ] {
+        assert_eq!(report["spent"][dimension], total[dimension], "{dimension}");
+    }
+    let text = bench.ok(&["report", "--since", "1h"]).stdout;
+    assert!(text.starts_with("campaign demo, "), "{text}");
+    assert!(
+        text.contains("finished: 3 iterations\n  merged         3  100%\n"),
+        "{text}"
+    );
+    assert!(text.contains("\nspent: "), "{text}");
+    assert!(text.contains("  for each merged change: "), "{text}");
+    assert!(
+        text.contains("\nhow long an iteration took, start to finish: median "),
+        "{text}"
+    );
+
+    let wrong = bench.run(&["report", "--since", "soon"]);
+    assert_eq!(wrong.code, USAGE);
+    assert!(wrong.stderr.contains("--since: "), "{}", wrong.stderr);
+
+    // Neither command writes anything.
+    assert_eq!(bench.records().len(), records);
+}
+
+#[test]
+fn the_history_says_why_an_iteration_failed_and_the_report_counts_it() {
+    let bench = Bench::new(&Cast::all("noop"));
+    assert_eq!(bench.run(&["tick"]).code, HALTED);
+
+    let history = bench.ok(&["history"]).stdout;
+    assert_eq!(
+        history
+            .lines()
+            .filter(|line| line.contains("abandoned  (nothing was planned)"))
+            .count(),
+        3,
+        "{history}"
+    );
+    assert_eq!(
+        history
+            .lines()
+            .filter(|line| line.contains("plan failed, invalid_output: "))
+            .count(),
+        3,
+        "{history}"
+    );
+
+    let report: Value = serde_json::from_str(&bench.ok(&["report", "--json"]).stdout).unwrap();
+    assert_eq!(report["outcomes"], serde_json::json!({"abandoned": 3}));
+    assert_eq!(
+        report["failures"],
+        serde_json::json!([["plan", "invalid_output", 3]])
+    );
+    assert_eq!(report["halts"], 1);
+    let text = bench.ok(&["report"]).stdout;
+    assert!(
+        text.contains(
+            "why the ones that were not merged failed:\n  plan       invalid_output         3\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("the engine halted the campaign 1 time; the last time: "),
+        "{text}"
+    );
+}
+
+#[test]
+fn standard_error_carries_levels_only_when_it_is_the_journal_s_stream() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let bench = Bench::new(&Cast::builder("cheater"));
+    let inbox = Inbox::open();
+    inbox.answer_with(500);
+    let log = bench.path("stderr.log");
+    let run = |stream: Option<String>, args: &[&str]| {
+        let file = fs::File::create(&log).unwrap();
+        let mut command = bench.command(args);
+        command.envs(inbox.env()).stderr(file);
+        if let Some(stream) = stream {
+            command.env("JOURNAL_STREAM", stream);
+        }
+        command.output().unwrap();
+        fs::read_to_string(&log).unwrap()
+    };
+    let journal = || {
+        let meta = fs::metadata(&log).unwrap();
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    };
+    fs::write(&log, "").unwrap();
+
+    // A warning and the failure of a command, each with its level.
+    let said = run(journal(), &["tick", "--max-iterations", "1"]);
+    assert!(
+        said.lines()
+            .any(|line| line.starts_with("<4>treadmill: warning: the webhook answered 500")),
+        "{said}"
+    );
+    assert!(
+        said.lines()
+            .all(|line| line.starts_with("<4>") || line.starts_with("<6>")),
+        "{said}"
+    );
+    let said = run(journal(), &["history", "--iter", "9"]);
+    assert_eq!(
+        said,
+        "<3>treadmill: the journal has no iteration 9; it has 1 iteration\n"
+    );
+
+    // Somebody else's stream, or none: the lines as they are.
+    for stream in [Some("1:1".to_owned()), None] {
+        let said = run(stream, &["history", "--iter", "9"]);
+        assert_eq!(
+            said,
+            "treadmill: the journal has no iteration 9; it has 1 iteration\n"
+        );
+    }
 }

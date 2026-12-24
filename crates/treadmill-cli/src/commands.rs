@@ -1,6 +1,7 @@
 //! What each command does.
 
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
@@ -22,6 +23,7 @@ use crate::cli::{
 use crate::engine;
 use crate::error::CliError;
 use crate::heartbeat::{self, Beat};
+use crate::journal::Level;
 use crate::paths::{Env, resolve_state_dir, validate_campaign_name};
 
 /// Longest accepted mission, in bytes. A mission is a sentence or a
@@ -32,6 +34,9 @@ const MAX_MISSION_BYTES: usize = 16 * 1024;
 pub(crate) struct Io<'a> {
     pub(crate) out: &'a mut dyn Write,
     pub(crate) err: &'a mut dyn Write,
+    /// True when standard error is the system journal's stream, and each
+    /// message on it starts with its level.
+    pub(crate) leveled: bool,
 }
 
 impl Io<'_> {
@@ -41,7 +46,9 @@ impl Io<'_> {
 
     pub(crate) fn note(&mut self, text: std::fmt::Arguments<'_>) {
         // A failure to print a notice must not fail the command.
-        let _ = writeln!(self.err, "treadmill: {text}");
+        let text = text.to_string();
+        let level = Level::of_notice(&text).prefix(self.leveled);
+        let _ = writeln!(self.err, "{level}treadmill: {text}");
     }
 
     pub(crate) fn json(&mut self, value: &impl Serialize) -> Result<(), CliError> {
@@ -90,6 +97,12 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
             notify,
             json,
         } => crate::watchdog::watchdog(&layout()?, no_progress, max_wait, *json, *notify, now, io),
+        Command::History { last, iter, json } => {
+            crate::history::history(&layout()?, campaign, *last, *iter, *json, io)
+        }
+        Command::Report { since, json } => {
+            crate::history::report(&layout()?, campaign, since.as_deref(), *json, now, io)
+        }
         Command::Backlog {
             command: BacklogCommand::Release { item },
         } => release(&layout()?, campaign, item, now, io),
@@ -131,6 +144,37 @@ pub(crate) fn check_name(state: &CampaignState, expected: Option<&str>) -> Resul
             info.name
         ))),
         _ => Ok(()),
+    }
+}
+
+/// How long a command that needs the campaign for a moment waits for an
+/// engine to let go of it.
+///
+/// An engine that stays (`treadmill run`) looks at a campaign that is
+/// held at every poll, and holds the lock for an instant each time. A
+/// command that meets it there has not met an engine at work, and waits
+/// it out. An engine at work holds the lock for as long as its step
+/// takes; the command then ends as busy, a little later than at once.
+const BUSY_PATIENCE: Duration = Duration::from_secs(3);
+
+/// How often the lock is tried again within [`BUSY_PATIENCE`].
+const BUSY_RETRY: Duration = Duration::from_millis(50);
+
+/// [`open_existing`], waiting out an engine that only looks in.
+fn open_patiently(
+    layout: &Layout,
+    expected: Option<&str>,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<Campaign, CliError> {
+    let started = Instant::now();
+    loop {
+        match open_existing(layout, expected, now, io) {
+            Err(CliError::Busy { .. }) if started.elapsed() < BUSY_PATIENCE => {
+                std::thread::sleep(BUSY_RETRY);
+            }
+            other => return other,
+        }
     }
 }
 
@@ -280,7 +324,7 @@ fn release(
     now: Timestamp,
     io: &mut Io<'_>,
 ) -> Result<(), CliError> {
-    let mut campaign = open_existing(layout, expected, now, io)?;
+    let mut campaign = open_patiently(layout, expected, now, io)?;
     let failures = campaign.state().work.failures_of(item);
     if failures == 0 {
         return io.say(format_args!(
@@ -316,6 +360,9 @@ fn resume(
                  `treadmill status` says so"
             ));
         }
+        // Nothing was waiting, so the campaign may be held already and
+        // the engine only looking in.
+        Err(CliError::Busy { .. }) => open_patiently(layout, expected, now, io)?,
         other => other?,
     };
     // Resuming is the operator's last word: a request to pause that no
