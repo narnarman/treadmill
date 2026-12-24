@@ -216,6 +216,51 @@ fn a_campaign_is_created_paused_resumed_and_verified() {
     let snapshot: Value = serde_json::from_slice(&fs::read(sandbox.snapshot()).unwrap()).unwrap();
     assert_eq!(snapshot["ledger"], verify["head"]);
     assert_eq!(snapshot["state"]["status"]["state"], "active");
+
+    // The state it keeps is what an engine goes on from, and `verify`
+    // holds it against the journal.
+    assert_eq!(verify["kept_state"], "agrees");
+    assert_eq!(snapshot["resume"]["state_version"], 1);
+
+    // A kept state that says something else, sealed as the engine seals
+    // it: only reading the journal can tell.
+    let mut state: treadmill_core::CampaignState =
+        serde_json::from_value(snapshot["state"].clone()).unwrap();
+    state.totals.merged = 7;
+    let mut sealed = format!(
+        "{} {}\n",
+        snapshot["ledger"]["seq"],
+        snapshot["ledger"]["hash"].as_str().unwrap()
+    )
+    .into_bytes();
+    serde_json::to_writer(&mut sealed, &state).unwrap();
+    let mut forged = snapshot.clone();
+    forged["state"] = serde_json::to_value(&state).unwrap();
+    forged["resume"]["seal"] = treadmill_ledger::ChainHash::of(&sealed).to_string().into();
+    fs::write(sandbox.snapshot(), serde_json::to_vec(&forged).unwrap()).unwrap();
+    assert_eq!(sandbox.status_json()["state"]["totals"]["merged"], 0);
+    let verify = sandbox.run(&["ledger", "verify"]);
+    assert_eq!(verify.code, LEDGER, "{}", verify.stdout);
+    assert!(
+        verify.stderr.contains(
+            "the state it keeps for record 3 is not what the journal's records amount to"
+        ),
+        "{}",
+        verify.stderr
+    );
+
+    // The same file with the seal it had is not gone on from at all, and
+    // the next command that writes replaces it.
+    forged["resume"]["seal"] = snapshot["resume"]["seal"].clone();
+    fs::write(sandbox.snapshot(), serde_json::to_vec(&forged).unwrap()).unwrap();
+    let verify: Value =
+        serde_json::from_str(&sandbox.ok(&["ledger", "verify", "--json"]).stdout).unwrap();
+    assert_eq!(verify["kept_state"], "none");
+    sandbox.ok(&["pause"]);
+    let verify: Value =
+        serde_json::from_str(&sandbox.ok(&["ledger", "verify", "--json"]).stdout).unwrap();
+    assert_eq!(verify["kept_state"], "agrees");
+    assert_eq!(sandbox.status_json()["state"]["totals"]["merged"], 0);
 }
 
 #[test]

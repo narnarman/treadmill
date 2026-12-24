@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::budget::{BudgetState, Scope, Usage};
@@ -21,8 +21,19 @@ use crate::time::Timestamp;
 /// Longest accepted step key, in bytes.
 pub const MAX_STEP_KEY_LEN: usize = 128;
 
+/// The version of what a serialised [`CampaignState`] means.
+///
+/// A state that was written down can be read back and continued from, in
+/// place of replaying the records it was folded from. That is only right
+/// while [`CampaignState::apply`] would still fold those records into the
+/// same state. **Raise this number with every change to `apply` or to the
+/// state's fields that makes it fold old records differently**, so that
+/// states written before the change are replayed and not trusted.
+pub const STATE_VERSION: u32 = 1;
+
 /// Everything the engine knows about a campaign.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CampaignState {
     /// Set by the first event; `None` for an empty ledger.
     pub campaign: Option<CampaignInfo>,
@@ -45,11 +56,11 @@ pub struct CampaignState {
     /// this is set no iteration starts: the campaign pauses, and an
     /// operator who resumes it says by that that the base branch has been
     /// looked after.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken_base: Option<u64>,
     /// What the finished iterations say about the backlog: which items
     /// keep failing, and what kind of work was merged lately.
-    #[serde(skip_serializing_if = "WorkHistory::is_empty")]
+    #[serde(default, skip_serializing_if = "WorkHistory::is_empty")]
     pub work: WorkHistory,
     /// Time of the last applied event.
     pub last_event_at: Option<Timestamp>,
@@ -65,7 +76,8 @@ pub const PLAN_ACCEPT_STEP: &str = "plan.accept";
 /// Both parts are counted from the ledger and from nothing else. A failed
 /// iteration closes its change, so nothing it could write into the
 /// repository would ever reach the base branch.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkHistory {
     /// For each backlog item, how many iterations that had it in their
     /// accepted plan failed since the item was last merged or released.
@@ -73,11 +85,11 @@ pub struct WorkHistory {
     ///
     /// Only failures that say something about the item count: see
     /// [`CampaignState::apply`] on `iteration.finished`.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub item_failures: BTreeMap<String, u32>,
     /// The kind of work of the last merged iteration, and how many merged
     /// iterations in a row had it.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind_streak: Option<KindStreak>,
 }
 
@@ -96,7 +108,8 @@ impl WorkHistory {
 }
 
 /// Merged iterations in a row whose work was of one kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KindStreak {
     /// The kind.
     pub kind: WorkKind,
@@ -105,7 +118,8 @@ pub struct KindStreak {
 }
 
 /// Identity of a campaign.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CampaignInfo {
     /// Campaign name.
     pub name: String,
@@ -114,12 +128,13 @@ pub struct CampaignInfo {
     /// When the campaign was created.
     pub created_at: Timestamp,
     /// The repository the campaign works on, once it was attached to one.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
 }
 
 /// The repository a campaign works on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Source {
     /// Where the repository is: a URL or an absolute path.
     pub repo: String,
@@ -128,7 +143,7 @@ pub struct Source {
 }
 
 /// Whether the campaign may start new work.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CampaignStatus {
     /// New phases and iterations may start.
@@ -163,7 +178,8 @@ impl CampaignStatus {
 }
 
 /// A recorded wait.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Wait {
     /// When the wait ends by itself; `None` waits for an external condition.
     pub until: Option<Timestamp>,
@@ -174,7 +190,8 @@ pub struct Wait {
 }
 
 /// Circuit breaker bookkeeping.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Breaker {
     /// Iterations in a row that ended as rejected or abandoned.
     pub consecutive_failures: u32,
@@ -188,7 +205,8 @@ pub struct Breaker {
 }
 
 /// Counts of finished iterations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Totals {
     /// All finished iterations.
     pub iterations: u64,
@@ -207,7 +225,8 @@ pub struct Totals {
 }
 
 /// An iteration that has started and not yet finished.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IterationState {
     /// Iteration number.
     pub iter: u64,
@@ -220,7 +239,7 @@ pub struct IterationState {
     /// How often each step has failed since it last succeeded, by key. This
     /// is what bounds the retries of a step that keeps failing for a reason
     /// outside the work.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub step_failures: BTreeMap<String, u32>,
     /// What happened to the change, once feedback has decided.
     pub disposition: Option<Disposition>,
@@ -359,7 +378,7 @@ impl IterationState {
 }
 
 /// State of one phase of the open iteration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PhaseState {
     /// Not started.
@@ -373,7 +392,7 @@ pub enum PhaseState {
         started_at: Timestamp,
         /// Why the engine let go of the phase on purpose, when it did. A
         /// suspended phase is taken up again as the same attempt.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         suspended: Option<String>,
     },
     /// Finished, passed or failed.
@@ -429,7 +448,7 @@ impl PhaseState {
 }
 
 /// State of one side-effect step.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum StepState {
     /// The engine announced the step; its effect may or may not be in place.

@@ -199,11 +199,54 @@ fn scan_segments(
     anchor: Option<Head>,
     mut visit: impl FnMut(&Record) -> Result<(), BoxError>,
 ) -> Result<ScanReport, Error> {
-    let mut head: Option<Head> = None;
-    let mut records = 0_u64;
-    let mut torn_tail = None;
+    scan_from(segments, 0, anchor, |record| visit(record))
+}
 
-    for (index, (first_seq, path)) in segments.iter().enumerate() {
+/// Reads the journal from the segment that holds `anchor` and calls
+/// `visit` for the records after it. The segments before that one are not
+/// read: the caller vouches for the journal up to the anchor.
+///
+/// When no segment can hold the anchor, the whole journal is read, which
+/// ends in the error that says what is missing.
+fn scan_after(
+    segments: &[(u64, PathBuf)],
+    anchor: Head,
+    mut visit: impl FnMut(&Record) -> Result<(), BoxError>,
+) -> Result<ScanReport, Error> {
+    let start = segments
+        .iter()
+        .rposition(|(first_seq, _)| *first_seq <= anchor.seq)
+        .unwrap_or(0);
+    scan_from(segments, start, Some(anchor), |record| {
+        if record.seq > anchor.seq {
+            visit(record)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Reads the segments from `segments[start]` on. With `start` zero this
+/// is the whole journal and the first record must be the first of the
+/// chain. Otherwise the first record read must be the one its segment is
+/// named for, and what it links to is not checked: the record before it
+/// is in a segment that is not read.
+fn scan_from(
+    segments: &[(u64, PathBuf)],
+    start: usize,
+    anchor: Option<Head>,
+    mut visit: impl FnMut(&Record) -> Result<(), BoxError>,
+) -> Result<ScanReport, Error> {
+    let mut head: Option<Head> = None;
+    let mut torn_tail = None;
+    // What the first record read must be, and whether it has a record
+    // before it that this scan does not see.
+    let (first_expected, mut unseen_before) = match segments.get(start) {
+        Some((first_seq, _)) if start > 0 => (*first_seq, true),
+        _ => (1, false),
+    };
+
+    for (index, (first_seq, path)) in segments.iter().enumerate().skip(start) {
         let is_last = index + 1 == segments.len();
         let corrupt = |offset: usize, reason: String| Error::Corrupt {
             path: path.clone(),
@@ -211,7 +254,7 @@ fn scan_segments(
             reason,
         };
 
-        let expected_seq = head.map_or(1, |head| head.seq + 1);
+        let expected_seq = head.map_or(first_expected, |head| head.seq + 1);
         if *first_seq != expected_seq {
             return Err(corrupt(
                 0,
@@ -264,8 +307,13 @@ fn scan_segments(
                 }
                 Err(error) => return Err(corrupt(pos, error.to_string())),
             };
-            let expected_seq = head.map_or(1, |head| head.seq + 1);
-            let expected_prev = head.map_or(ChainHash::GENESIS, |head| head.hash);
+            let expected_seq = head.map_or(first_expected, |head| head.seq + 1);
+            let expected_prev = match head {
+                Some(head) => Some(head.hash),
+                None if unseen_before => None,
+                None => Some(ChainHash::GENESIS),
+            };
+            unseen_before = false;
             if record.seq != expected_seq {
                 return Err(corrupt(
                     pos,
@@ -275,7 +323,7 @@ fn scan_segments(
                     ),
                 ));
             }
-            if record.prev != expected_prev {
+            if expected_prev.is_some_and(|expected| record.prev != expected) {
                 return Err(corrupt(
                     pos,
                     format!(
@@ -298,13 +346,14 @@ fn scan_segments(
                 seq: record.seq,
                 hash: record.hash,
             });
-            records += 1;
             pos += line_len + 1;
         }
     }
 
     if let Some(anchor) = anchor {
-        let found = head.map_or(0, |head| head.seq);
+        // With nothing read, the journal ends before the first record
+        // this scan looked for.
+        let found = head.map_or(first_expected - 1, |head| head.seq);
         if found < anchor.seq {
             return Err(Error::Regressed {
                 known: anchor.seq,
@@ -314,7 +363,8 @@ fn scan_segments(
     }
 
     Ok(ScanReport {
-        records,
+        // Sequence numbers start at one and have no gaps.
+        records: head.map_or(0, |head| head.seq),
         head,
         segments: segments.len(),
         torn_tail,
@@ -522,7 +572,7 @@ impl Journal {
         options: Options,
         visit: impl FnMut(&Record) -> Result<(), BoxError>,
     ) -> Result<(Self, OpenReport), Error> {
-        Self::open_inner(dir, options, None, visit)
+        Self::open_inner(dir, options, None, false, visit)
     }
 
     /// Like [`open`](Self::open), and also checks that the journal still
@@ -546,18 +596,45 @@ impl Journal {
         anchor: Head,
         visit: impl FnMut(&Record) -> Result<(), BoxError>,
     ) -> Result<(Self, OpenReport), Error> {
-        Self::open_inner(dir, options, Some(anchor), visit)
+        Self::open_inner(dir, options, Some(anchor), false, visit)
+    }
+
+    /// Like [`open_anchored`](Self::open_anchored), for a caller that
+    /// already knows the journal up to `anchor`: it has kept what the
+    /// records up to there amount to, and wants only those after it.
+    ///
+    /// Only the segment that holds the anchor and the segments after it
+    /// are read and verified, and `visit` is called for the records after
+    /// the anchor. That the anchor is where it was, with the hash it had,
+    /// is checked as in `open_anchored`. Damage in an earlier segment is
+    /// not seen by this call; [`verify`] and [`open`](Self::open) see it.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`open_anchored`](Self::open_anchored), for what is
+    /// read.
+    pub fn open_after(
+        dir: &Path,
+        options: Options,
+        anchor: Head,
+        visit: impl FnMut(&Record) -> Result<(), BoxError>,
+    ) -> Result<(Self, OpenReport), Error> {
+        Self::open_inner(dir, options, Some(anchor), true, visit)
     }
 
     fn open_inner(
         dir: &Path,
         options: Options,
         anchor: Option<Head>,
+        after_anchor: bool,
         visit: impl FnMut(&Record) -> Result<(), BoxError>,
     ) -> Result<(Self, OpenReport), Error> {
         fs::create_dir_all(dir).map_err(Error::io(format!("cannot create {}", dir.display())))?;
         let segments = list_segments(dir)?;
-        let scanned = scan_segments(&segments, anchor, visit)?;
+        let scanned = match anchor {
+            Some(anchor) if after_anchor => scan_after(&segments, anchor, visit)?,
+            _ => scan_segments(&segments, anchor, visit)?,
+        };
 
         let repaired = match &scanned.torn_tail {
             Some(tail) => Some(repair(dir, tail, scanned.head, options.durability)?),
@@ -1425,5 +1502,173 @@ mod tests {
         });
         assert!(matches!(result, Err(Error::Diverged { seq: 2 })));
         assert_eq!(visited, 1, "the visitor must not see the foreign record");
+    }
+
+    const SMALL: Options = Options {
+        segment_max_bytes: 400,
+        durability: Durability::NoSync,
+    };
+
+    /// Twenty records in several segments.
+    fn several_segments(dir: &Path) -> Vec<Record> {
+        let (mut journal, _, _) = collect(dir, SMALL);
+        let written = fill(&mut journal, 20);
+        assert!(list_segments(dir).unwrap().len() > 3);
+        written
+    }
+
+    fn head_of(record: &Record) -> Head {
+        Head {
+            seq: record.seq,
+            hash: record.hash,
+        }
+    }
+
+    #[test]
+    fn opening_after_an_anchor_visits_what_follows_it_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = several_segments(dir.path());
+
+        for anchor in &written {
+            let mut seen = Vec::new();
+            let (journal, report) =
+                Journal::open_after(dir.path(), SMALL, head_of(anchor), |record| {
+                    seen.push(record.clone());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, written[anchor.seq as usize..], "after {}", anchor.seq);
+            assert_eq!(journal.head(), Some(head_of(&written[19])));
+            assert_eq!(report.head, journal.head());
+            assert_eq!(report.records, 20);
+            assert_eq!(report.repaired, None);
+        }
+
+        // What is appended after such an opening continues the chain.
+        let (mut journal, _) =
+            Journal::open_after(dir.path(), SMALL, head_of(&written[19]), |_| Ok(())).unwrap();
+        let more = fill(&mut journal, 5);
+        drop(journal);
+        assert_eq!(more[0].seq, 21);
+        assert_eq!(more[0].prev, written[19].hash);
+        assert_eq!(verify(dir.path()).unwrap().records, 25);
+    }
+
+    #[test]
+    fn opening_after_an_anchor_reads_only_from_the_anchor_s_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = several_segments(dir.path());
+        let segments = list_segments(dir.path()).unwrap();
+
+        // Damage in the first segment: the whole journal no longer
+        // verifies, and an opening after a later anchor does not look
+        // there.
+        let (_, first) = &segments[0];
+        let mut bytes = fs::read(first).unwrap();
+        bytes[80] ^= 1;
+        fs::write(first, &bytes).unwrap();
+        assert!(matches!(verify(dir.path()), Err(Error::Corrupt { .. })));
+        assert!(Journal::open(dir.path(), SMALL, |_| Ok(())).is_err());
+
+        let in_first = head_of(&written[0]);
+        assert!(matches!(
+            Journal::open_after(dir.path(), SMALL, in_first, |_| Ok(())),
+            Err(Error::Corrupt { .. })
+        ));
+        let (last_first_seq, _) = segments[segments.len() - 1];
+        let in_last = head_of(&written[last_first_seq as usize - 1]);
+        let mut seen = 0;
+        Journal::open_after(dir.path(), SMALL, in_last, |_| {
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, 20 - last_first_seq);
+
+        // Damage after the anchor is seen wherever the anchor is.
+        let (_, last) = &segments[segments.len() - 1];
+        let mut bytes = fs::read(last).unwrap();
+        bytes[80] ^= 1;
+        fs::write(last, &bytes).unwrap();
+        let in_second = head_of(&written[segments[1].0 as usize - 1]);
+        assert!(matches!(
+            Journal::open_after(dir.path(), SMALL, in_second, |_| Ok(())),
+            Err(Error::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn opening_after_an_anchor_still_finds_it_gone_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = several_segments(dir.path());
+        let segments = list_segments(dir.path()).unwrap();
+        let anchor = head_of(&written[19]);
+
+        // Another record where the anchor was.
+        let other = Head {
+            seq: 20,
+            hash: written[18].hash,
+        };
+        assert!(matches!(
+            Journal::open_after(dir.path(), SMALL, other, |_| Ok(())),
+            Err(Error::Diverged { seq: 20 })
+        ));
+
+        // The last record's newline is gone: not a torn tail to cut off,
+        // but the loss of a record that was acknowledged.
+        let (_, last) = &segments[segments.len() - 1];
+        let bytes = fs::read(last).unwrap();
+        fs::write(last, &bytes[..bytes.len() - 1]).unwrap();
+        let before = dir_snapshot(dir.path());
+        assert!(matches!(
+            Journal::open_after(dir.path(), SMALL, anchor, |_| Ok(())),
+            Err(Error::Regressed {
+                known: 20,
+                found: 19
+            })
+        ));
+        assert_eq!(dir_snapshot(dir.path()), before);
+
+        // The anchor's segment is gone: the one before it ends too early.
+        fs::remove_file(last).unwrap();
+        assert!(matches!(
+            Journal::open_after(dir.path(), SMALL, anchor, |_| Ok(())),
+            Err(Error::Regressed { known: 20, .. })
+        ));
+
+        // Everything is gone.
+        for (_, path) in &segments[..segments.len() - 1] {
+            fs::remove_file(path).unwrap();
+        }
+        assert!(matches!(
+            Journal::open_after(dir.path(), SMALL, anchor, |_| Ok(())),
+            Err(Error::Regressed {
+                known: 20,
+                found: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn opening_after_an_anchor_cuts_off_a_torn_tail_and_visits_what_was_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = several_segments(dir.path());
+        let last = last_segment(dir.path());
+        let mut file = OpenOptions::new().append(true).open(&last).unwrap();
+        file.write_all(b"half a rec").unwrap();
+        drop(file);
+
+        let mut seen = Vec::new();
+        let (mut journal, report) =
+            Journal::open_after(dir.path(), SMALL, head_of(&written[17]), |record| {
+                seen.push(record.seq);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, [19, 20]);
+        assert_eq!(report.repaired.unwrap().dropped_bytes, 10);
+        assert_eq!(fill(&mut journal, 1)[0].seq, 21);
+        drop(journal);
+        assert_eq!(verify(dir.path()).unwrap().records, 21);
     }
 }

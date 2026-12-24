@@ -53,7 +53,9 @@ pub const MAX_SCOPE_PATHS: usize = 50;
 pub const MAX_ITEM_ID_LEN: usize = 63;
 
 /// The kind of work an item or a plan is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkKind {
     /// Something the product could not do before.

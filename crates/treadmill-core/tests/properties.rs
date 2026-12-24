@@ -30,6 +30,17 @@ fn created() -> CampaignState {
 
 /// Structural invariants that must hold after every accepted event.
 fn check_invariants(state: &CampaignState) -> Result<(), TestCaseError> {
+    // A state that is written down and read back is the same state: an
+    // engine may continue from the copy in place of replaying the journal.
+    let write = |state: &CampaignState| {
+        serde_json::to_string(state).map_err(|error| TestCaseError::fail(error.to_string()))
+    };
+    let written = write(state)?;
+    let read: CampaignState = serde_json::from_str(&written)
+        .map_err(|error| TestCaseError::fail(format!("{written} is not read back: {error}")))?;
+    prop_assert_eq!(&read, state);
+    prop_assert_eq!(write(&read)?, written);
+
     let totals = state.totals;
     prop_assert_eq!(
         totals.iterations,

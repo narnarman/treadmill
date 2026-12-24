@@ -15,7 +15,10 @@ use treadmill_engine::names;
 use treadmill_engine::ports::{StopAction, StopRequest};
 use treadmill_ledger::{Error as LedgerError, Head, RunLock, ScanReport, scan_anchored};
 
-use crate::campaign::{AnchorPolicy, Campaign, Layout, OpenNotes, read_anchor, replay_read_only};
+use crate::campaign::{
+    AnchorPolicy, Campaign, Layout, OpenNotes, read_anchor, read_snapshot, replay_into,
+    replay_read_only,
+};
 use crate::checks;
 use crate::cli::{
     BacklogCommand, Cli, Command, ConfigCommand, ExperimentCommand, GateCommand, LedgerCommand,
@@ -897,13 +900,47 @@ fn render_status(
 
 fn verify(layout: &Layout, as_json: bool, io: &mut Io<'_>) -> Result<(), CliError> {
     layout.require_existing()?;
-    let anchor = read_anchor(&layout.snapshot_path())?;
+    let (anchor, kept) = read_snapshot(&layout.snapshot_path())?;
     let ledger_dir = layout.ledger_dir();
-    let report = match anchor {
-        Some(anchor) => scan_anchored(&ledger_dir, anchor, |_| Ok(()))?,
-        None => treadmill_ledger::verify(&ledger_dir)?,
+    // The records are replayed as well, to hold what they amount to
+    // against the state the snapshot keeps. Whether they replay at all is
+    // not this command's question (`status` answers it): a record that
+    // does not only ends the comparison.
+    let mut state = CampaignState::new();
+    let mut replays = true;
+    let report = {
+        let mut replay = replay_into(&mut state);
+        let visit = |record: &treadmill_ledger::Record| {
+            if replays && replay(record).is_err() {
+                replays = false;
+            }
+            Ok(())
+        };
+        match anchor {
+            Some(anchor) => scan_anchored(&ledger_dir, anchor, visit)?,
+            None => treadmill_ledger::scan(&ledger_dir, visit)?,
+        }
     };
     let torn_tail_bytes = report.torn_tail.as_ref().map_or(0, |tail| tail.bytes);
+    // An engine goes on from the kept state in place of replaying. If the
+    // two differ, it has been working from something the journal does not
+    // say.
+    let kept_state = match &kept {
+        None => "none",
+        Some(_) if anchor != report.head => "behind",
+        Some(_) if !replays => "unchecked",
+        Some(kept) if kept.state == state => "agrees",
+        Some(_) => {
+            return Err(CliError::Snapshot {
+                path: layout.snapshot_path(),
+                reason: format!(
+                    "the state it keeps for record {} is not what the journal's records amount \
+                     to",
+                    report.head.map_or(0, |head| head.seq)
+                ),
+            });
+        }
+    };
 
     if as_json {
         return io.json(&json!({
@@ -913,6 +950,7 @@ fn verify(layout: &Layout, as_json: bool, io: &mut Io<'_>) -> Result<(), CliErro
             "head": report.head,
             "torn_tail_bytes": torn_tail_bytes,
             "anchored": anchor.is_some(),
+            "kept_state": kept_state,
         }));
     }
     io.say(format_args!(

@@ -108,8 +108,8 @@ pub use select::{
 };
 pub use state::{
     Breaker, CampaignInfo, CampaignState, CampaignStatus, IterationState, KindStreak,
-    MAX_STEP_KEY_LEN, PLAN_ACCEPT_STEP, PhaseState, Source, StepState, Totals, TransitionError,
-    Wait, WorkHistory,
+    MAX_STEP_KEY_LEN, PLAN_ACCEPT_STEP, PhaseState, STATE_VERSION, Source, StepState, Totals,
+    TransitionError, Wait, WorkHistory,
 };
 pub use time::{ParseTimestampError, Timestamp, TimestampRangeError};
 pub use verdict::{GateOutcome, GateStatus, Verdict, gate_verdict};
