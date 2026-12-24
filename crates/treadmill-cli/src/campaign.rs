@@ -7,23 +7,42 @@
 //!    it, nothing is written.
 //! 2. The event is appended to the journal and synced. From here on it has
 //!    happened.
-//! 3. The snapshot `state.json` is replaced. It is a derived file for humans
-//!    and tools, never the source of state. The one thing the engine reads
-//!    back from it is the journal head it names, as proof that this record
-//!    was acknowledged once (see [`Journal::open_anchored`]).
+//! 3. The snapshot `state.json` is replaced. It is a derived file, never
+//!    the source of state: whatever it says, the journal can say again.
+//!
+//! The engine reads two things back from the snapshot. One is the journal
+//! head it names, as proof that this record was acknowledged once (see
+//! [`Journal::open_anchored`]). The other is the state itself, to go on
+//! from in place of replaying every record: a campaign that has run for
+//! months has a journal that takes seconds to read, and the engine opens
+//! it at every tick. The kept state is used only when all of this holds:
+//!
+//! - it was written by a version whose state means the same
+//!   ([`STATE_VERSION`]);
+//! - its seal fits: the hash of the state and of the head it belongs to.
+//!   The seal is not a signature. It finds a file that was edited by hand
+//!   or damaged, not one that was forged;
+//! - the journal still has the head's record, with the hash it had;
+//! - the records after the head are accepted by the kept state;
+//! - the whole journal was read less than [`FULL_REPLAY_EVERY`] ago.
+//!
+//! Otherwise the journal is replayed from its first record, as it always
+//! can be, and the snapshot is written anew.
 //!
 //! A reader that wants a consistent view reads the snapshot first and the
 //! journal second: the journal is then at least as new as the snapshot.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use treadmill_core::{CampaignState, Event, Timestamp};
+use treadmill_core::{CampaignState, Event, STATE_VERSION, Timestamp};
 use treadmill_engine::ports::{Ledger, RecordError};
 use treadmill_failpoint::failpoint;
 use treadmill_ledger::{
-    BoxError, Head, Journal, Options, Record, Repair, RunLock, ScanReport, write_atomic,
+    BoxError, ChainHash, Error as LedgerError, Head, Journal, Options, Record, Repair, RunLock,
+    ScanReport, write_atomic,
 };
 
 use crate::alert::Alert;
@@ -77,25 +96,71 @@ impl Layout {
     }
 }
 
+/// How long an engine goes on from kept states before it reads the whole
+/// journal again. Damage in an old part of the journal is found by then
+/// at the latest; `treadmill ledger verify` finds it at once.
+pub(crate) const FULL_REPLAY_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What lets an engine go on from the snapshot's state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Resume {
+    /// [`STATE_VERSION`] of the engine that wrote the state.
+    state_version: u32,
+    /// See [`seal`].
+    seal: String,
+    /// When the whole journal was last read from its first record.
+    verified_at: Timestamp,
+}
+
 #[derive(Serialize)]
 struct SnapshotOut<'a> {
     format: u32,
     written_at: Timestamp,
     ledger: Option<Head>,
+    resume: Resume,
     state: &'a CampaignState,
 }
 
 #[derive(Deserialize)]
-struct SnapshotAnchor {
+struct SnapshotIn {
     format: u32,
     ledger: Option<Head>,
+    /// Missing in a snapshot of a version that did not go on from one.
+    #[serde(default)]
+    resume: Option<Resume>,
+    #[serde(default)]
+    state: serde_json::Value,
+}
+
+/// A state that was kept in the snapshot and may be gone on from.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Kept {
+    pub(crate) state: CampaignState,
+    verified_at: Timestamp,
+}
+
+/// The hash that ties a state to the journal head it was written for.
+fn seal(head: Option<Head>, state: &CampaignState) -> Result<String, serde_json::Error> {
+    let mut bytes = match head {
+        Some(head) => format!("{} {}\n", head.seq, head.hash).into_bytes(),
+        None => b"0\n".to_vec(),
+    };
+    serde_json::to_writer(&mut bytes, state)?;
+    Ok(ChainHash::of(&bytes).to_string())
 }
 
 /// Reads the journal head named by the snapshot, if there is a snapshot.
 pub(crate) fn read_anchor(path: &Path) -> Result<Option<Head>, CliError> {
+    Ok(read_snapshot(path)?.0)
+}
+
+/// Reads the snapshot: the journal head it names, and its state when that
+/// may be gone on from. A state that may not is no error: the journal is
+/// replayed in its place.
+pub(crate) fn read_snapshot(path: &Path) -> Result<(Option<Head>, Option<Kept>), CliError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
         Err(error) => {
             return Err(CliError::io(format!("cannot read {}", path.display()))(
                 error,
@@ -106,7 +171,7 @@ pub(crate) fn read_anchor(path: &Path) -> Result<Option<Head>, CliError> {
         path: path.to_owned(),
         reason,
     };
-    let snapshot: SnapshotAnchor =
+    let snapshot: SnapshotIn =
         serde_json::from_slice(&bytes).map_err(|error| damaged(error.to_string()))?;
     if snapshot.format != SNAPSHOT_FORMAT {
         return Err(damaged(format!(
@@ -114,7 +179,25 @@ pub(crate) fn read_anchor(path: &Path) -> Result<Option<Head>, CliError> {
             snapshot.format
         )));
     }
-    Ok(snapshot.ledger)
+    let kept = snapshot.resume.and_then(|resume| {
+        if resume.state_version != STATE_VERSION {
+            return None;
+        }
+        let state: CampaignState = serde_json::from_value(snapshot.state).ok()?;
+        (seal(snapshot.ledger, &state).ok()? == resume.seal).then_some(Kept {
+            state,
+            verified_at: resume.verified_at,
+        })
+    });
+    Ok((snapshot.ledger, kept))
+}
+
+/// True when the whole journal was read at `verified_at` and that is not
+/// long ago. A time in the future is not: the clock was set back, and how
+/// long ago it was is not known.
+fn read_recently(verified_at: Timestamp, now: Timestamp) -> bool {
+    let micros = i64::try_from(FULL_REPLAY_EVERY.as_micros()).unwrap_or(i64::MAX);
+    verified_at <= now && now.as_micros().saturating_sub(verified_at.as_micros()) < micros
 }
 
 /// Returns a replay visitor that folds records into `state`.
@@ -136,14 +219,7 @@ pub(crate) fn replay_into(
 pub(crate) fn replay_read_only(
     layout: &Layout,
     watch: Option<u64>,
-) -> Result<
-    (
-        CampaignState,
-        ScanReport,
-        Option<treadmill_ledger::ChainHash>,
-    ),
-    CliError,
-> {
+) -> Result<(CampaignState, ScanReport, Option<ChainHash>), CliError> {
     let mut state = CampaignState::new();
     let mut watched = None;
     let report = {
@@ -166,6 +242,9 @@ pub(crate) struct OpenNotes {
     /// A loss of acknowledged records was accepted: the missing record and
     /// the sequence number the journal ended at.
     pub(crate) rewound: Option<(Head, u64)>,
+    /// The record whose kept state the engine went on from. `None` when
+    /// the journal was replayed from its first record.
+    pub(crate) resumed_from: Option<u64>,
 }
 
 /// How strictly the snapshot's anchor is applied when opening.
@@ -186,6 +265,8 @@ pub(crate) struct Campaign {
     pulse: Option<Pulse>,
     /// What was recorded that a person should hear of, until it is taken.
     alerts: Vec<Alert>,
+    /// When the whole journal was last read from its first record.
+    verified_at: Timestamp,
     // Field order matters: the journal is closed before the lock is released.
     journal: Journal,
     _lock: RunLock,
@@ -216,12 +297,43 @@ impl Campaign {
                 holder: RunLock::holder_hint(layout.root()),
             })?;
 
-        let anchor = read_anchor(&layout.snapshot_path())?;
+        let (anchor, kept) = read_snapshot(&layout.snapshot_path())?;
         let ledger_dir = layout.ledger_dir();
         let mut state = CampaignState::new();
         let mut hash_at_anchor = None;
-        let (journal, report) = match (anchor, policy) {
-            (Some(anchor), AnchorPolicy::Enforce) => Journal::open_anchored(
+        let mut verified_at = now;
+        let mut notes = OpenNotes::default();
+
+        // Going on from the kept state, when there is one to go on from.
+        let mut opened = None;
+        if policy == AnchorPolicy::Enforce
+            && let Some(anchor) = anchor
+            && let Some(kept) = kept
+            && read_recently(kept.verified_at, now)
+        {
+            let mut from_kept = kept.state;
+            match Journal::open_after(
+                &ledger_dir,
+                Options::default(),
+                anchor,
+                replay_into(&mut from_kept),
+            ) {
+                Ok(found) => {
+                    state = from_kept;
+                    verified_at = kept.verified_at;
+                    notes.resumed_from = Some(anchor.seq);
+                    opened = Some(found);
+                }
+                // The kept state does not take what the journal says came
+                // after it, so it is not what the journal amounts to.
+                // Nothing was changed; the replay below says what is.
+                Err(LedgerError::Replay { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let (journal, report) = match (opened, anchor, policy) {
+            (Some(opened), _, _) => opened,
+            (None, Some(anchor), AnchorPolicy::Enforce) => Journal::open_anchored(
                 &ledger_dir,
                 Options::default(),
                 anchor,
@@ -243,10 +355,10 @@ impl Campaign {
             state,
             pulse: None,
             alerts: Vec::new(),
+            verified_at,
             journal,
             _lock: lock,
         };
-        let mut notes = OpenNotes::default();
         let mut recorded = false;
 
         if let Some(repair) = report.repaired {
@@ -276,8 +388,10 @@ impl Campaign {
             recorded = true;
         }
         // A crash between an append and its snapshot leaves the snapshot one
-        // step behind; a deleted snapshot is simply missing. Catch up.
-        if !recorded && campaign.journal.head() != anchor {
+        // step behind; a deleted snapshot is simply missing. Catch up. And
+        // after reading the whole journal, write down that it was read, and
+        // a state the next engine can go on from.
+        if !recorded && (campaign.journal.head() != anchor || notes.resumed_from.is_none()) {
             campaign.write_snapshot(now)?;
         }
         Ok((campaign, notes))
@@ -352,6 +466,12 @@ impl Campaign {
             format: SNAPSHOT_FORMAT,
             written_at: at,
             ledger: self.journal.head(),
+            resume: Resume {
+                state_version: STATE_VERSION,
+                seal: seal(self.journal.head(), &self.state)
+                    .map_err(|error| CliError::Internal(error.to_string()))?,
+                verified_at: self.verified_at,
+            },
             state: &self.state,
         };
         let mut bytes = serde_json::to_vec_pretty(&snapshot)
@@ -387,7 +507,6 @@ mod tests {
     use std::time::Duration;
 
     use treadmill_core::CampaignStatus;
-    use treadmill_ledger::Error as LedgerError;
 
     use super::*;
 
@@ -699,5 +818,196 @@ mod tests {
             matches!(error, CliError::Ledger(LedgerError::Replay { seq: 2, .. })),
             "{error:?}"
         );
+    }
+
+    fn paused(reason: &str) -> Event {
+        Event::CampaignPaused {
+            reason: reason.into(),
+        }
+    }
+
+    /// What the journal amounts to when all of it is replayed.
+    fn replayed(layout: &Layout) -> CampaignState {
+        replay_read_only(layout, None).unwrap().0
+    }
+
+    /// Rewrites the snapshot's `resume` part or its state.
+    fn edit_snapshot(layout: &Layout, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(layout.snapshot_path()).unwrap()).unwrap();
+        edit(&mut snapshot);
+        fs::write(
+            layout.snapshot_path(),
+            serde_json::to_vec_pretty(&snapshot).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_engine_goes_on_from_the_kept_state_and_reads_only_what_came_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(&dir);
+        let mut campaign = created(&layout);
+        campaign.record(later(1), &paused("lunch")).unwrap();
+        let head = campaign.head().unwrap();
+        drop(campaign);
+
+        let (mut campaign, notes) = reopen(&layout);
+        assert_eq!(notes.resumed_from, Some(head.seq));
+        assert_eq!(campaign.state(), &replayed(&layout));
+        campaign
+            .record(later(101), &Event::CampaignResumed {})
+            .unwrap();
+        let before_the_last = fs::read(layout.snapshot_path()).unwrap();
+        campaign.record(later(102), &paused("dinner")).unwrap();
+        drop(campaign);
+
+        // As if the engine had died between the append and the snapshot:
+        // the kept state is one record behind, and that record is replayed
+        // on top of it.
+        fs::write(layout.snapshot_path(), &before_the_last).unwrap();
+        let (campaign, notes) =
+            Campaign::open(&layout, later(200), false, AnchorPolicy::Enforce).unwrap();
+        assert_eq!(notes.resumed_from, Some(head.seq + 1));
+        assert_eq!(campaign.state(), &replayed(&layout));
+        assert!(matches!(
+            &campaign.state().status,
+            CampaignStatus::Paused { reason, .. } if reason == "dinner"
+        ));
+        let head = campaign.head();
+        drop(campaign);
+        // The snapshot caught up, and is gone on from again.
+        assert_eq!(read_anchor(&layout.snapshot_path()).unwrap(), head);
+        assert_eq!(reopen(&layout).1.resumed_from, head.map(|head| head.seq));
+    }
+
+    #[test]
+    fn a_kept_state_that_cannot_be_trusted_is_replaced_by_a_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(&dir);
+        let mut campaign = created(&layout);
+        campaign.record(later(1), &paused("lunch")).unwrap();
+        let state = campaign.state().clone();
+        let head = campaign.head();
+        drop(campaign);
+        let good = fs::read(layout.snapshot_path()).unwrap();
+
+        type Edit = Box<dyn Fn(&mut serde_json::Value)>;
+        let edits: [(&str, Edit); 6] = [
+            (
+                "a state edited by hand",
+                Box::new(|snapshot| snapshot["state"]["totals"]["merged"] = 7.into()),
+            ),
+            (
+                "a state of another version",
+                Box::new(|snapshot| snapshot["resume"]["state_version"] = 0.into()),
+            ),
+            (
+                "a state with a field this version does not know",
+                Box::new(|snapshot| snapshot["state"]["mood"] = "fine".into()),
+            ),
+            (
+                "a snapshot of a version that kept no state to go on from",
+                Box::new(|snapshot| {
+                    snapshot.as_object_mut().unwrap().remove("resume");
+                }),
+            ),
+            (
+                "a snapshot without its state",
+                Box::new(|snapshot| {
+                    snapshot.as_object_mut().unwrap().remove("state");
+                }),
+            ),
+            (
+                "a journal read in the future",
+                Box::new(|snapshot| {
+                    snapshot["resume"]["verified_at"] = later(1_000).to_rfc3339().into();
+                }),
+            ),
+        ];
+        for (what, edit) in edits {
+            fs::write(layout.snapshot_path(), &good).unwrap();
+            edit_snapshot(&layout, edit);
+            let (campaign, notes) = reopen(&layout);
+            assert_eq!(notes.resumed_from, None, "{what}");
+            assert_eq!(campaign.state(), &state, "{what}");
+            assert_eq!(campaign.head(), head, "{what}");
+            drop(campaign);
+            // The replay wrote a snapshot that can be gone on from.
+            let (campaign, notes) = reopen(&layout);
+            assert_eq!(notes.resumed_from, head.map(|head| head.seq), "{what}");
+            assert_eq!(campaign.state(), &state, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_kept_state_that_does_not_take_the_next_record_is_replaced_by_a_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(&dir);
+        let mut campaign = created(&layout);
+        let before = fs::read(layout.snapshot_path()).unwrap();
+        let active = campaign.state().clone();
+        campaign.record(later(1), &paused("lunch")).unwrap();
+        let head = campaign.head().unwrap();
+        let state = campaign.state().clone();
+        drop(campaign);
+
+        // A snapshot that is one record behind and says, with a seal that
+        // fits, that the campaign was paused already: the record after it
+        // pauses a paused campaign, which no state accepts.
+        fs::write(layout.snapshot_path(), &before).unwrap();
+        let anchor = read_anchor(&layout.snapshot_path()).unwrap();
+        let mut wrong = active;
+        wrong.status = state.status.clone();
+        edit_snapshot(&layout, |snapshot| {
+            snapshot["state"] = serde_json::to_value(&wrong).unwrap();
+            snapshot["resume"]["seal"] = seal(anchor, &wrong).unwrap().into();
+        });
+        assert!(read_snapshot(&layout.snapshot_path()).unwrap().1.is_some());
+
+        let (campaign, notes) = reopen(&layout);
+        assert_eq!(notes.resumed_from, None);
+        assert_eq!(campaign.state(), &state);
+        assert_eq!(campaign.head(), Some(head));
+    }
+
+    #[test]
+    fn the_whole_journal_is_read_again_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(&dir);
+        let mut campaign = created(&layout);
+        campaign.record(later(1), &paused("lunch")).unwrap();
+        let head = campaign.head().unwrap().seq;
+        drop(campaign);
+        let open = |at: Timestamp| {
+            Campaign::open(&layout, at, false, AnchorPolicy::Enforce)
+                .unwrap()
+                .1
+                .resumed_from
+        };
+        let day = FULL_REPLAY_EVERY.as_secs();
+
+        // The journal was read whole when the campaign was created, at T0.
+        assert_eq!(open(later(day - 1)), Some(head));
+        assert_eq!(open(later(day)), None);
+        // That reading counts from then on.
+        assert_eq!(open(later(2 * day - 1)), Some(head));
+        assert_eq!(open(later(2 * day)), None);
+
+        assert!(read_recently(later(5), later(5)));
+        assert!(!read_recently(later(6), later(5)));
+    }
+
+    #[test]
+    fn accepting_a_loss_reads_the_whole_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(&dir);
+        let mut campaign = created(&layout);
+        campaign.record(later(1), &paused("lunch")).unwrap();
+        drop(campaign);
+        let (_, notes) =
+            Campaign::open(&layout, later(100), false, AnchorPolicy::AcceptLoss).unwrap();
+        assert_eq!(notes.resumed_from, None);
+        assert_eq!(notes.rewound, None);
     }
 }
