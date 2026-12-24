@@ -1130,6 +1130,41 @@ fn an_item_that_fails_twice_is_set_aside_until_it_is_released() {
 }
 
 #[test]
+fn what_one_iteration_writes_down_the_next_is_told() {
+    let bench = Bench::new(&Cast::all("learner"));
+    bench.tick_until(2);
+    assert_eq!(bench.outcomes(), ["merged"; 2]);
+    // The lessons are merged with the work, and writing them is no reason
+    // to judge the change again.
+    let lessons = bench.on_base(".treadmill/LEARNINGS.md").unwrap();
+    assert_eq!(
+        lessons,
+        "- Iteration 1: the work of task-000001 is one text file under src.\n\
+         - Iteration 2: the work of task-000002 is one text file under src.\n"
+    );
+    assert!(
+        !bench
+            .events("step.done")
+            .iter()
+            .any(|done| done["key"] == "feedback.gates.1")
+    );
+
+    let first = bench.run_file(1, "plan/plan.1.prompt.md");
+    assert!(
+        first.contains("(`.treadmill/LEARNINGS.md` has no lessons yet.)"),
+        "{first}"
+    );
+    for prompt in ["plan/plan.1.prompt.md", "build/build.1.prompt.md"] {
+        let second = bench.run_file(2, prompt);
+        assert!(
+            second.contains("- Iteration 1: the work of task-000001 is one text file under src."),
+            "{prompt}: {second}"
+        );
+    }
+    bench.assert_tidy(&[], &[]);
+}
+
+#[test]
 fn a_builder_that_goes_back_and_forth_is_stopped_at_the_first_repeat() {
     let bench = Bench::new(&Cast::builder("flipflop"));
     bench.ok(&["tick", "--max-iterations", "1"]);
