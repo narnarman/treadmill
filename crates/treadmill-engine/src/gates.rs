@@ -25,7 +25,7 @@ use treadmill_core::{
     FailedGate, Fingerprint, GateConfig, GateOutcome, GateStatus, Verdict, failure_fingerprint,
     gate_verdict,
 };
-use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, Stdin, StreamReport};
+use treadmill_proc::{Cancel, Capture, End, Env, Limits, Sandbox, Spec, Stdin, StreamReport};
 
 /// Environment variables every gate may see, if the engine has them: the
 /// ones every command gets. Anything else has to be named in the
@@ -62,6 +62,9 @@ pub struct GateRun<'a> {
     pub keep_going: bool,
     /// Time between `SIGTERM` and `SIGKILL` when a gate has to be stopped.
     pub term_grace: Duration,
+    /// How the commands are confined. Each gets the working tree to write
+    /// in and nothing else.
+    pub sandbox: &'a Sandbox,
 }
 
 impl<'a> GateRun<'a> {
@@ -77,6 +80,7 @@ impl<'a> GateRun<'a> {
             time_limit: None,
             keep_going: false,
             term_grace: DEFAULT_TERM_GRACE,
+            sandbox: &Sandbox::None,
         }
     }
 }
@@ -237,6 +241,13 @@ pub enum GateError {
         /// The path that was given.
         path: PathBuf,
     },
+    /// The confinement the commands are to run in cannot be set up, so
+    /// nothing was run.
+    #[error("cannot confine the commands: {reason}")]
+    Sandbox {
+        /// What went wrong, with what the confinement said.
+        reason: String,
+    },
     /// The supervisor could not run a gate's command.
     #[error("cannot run the gate {gate:?}: {source}")]
     Supervisor {
@@ -273,6 +284,10 @@ pub fn run_gates(run: &GateRun<'_>, cancel: &Cancel) -> Result<GateReport, GateE
         path: run.out_dir.to_owned(),
         source,
     })?;
+    if !run.gates.is_empty() {
+        crate::sandbox::check(run.sandbox, run.workdir, run.out_dir, cancel)
+            .map_err(|reason| GateError::Sandbox { reason })?;
+    }
 
     let started = Instant::now();
     let mut results: Vec<GateResult> = Vec::with_capacity(run.gates.len());
@@ -406,6 +421,7 @@ fn run_gate(
                 max_bytes: CAPTURE_BYTES,
             },
         };
+        let spec = run.sandbox.wrap(spec, &[run.workdir]);
         let outcome =
             treadmill_proc::run(&spec, cancel).map_err(|source| GateError::Supervisor {
                 gate: gate.name.clone(),

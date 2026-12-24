@@ -66,9 +66,10 @@ pub use config::{
     ENGINE_BRANCH_PREFIX, ExecutorConfig, ForgeConfig, ForgeKind, GateConfig, GithubConfig,
     Instructions, LAST_MESSAGE_FILE_PLACEHOLDER, LedgerConfig, MAX_GATE_RETRIES,
     MAX_LIMIT_PATTERN_LEN, MAX_LIMIT_PATTERNS, MAX_NAME_LEN, MAX_PROTECTED_PATTERNS, MAX_RUN_ALLOW,
-    PROMPT_FILE_PLACEHOLDER, PhaseExecutors, Problem, PromptVia, SandboxConfig, SandboxKind, Stage,
-    UsageParser, is_loopback_http, is_valid_campaign_name, is_valid_gate_name,
-    is_valid_mirror_branch, parse_duration, parse_size, preset_names, preset_text,
+    PROMPT_FILE_PLACEHOLDER, PhaseExecutors, Problem, PromptVia, SandboxConfig, SandboxKind,
+    SandboxNetwork, Stage, UsageParser, is_loopback_http, is_valid_campaign_name,
+    is_valid_gate_name, is_valid_mirror_branch, parse_duration, parse_size, preset_names,
+    preset_text,
 };
 pub use decide::{Action, IdleReason, Policy, decide, rest};
 pub use event::{

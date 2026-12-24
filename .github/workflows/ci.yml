@@ -59,7 +59,20 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The sandbox tests run a real bubblewrap. Ubuntu 24.04 lets only
+      # programs with an AppArmor profile make user namespaces; on a runner
+      # that lives for one job that restriction is ours to lift. The last
+      # line makes a runner where bubblewrap still does not work fail here,
+      # with its own words, and not in the middle of the tests.
+      - name: Install bubblewrap and allow user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-user --unshare-pid --ro-bind / / -- /bin/true
       - run: cargo +stable test --workspace --locked
+        env:
+          TREADMILL_REQUIRE_BWRAP: "1"
 
   msrv:
     name: test (minimum Rust)
@@ -70,7 +83,20 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install "$MSRV" --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The sandbox tests run a real bubblewrap. Ubuntu 24.04 lets only
+      # programs with an AppArmor profile make user namespaces; on a runner
+      # that lives for one job that restriction is ours to lift. The last
+      # line makes a runner where bubblewrap still does not work fail here,
+      # with its own words, and not in the middle of the tests.
+      - name: Install bubblewrap and allow user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --unshare-user --unshare-pid --ro-bind / / -- /bin/true
       - run: cargo "+$MSRV" test --workspace --locked
+        env:
+          TREADMILL_REQUIRE_BWRAP: "1"
 
   # The oldest git the engine accepts, as Ubuntu 22.04 packages it. Every
   # other job runs with the runner's git, which is years newer, so without

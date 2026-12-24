@@ -140,6 +140,7 @@ a tick can run; look at the 1 warning
 | `repository` | 레포에 닿는지, base 브랜치가 있는지, 병합이 거절될 원격은 아닌지 |
 | `config` | base 브랜치의 `treadmill.toml`을 읽을 수 있고 규칙에 맞는지 |
 | `executor` | 실행기마다 그 프로그램이 `PATH`에 있고 실행할 수 있는지. `openai-compat` 실행기는 모델 서버가 답하는지, 키를 받는지, 모델 목록에 그 모델이 있는지([로컬 모델로 돌리기](#로컬-모델로-돌리기)) |
+| `sandbox` | 가두기로 했으면 bubblewrap이 여기서 도는지, 무엇이 가둬지는지, `PATH`가 가려지는 디렉터리를 가리키는지. 가두지 않은 채 `auto`로 병합하면 경고([게이트와 실험 가두기](#게이트와-실험-가두기)) |
 | `gates` | 필수 게이트가 있는지 |
 | `merge` | 병합 모드가 무엇이고 그것이 무엇을 뜻하는지. 의존성 파일을 건드린 변경이 어떻게 되는지(`auto` 모드이거나 `deny`일 때 한 줄 더) |
 | `forge` | 설정이 고른 포지를 여기서 쓸 수 있는지. `github`이면 curl이 있는지, 토큰 변수가 있는지, GitHub가 그 토큰을 받는지, 레포에 쓸 수 있는지, 레포가 squash 병합을 허용하는지 |
@@ -454,6 +455,7 @@ budget      iteration: wall clock 2h, 12 agent runs
             daily: cost $30.00, 40 iterations
 loop        3 attempts per phase, halt after 3 failed iterations in a row, pause 1m to 1h after a failure
 no progress unchanged tree: 2 in a row, same failure: 3 in a row, oscillation: on
+sandbox     none: commands run as the engine's user
 executors   cloud: preset claude-code v1, runs `claude -p --output-format stream-json --verbose --permission-mode acceptEdits`, prompt by stdin, usage from claude-json, at most 45m and 15m of silence, also sees ANTHROPIC_API_KEY
             local: runs `./agent.sh {prompt_file}`, prompt by file, usage from nothing (time only), at most 20m
 phases      plan: cloud, build: local, feedback: cloud
@@ -522,6 +524,7 @@ output   /tmp/treadmill-gates-4242-1796950000000000
 
 - 명령은 `/bin/sh -c`로, 작업 트리에서 실행한다. 작업 트리는 `--workdir`이고, 없으면 설정 파일이 있는 디렉터리다.
 - **환경 변수는 비운 채 시작한다.** `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`만 넘어가고, 더 필요한 것은 설정의 `sandbox.env_allow`에 이름을 적는다. 셸에서는 되는데 여기서 실패한다면 대개 이 때문이다. 게이트는 `TREADMILL_GATE`에서 자기 이름을 읽을 수 있다. 표준 입력은 비어 있다.
+- 설정에 `[sandbox] kind = "bwrap"`이 있으면 가둔 채로 돌린다([게이트와 실험 가두기](#게이트와-실험-가두기)). 이 명령은 엔진의 상태 디렉터리를 모르므로 홈 디렉터리만 가린다.
 - 게이트마다 프로세스 그룹을 따로 만든다. 타임아웃, 유휴 시간, 출력 상한 중 하나에 닿으면 그룹 전체에 `SIGTERM`을 보내고 10초 뒤 `SIGKILL`을 보낸다. 게이트가 띄운 도우미 프로세스도 함께 끝난다. `setsid`로 새 세션을 만들어 나간 프로세스는 잡지 못한다.
 - 선언한 순서대로 돌고, 이웃한 `parallel = true` 게이트끼리만 동시에 돈다.
 - 필수 게이트가 실패하면 뒤의 게이트는 돌리지 않는다(`not run`). `--keep-going`을 주면 끝까지 돌린다.
@@ -998,6 +1001,39 @@ run_allow = ["cargo"]                    # 모델이 띄워도 되는 프로그�
 - **비용.** 토큰은 서버가 센 대로 기록된다. 비용은 기록되지 않으니 비용 예산은 이 실행기를 세지 못한다. 시간, 호출 수, 토큰 예산은 그대로 듣는다.
 
 실제로 돌려 본 결과(어느 서버와 모델에서 몇 바퀴가 병합됐는지, 어디서 막혔는지)를 이슈로 남겨 주면 기본값과 프롬프트를 그에 맞춰 고친다.
+
+## 게이트와 실험 가두기
+
+게이트와 실험은 에이전트가 방금 쓴 코드를 돌린다. 기본으로는 엔진의 사용자 권한 그대로 돈다. bubblewrap이 있는 기계에서는 가둘 수 있다.
+
+```toml
+[sandbox]
+kind = "bwrap"
+# network = "host"                       # 기본은 "deny": 자기만의 루프백뿐
+read_only = ["~/.cargo", "~/.rustup"]    # 홈 안에 있지만 읽어야 하는 것
+# writable = ["~/.cache/sccache"]        # 작업 트리 말고도 써야 하는 것
+```
+
+가둔 명령에게 보이는 것은 이렇다.
+
+- 파일 시스템 전체가 읽기 전용이다. 쓸 수 있는 곳은 작업 트리, 실험의 결과 디렉터리(`$TREADMILL_OUT`), `writable`에 적은 경로, 그리고 자기만의 빈 `/tmp`다.
+- 홈 디렉터리, 엔진의 상태 디렉터리, `/run`은 비어 있다. `~/.ssh`도, 저널도, 기계의 소켓도 없다.
+- 기계의 다른 프로세스가 보이지 않고, 네트워크가 없다.
+- 명령이 띄운 것은 세션을 옮겨도 명령과 함께 끝난다.
+
+먼저 해 볼 것은 둘이다.
+
+1. **`treadmill doctor`.** bubblewrap이 여기서 도는지 실제로 한 번 가둬 본다. 안 되면 bubblewrap이 한 말을 그대로 보여 준다. 대개 사용자 네임스페이스가 막혀 있다(`sysctl user.max_user_namespaces`, Ubuntu 24.04부터는 `kernel.apparmor_restrict_unprivileged_userns`). `PATH`에 홈 안의 디렉터리가 있으면 그것도 짚는다. 컴파일러가 `~/.cargo/bin`에 있다면 `read_only`에 적어야 게이트가 찾는다.
+2. **`treadmill gate run`.** 설정의 `[sandbox]`를 그대로 따르므로, 캠페인을 돌리기 전에 게이트가 가둔 채로 통과하는지 볼 수 있다.
+
+알아 둘 것:
+
+- **에이전트는 아직 가두지 않는다.** 가둬지는 것은 게이트와 실험이 돌리는 것뿐이다. `doctor`가 그렇게 경고한다.
+- **네트워크가 없으면 의존성을 내려받지 못한다.** 미리 받아 둔 것을 `read_only`로 보여 주고 빌드를 오프라인으로 돌리거나(`cargo build --offline` 같은 것), `network = "host"`로 연다.
+- **게이트 안에서 `git`은 동작하지 않는다.** 작업 트리의 저장소 본체는 엔진의 상태 디렉터리에 있고 그곳은 보이지 않는다.
+- **멈출 때 기다려 주지 않는다.** 타임아웃에 닿은 가둔 명령은 `SIGTERM` 없이 곧바로 끝난다.
+- **가둘 수 없게 되면 틱이 곤란으로 끝난다.** 게이트가 실패한 것으로 치지 않는다. 변경도 시도도 그대로 남고, 고친 뒤의 틱이 이어 간다.
+- 메모리, CPU, 프로세스 수의 상한은 아직 없다.
 
 ## 저널의 사본과 다른 기계에서 이어받기
 

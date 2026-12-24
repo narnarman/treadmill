@@ -14,11 +14,13 @@ use std::time::Duration;
 use serde_json::json;
 use treadmill_core::{
     AGENT_PHASES, Config, Dimension, ExecutorConfig, ExperimentConfig, GateConfig, GateStatus,
-    Limits, Measured, MetricConfig, Phase, Scope, Stage, Timestamp, UsageParser, Verdict,
-    judge_metric, parse_duration, show_number, strip_control_sequences, summarize as put_together,
+    Limits, Measured, MetricConfig, Phase, SandboxKind, Scope, Stage, Timestamp, UsageParser,
+    Verdict, judge_metric, parse_duration, show_number, strip_control_sequences,
+    summarize as put_together,
 };
 use treadmill_engine::experiments::{ExperimentReport, ExperimentRun, run_experiments};
 use treadmill_engine::gates::{GateReport, GateResult, GateRun, run_gates};
+use treadmill_engine::sandbox::{home_dir, sandbox_of};
 
 use crate::cli::{ExperimentRunArgs, GateRunArgs, StageArg};
 use crate::commands::Io;
@@ -337,6 +339,26 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
             if no_progress.oscillation { "on" } else { "off" }
         ),
     )?;
+    row(
+        "sandbox",
+        match config.sandbox.kind {
+            SandboxKind::None => "none: commands run as the engine's user".to_owned(),
+            SandboxKind::Bwrap => format!(
+                "bwrap for gates and experiments, network {}{}{}",
+                config.sandbox.network.as_str(),
+                if config.sandbox.read_only.is_empty() {
+                    String::new()
+                } else {
+                    format!(", also readable: {}", config.sandbox.read_only.join(", "))
+                },
+                if config.sandbox.writable.is_empty() {
+                    String::new()
+                } else {
+                    format!(", also writable: {}", config.sandbox.writable.join(", "))
+                },
+            ),
+        },
+    )?;
     if !config.sandbox.env_allow.is_empty() {
         row(
             "environment",
@@ -598,8 +620,13 @@ pub(crate) fn gate_run(
     };
 
     let cancel = cancel_on_termination()?;
+    // Confined as the engine would confine them, as far as that can be
+    // known here: the home directory is hidden, the engine's state is not
+    // known.
+    let sandbox = sandbox_of(&config.sandbox, home_dir().as_deref(), &[]);
     let mut run = GateRun::new(&gates, &workdir, &out_dir);
     run.env_allow = &config.sandbox.env_allow;
+    run.sandbox = &sandbox;
     run.time_limit = time_limit;
     run.keep_going = args.keep_going;
     let report = run_gates(&run, &cancel)?;
@@ -701,8 +728,10 @@ pub(crate) fn experiment_run(
     };
 
     let cancel = cancel_on_termination()?;
+    let sandbox = sandbox_of(&config.sandbox, home_dir().as_deref(), &[]);
     let mut run = ExperimentRun::new(&experiments, &workdir, &out_dir);
     run.env_allow = &config.sandbox.env_allow;
+    run.sandbox = &sandbox;
     run.time_limit = time_limit;
     let report = run_experiments(&run, &cancel)?;
 

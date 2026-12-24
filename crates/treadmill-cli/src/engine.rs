@@ -12,14 +12,16 @@ use serde::Serialize;
 use serde_json::json;
 use treadmill_core::{
     CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, DependencyPolicy, Event,
-    ForgeConfig, GithubConfig, IdleReason, MergeMode, Source, Timestamp, WAIT_CHECKS, WAIT_REVERT,
-    WAIT_REVIEW, WAIT_STOP, address_holds_credential, is_valid_mirror_branch, parse_duration,
+    ForgeConfig, GithubConfig, IdleReason, MergeMode, SandboxKind, Source, Timestamp, WAIT_CHECKS,
+    WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, address_holds_credential, is_valid_mirror_branch,
+    parse_duration,
 };
 use treadmill_engine::mirror::{MirrorError, Mirrored};
 use treadmill_engine::ports::{
     Forges, JournalMirror as _, MirrorState, PortError, RecordError, StopAction, StopRequest,
     Workspace as _,
 };
+use treadmill_engine::sandbox::{self, home_dir, sandbox_of};
 use treadmill_engine::world::{
     FORGE_DIR, GitMirror, GitWorkspace, ProcessRunner, REPO_DIR, SCRATCH_DIR, SystemHost,
     mirror_error,
@@ -33,7 +35,7 @@ use treadmill_forge::http::{
 use treadmill_forge::{Forge, GithubForge, GithubOptions, LocalForge, STOP_LABEL};
 use treadmill_git::{Credential, Git, Options as GitOptions, is_valid_branch_name};
 use treadmill_ledger::RunLock;
-use treadmill_proc::Cancel;
+use treadmill_proc::{Cancel, Sandbox};
 
 use crate::alert::{WEBHOOK_ENV, Webhook};
 use crate::campaign::{AnchorPolicy, Campaign, Layout, replay_into};
@@ -1191,6 +1193,123 @@ fn check_model_server(
     }
 }
 
+/// The directories of `path` that are in `home` and that a confined command
+/// would find empty: none of `given` holds them.
+fn hidden_path_entries(
+    path: Option<&std::ffi::OsStr>,
+    home: &Path,
+    given: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut hidden: Vec<PathBuf> = Vec::new();
+    for directory in path.map(std::env::split_paths).into_iter().flatten() {
+        if directory.starts_with(home)
+            && !given.iter().any(|given| directory.starts_with(given))
+            && !hidden.contains(&directory)
+        {
+            hidden.push(directory);
+        }
+    }
+    hidden
+}
+
+/// Whether the confinement the configuration asks for can be set up on
+/// this machine, and what it leaves open.
+fn check_sandbox(
+    parts: &Parts,
+    config: &Config,
+    path: Option<&std::ffi::OsStr>,
+    findings: &mut Findings,
+) {
+    if config.sandbox.kind == SandboxKind::None {
+        match config.merge.mode {
+            MergeMode::Auto => findings.add(
+                "sandbox",
+                Level::Warn,
+                "kind none with merge mode auto: what the agents write is run by the gates as \
+                 this user, with this user's home directory in reach, and merged without a \
+                 person. Set [sandbox] kind = \"bwrap\" to confine gates and experiments",
+            ),
+            MergeMode::Review => {
+                findings.add("sandbox", Level::Ok, "kind none: commands run as this user")
+            }
+        }
+        return;
+    }
+
+    let home = home_dir();
+    let state = treadmill_engine::ports::Host::run_dir(&parts.host, "");
+    let sandbox = sandbox_of(&config.sandbox, home.as_deref(), &[&state]);
+    if find_program("bwrap", path).is_none() {
+        findings.add(
+            "sandbox",
+            Level::Fail,
+            "the program \"bwrap\" (bubblewrap) is not on the PATH of this process; \
+             sandbox.kind = \"bwrap\" needs it",
+        );
+        return;
+    }
+    // Tried the way a gate would get it: in a directory below the state.
+    let scratch = &parts.forges.scratch;
+    let tried = std::fs::create_dir_all(scratch)
+        .map_err(|error| format!("cannot create {}: {error}", scratch.display()))
+        .and_then(|()| sandbox::check(&sandbox, scratch, scratch, &parts.forges.cancel));
+    if let Err(why) = tried {
+        findings.add(
+            "sandbox",
+            Level::Fail,
+            format!(
+                "{why}. bubblewrap needs unprivileged user namespaces: see \
+                 `sysctl user.max_user_namespaces`, and on Ubuntu 24.04 and later \
+                 `sysctl kernel.apparmor_restrict_unprivileged_userns`"
+            ),
+        );
+        return;
+    }
+    findings.add(
+        "sandbox",
+        Level::Ok,
+        format!(
+            "bwrap: gates and experiments are confined, network {}",
+            config.sandbox.network.as_str()
+        ),
+    );
+    findings.add(
+        "sandbox",
+        Level::Warn,
+        "the agents are not confined by this version: they run as this user. Only what \
+         the gates and experiments run is confined",
+    );
+
+    if let Some(home) = &home {
+        let Sandbox::Bwrap(bwrap) = &sandbox else {
+            return;
+        };
+        let given: Vec<PathBuf> = bwrap
+            .read_only
+            .iter()
+            .chain(&bwrap.writable)
+            .cloned()
+            .collect();
+        let hidden = hidden_path_entries(path, home, &given);
+        if !hidden.is_empty() {
+            let list: Vec<String> = hidden
+                .iter()
+                .map(|directory| directory.display().to_string())
+                .collect();
+            findings.add(
+                "sandbox",
+                Level::Warn,
+                format!(
+                    "the PATH names directories in the home directory, which confined \
+                     commands find empty: {}. List what the gates need from there under \
+                     sandbox.read_only",
+                    list.join(", ")
+                ),
+            );
+        }
+    }
+}
+
 fn check_configuration(parts: &Parts, config: &Config, findings: &mut Findings) {
     let path = std::env::var_os("PATH");
     for executor in &config.executors {
@@ -1218,6 +1337,8 @@ fn check_configuration(parts: &Parts, config: &Config, findings: &mut Findings) 
             ),
         }
     }
+
+    check_sandbox(parts, config, path.as_deref(), findings);
 
     let required = config.gates.iter().filter(|gate| gate.required).count();
     if required == 0 {

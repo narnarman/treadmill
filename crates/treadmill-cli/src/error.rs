@@ -142,7 +142,7 @@ impl CliError {
             | Self::Config { .. }
             | Self::CampaignConfig(_)
             | Self::Gate(GateError::OutDir { .. } | GateError::Workdir { .. }) => exit::USAGE,
-            Self::Gate(GateError::Supervisor { .. })
+            Self::Gate(GateError::Supervisor { .. } | GateError::Sandbox { .. })
             | Self::GatesFailed(_)
             | Self::ExperimentsFailed(_)
             | Self::Interrupted(_)
