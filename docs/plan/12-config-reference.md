@@ -129,6 +129,7 @@ item_max_attempts = 2                # 한 작업 항목의 이터레이션이 �
 kind_max_streak = 3                  # 아래 종류가 병합으로 이만큼 이어지면 물러섬. 0이면 끔. M3 7부
 streak_kinds = ["docs", "refactor", "chore"]   # 연속 상한을 두는 종류. M3 7부
 backlog_min = 5                      # 이보다 적으면 발굴. 아직 없음
+learnings_max_bytes = 16384          # .treadmill/LEARNINGS.md에서 프롬프트에 넣는 양(끝부분부터). 0이면 넣지 않음. 최대 262144. M3 8부
 
 [loop.no_progress]
 unchanged_tree = 2                   # 변경 없는 시도 연속 횟수
