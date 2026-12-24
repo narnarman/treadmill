@@ -27,8 +27,10 @@
 //!
 //! [`chat`] is the beginning of a second executor, one that talks to a
 //! model server itself: the shape of a chat request and of its answer.
-//! [`tools`] is what such a model may do in a working tree. Neither makes
-//! a call to a server yet.
+//! [`tools`] is what such a model may do in a working tree, and
+//! [`session`] the loop that asks it, turn after turn, until one of a
+//! fixed number of ways out is taken. None of them makes a call to a
+//! server yet.
 //!
 //! The interface is synchronous, like the rest of the engine below the
 //! tick: a call blocks until the program is gone.
@@ -90,6 +92,7 @@ mod command;
 mod error;
 mod limit;
 mod prompt;
+pub mod session;
 pub mod tools;
 mod usage;
 
