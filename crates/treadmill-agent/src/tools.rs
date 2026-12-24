@@ -53,6 +53,10 @@ pub struct ToolLimits {
     pub max_search_files: usize,
     /// Files larger than this are not searched.
     pub max_search_file_bytes: u64,
+    /// Largest file `read_file` and `edit_file` open, in bytes. A file is
+    /// read whole before a part of it is given, so this is what bounds the
+    /// memory of one call.
+    pub max_file_bytes: u64,
     /// Longest time a program started by `run` gets.
     pub run_timeout: Duration,
     /// Most bytes such a program may print before it is stopped.
@@ -68,6 +72,7 @@ impl Default for ToolLimits {
             max_matches: 80,
             max_search_files: 20_000,
             max_search_file_bytes: 1024 * 1024,
+            max_file_bytes: 16 * 1024 * 1024,
             run_timeout: Duration::from_secs(300),
             run_output_bytes: 8 * 1024 * 1024,
         }
@@ -399,7 +404,29 @@ impl Toolbox {
         if meta.is_dir() {
             return Err(format!("`{raw}` is a directory; use list_dir"));
         }
-        let bytes = fs::read(path).map_err(|error| missing(raw, &error))?;
+        if meta.len() > self.limits.max_file_bytes {
+            return Err(format!(
+                "`{raw}` has {} bytes, and files over {} bytes are not opened here; it is \
+                 probably not a file to read or edit by hand",
+                meta.len(),
+                self.limits.max_file_bytes
+            ));
+        }
+        // The size is asked again while reading: a file can grow, and some
+        // files (in /proc, or a pipe behind a link) report no size at all.
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| {
+                file.take(self.limits.max_file_bytes.saturating_add(1))
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|error| missing(raw, &error))?;
+        if bytes.len() as u64 > self.limits.max_file_bytes {
+            return Err(format!(
+                "`{raw}` has more than {} bytes, and such files are not opened here",
+                self.limits.max_file_bytes
+            ));
+        }
         String::from_utf8(bytes).map_err(|_| format!("`{raw}` is not a text file"))
     }
 

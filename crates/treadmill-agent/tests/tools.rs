@@ -705,3 +705,35 @@ proptest! {
         prop_assert_eq!(record, ["config"]);
     }
 }
+
+#[test]
+fn a_file_too_large_to_hold_is_not_opened_for_reading_or_editing() {
+    let limits = ToolLimits {
+        max_file_bytes: 1000,
+        ..ToolLimits::default()
+    };
+    let bench = Bench::with(limits, &[]);
+    fs::write(bench.tree().join("fits.txt"), "x\n".repeat(500)).unwrap();
+    fs::write(bench.tree().join("big.log"), "x\n".repeat(501)).unwrap();
+
+    assert!(
+        bench
+            .done("read_file", json!({"path": "fits.txt"}))
+            .contains("x\n")
+    );
+    for (name, arguments) in [
+        ("read_file", json!({"path": "big.log", "max_lines": 1})),
+        (
+            "edit_file",
+            json!({"path": "big.log", "old_text": "x", "new_text": "y"}),
+        ),
+    ] {
+        let reason = bench.failed(name, arguments);
+        assert!(reason.contains("has 1002 bytes"), "{reason}");
+        assert!(reason.contains("over 1000 bytes"), "{reason}");
+    }
+    assert_eq!(
+        fs::read_to_string(bench.tree().join("big.log")).unwrap(),
+        "x\n".repeat(501)
+    );
+}
