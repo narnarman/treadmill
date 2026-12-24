@@ -26,8 +26,9 @@
 //!    unless it is named.
 //!
 //! [`chat`] is the beginning of a second executor, one that talks to a
-//! model server itself: the shape of a chat request and of its answer. It
-//! makes no call yet.
+//! model server itself: the shape of a chat request and of its answer.
+//! [`tools`] is what such a model may do in a working tree. Neither makes
+//! a call to a server yet.
 //!
 //! The interface is synchronous, like the rest of the engine below the
 //! tick: a call blocks until the program is gone.
@@ -89,6 +90,7 @@ mod command;
 mod error;
 mod limit;
 mod prompt;
+pub mod tools;
 mod usage;
 
 use std::path::{Path, PathBuf};
