@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use treadmill_core::{SandboxConfig, SandboxKind, SandboxNetwork};
+use treadmill_core::{ExecutorConfig, SandboxConfig, SandboxKind, SandboxNetwork};
 use treadmill_proc::{
     BASE_ENVIRONMENT, Bwrap, Cancel, Capture, End, Env, Limits, Network, Sandbox, Spec, Stdin,
 };
@@ -64,6 +64,33 @@ pub fn sandbox_of(config: &SandboxConfig, home: Option<&Path>, private: &[&Path]
             })
         }
     }
+}
+
+/// The confinement of what one executor runs: that of every command, with
+/// what the executor's own table opens. An agent program reaches the
+/// network unless its table says otherwise, because it has to call its
+/// service; what the engine's own agent runs for a model does not.
+#[must_use]
+pub fn sandbox_of_executor(
+    config: &SandboxConfig,
+    executor: &ExecutorConfig,
+    home: Option<&Path>,
+    private: &[&Path],
+) -> Sandbox {
+    let network = match executor.sandbox.network {
+        Some(SandboxNetwork::Deny) => Some(Network::Deny),
+        Some(SandboxNetwork::Host) => Some(Network::Host),
+        None if executor.api.is_none() => Some(Network::Host),
+        None => None,
+    };
+    let paths = |list: &[String]| -> Vec<PathBuf> {
+        list.iter().filter_map(|path| expand(path, home)).collect()
+    };
+    sandbox_of(config, home, private).opened(
+        network,
+        &paths(&executor.sandbox.read_only),
+        &paths(&executor.sandbox.writable),
+    )
 }
 
 /// Runs nothing at all in the confinement, to find out whether it can be
@@ -178,6 +205,80 @@ mod tests {
             panic!("expected a confinement");
         };
         assert_eq!(bwrap.network, Network::Deny);
+    }
+
+    fn executor(text: &str) -> ExecutorConfig {
+        let config = treadmill_core::Config::from_toml_str(&format!(
+            "version = 1\n[campaign]\nname = \"t\"\n[sandbox]\nkind = \"bwrap\"\n{text}"
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+        config.executors[0].clone()
+    }
+
+    #[test]
+    fn an_agent_program_reaches_the_network_and_what_a_model_runs_does_not() {
+        let home = Path::new("/home/someone");
+        let mut closed = config(SandboxKind::Bwrap);
+        closed.network = SandboxNetwork::Deny;
+        let of = |executor: &ExecutorConfig| match sandbox_of_executor(
+            &closed,
+            executor,
+            Some(home),
+            &[],
+        ) {
+            Sandbox::Bwrap(bwrap) => bwrap,
+            Sandbox::None => panic!("expected a confinement"),
+        };
+        let program = "[executor.a]\nkind = \"command\"\nargv = [\"agent\"]\n";
+        let model = "[executor.a]\nkind = \"openai-compat\"\n\
+                     base_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n";
+
+        // The program has to call its service. What a model has run has
+        // nothing to call: the engine asks the model.
+        assert_eq!(of(&executor(program)).network, Network::Host);
+        assert_eq!(of(&executor(model)).network, Network::Deny);
+        // Either can be told otherwise.
+        assert_eq!(
+            of(&executor(&format!("{program}network = \"deny\"\n"))).network,
+            Network::Deny
+        );
+        assert_eq!(
+            of(&executor(&format!("{model}network = \"host\"\n"))).network,
+            Network::Host
+        );
+
+        // The executor's own paths come after those of every command, and
+        // the home and the rest stay hidden.
+        let own = of(&executor(&format!(
+            "{program}read_only = [\"~/.tool\"]\nwritable = [\"~/.agent\"]\n"
+        )));
+        assert_eq!(own.hidden, [home]);
+        assert_eq!(
+            own.read_only,
+            [
+                Path::new("/home/someone/.cargo"),
+                Path::new("/opt/tools"),
+                Path::new("/home/someone/.tool"),
+            ]
+        );
+        assert_eq!(
+            own.writable,
+            [
+                Path::new("/home/someone/cache"),
+                Path::new("/home/someone/.agent"),
+            ]
+        );
+
+        // Where nothing is confined, nothing is.
+        assert_eq!(
+            sandbox_of_executor(
+                &config(SandboxKind::None),
+                &executor(program),
+                Some(home),
+                &[]
+            ),
+            Sandbox::None
+        );
     }
 
     #[test]

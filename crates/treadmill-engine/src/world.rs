@@ -648,6 +648,19 @@ impl Runner for ProcessRunner {
         request: &AgentRequest<'_>,
         cancel: &Cancel,
     ) -> Result<AgentOutcome, AgentError> {
+        // An agent that cannot start because the machine does not allow
+        // the confinement has not failed at its work: no attempt is spent
+        // on it.
+        if !request.sandbox.is_none() {
+            fs::create_dir_all(request.out_dir)
+                .map_err(|error| error.to_string())
+                .and_then(|()| {
+                    crate::sandbox::check(request.sandbox, request.workdir, request.out_dir, cancel)
+                })
+                .map_err(|reason| {
+                    AgentError::InvalidRequest(format!("cannot confine the agent: {reason}"))
+                })?;
+        }
         let Some(api) = &executor.api else {
             return CommandExecutor::new(executor.clone()).run(request, cancel);
         };

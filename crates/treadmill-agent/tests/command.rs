@@ -20,7 +20,8 @@ use treadmill_agent::{
     CommandExecutor, EXECUTOR_VARIABLE, End, Executor, ITERATION_VARIABLE,
     MAX_ARGUMENT_PROMPT_BYTES, MAX_FINAL_MESSAGE_BYTES, PHASE_VARIABLE, TRANSCRIPT_BYTES,
 };
-use treadmill_core::{ExecutorConfig, Phase, PromptVia, UsageParser};
+use treadmill_core::{ExecutorConfig, ExecutorSandbox, Phase, PromptVia, UsageParser};
+use treadmill_proc::Sandbox;
 
 /// Generous enough that a loaded test machine cannot trip it by accident.
 const LONG: Duration = Duration::from_secs(60);
@@ -64,6 +65,7 @@ impl Bench {
             idle_timeout: None,
             max_output: 256 * 1024 * 1024,
             limit_patterns: Vec::new(),
+            sandbox: ExecutorSandbox::default(),
             api: None,
         }
     }
@@ -77,6 +79,7 @@ impl Bench {
             workdir: &self.tree,
             out_dir: &self.out,
             time_left: None,
+            sandbox: &Sandbox::None,
         }
     }
 

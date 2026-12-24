@@ -40,7 +40,9 @@
 //!
 //! ```
 //! use std::time::Duration;
-//! use treadmill_agent::{AgentRequest, AgentStatus, Cancel, CommandExecutor, Executor};
+//! use treadmill_agent::{
+//!     AgentRequest, AgentStatus, Cancel, CommandExecutor, Executor, Sandbox,
+//! };
 //! use treadmill_core::{Config, Phase};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -71,6 +73,7 @@
 //!         workdir: &tree,
 //!         out_dir: &out,
 //!         time_left: Some(Duration::from_secs(30)),
+//!         sandbox: &Sandbox::None,
 //!     },
 //!     &Cancel::new(),
 //! )?;
@@ -110,7 +113,7 @@ pub use command::{
 };
 pub use error::AgentError;
 pub use prompt::{OPEN_BRACES, RenderError, Rendered, Template};
-pub use treadmill_proc::{Cancel, End};
+pub use treadmill_proc::{Cancel, End, Sandbox};
 
 /// Something that can do the work of a phase when given a prompt.
 pub trait Executor: Send + Sync {
@@ -159,6 +162,10 @@ pub struct AgentRequest<'a> {
     /// at the shorter of this and the executor's own time limit. `None`
     /// leaves only the executor's limit.
     pub time_left: Option<Duration>,
+    /// How the programs of the call are confined: the agent program
+    /// itself, or what the engine's own agent runs for a model. Each gets
+    /// the working tree to write in.
+    pub sandbox: &'a Sandbox,
 }
 
 /// How a call ended.

@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use treadmill_proc::{BASE_ENVIRONMENT, Cancel, Capture, End, Env, Limits, Spec, Stdin};
+use treadmill_proc::{BASE_ENVIRONMENT, Cancel, Capture, End, Env, Limits, Sandbox, Spec, Stdin};
 
 use crate::chat::ToolSpec;
 
@@ -139,6 +139,7 @@ pub struct Toolbox {
     scratch: PathBuf,
     limits: ToolLimits,
     run_allow: Vec<String>,
+    sandbox: Sandbox,
     serial: AtomicU64,
 }
 
@@ -180,8 +181,19 @@ impl Toolbox {
             scratch,
             limits,
             run_allow,
+            sandbox: Sandbox::None,
             serial: AtomicU64::new(0),
         })
+    }
+
+    /// The same functions with what `run` starts confined by `sandbox`,
+    /// which gives the program the working tree to write in. The functions
+    /// that read and write files are the engine's own code and stay as
+    /// they are: they keep to the tree by themselves.
+    #[must_use]
+    pub fn confined(mut self, sandbox: Sandbox) -> Self {
+        self.sandbox = sandbox;
+        self
     }
 
     /// The functions, as they are described to the model.
@@ -901,6 +913,7 @@ impl Toolbox {
                 max_bytes: keep,
             },
         };
+        let spec = self.sandbox.wrap(spec, &[&self.root]);
         let outcome = treadmill_proc::run(&spec, cancel);
         let read = |path: &Path| {
             let mut text = String::new();

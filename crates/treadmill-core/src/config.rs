@@ -55,9 +55,10 @@ use crate::select::SelectionPolicy;
 
 pub use executor::{
     AGENT_PHASES, ApiConfig, DEFAULT_API_IDLE_TIMEOUT, DEFAULT_API_MAX_TOKENS,
-    DEFAULT_API_MAX_TURNS, ExecutorConfig, Instructions, LAST_MESSAGE_FILE_PLACEHOLDER,
-    MAX_LIMIT_PATTERN_LEN, MAX_LIMIT_PATTERNS, MAX_RUN_ALLOW, PROMPT_FILE_PLACEHOLDER,
-    PhaseExecutors, PromptVia, UsageParser, is_loopback_http, preset_names, preset_text,
+    DEFAULT_API_MAX_TURNS, ExecutorConfig, ExecutorSandbox, Instructions,
+    LAST_MESSAGE_FILE_PLACEHOLDER, MAX_LIMIT_PATTERN_LEN, MAX_LIMIT_PATTERNS, MAX_RUN_ALLOW,
+    PROMPT_FILE_PLACEHOLDER, PhaseExecutors, PromptVia, UsageParser, is_loopback_http,
+    preset_names, preset_text,
 };
 use executor::{RawExecutor, RawPhase};
 
@@ -953,6 +954,24 @@ impl RawConfig {
 
         let sandbox = self.sandbox.check(problems);
         let (executors, phases) = executor::check(self.executors, self.phases, problems);
+        // As for the `[sandbox]` table itself: a key that only a
+        // confinement can enforce is an error where nothing is confined.
+        if sandbox.kind == SandboxKind::None {
+            for executor in &executors {
+                let set = [
+                    ("network", executor.sandbox.network.is_some()),
+                    ("read_only", !executor.sandbox.read_only.is_empty()),
+                    ("writable", !executor.sandbox.writable.is_empty()),
+                ];
+                for (key, _) in set.iter().filter(|(_, set)| *set) {
+                    problems.add(
+                        format!("executor.{}.{key}", executor.name),
+                        "this takes a confinement to enforce; set sandbox.kind = \"bwrap\" \
+                         or remove the key",
+                    );
+                }
+            }
+        }
         let forge = self.forge.check(problems);
         let merge = self.merge.check(forge.kind(), problems);
         let ledger = self.ledger.check(problems);
@@ -3047,6 +3066,47 @@ mod tests {
         assert_eq!(SandboxKind::None.as_str(), "none");
         assert_eq!(SandboxNetwork::Deny.as_str(), "deny");
         assert_eq!(SandboxNetwork::Host.as_str(), "host");
+    }
+
+    #[test]
+    fn an_executor_says_what_its_programs_get_beyond_the_common_confinement() {
+        let executor = "[executor.cloud]\nkind = \"command\"\nargv = [\"agent\"]\n";
+        let config = Config::from_toml_str(&format!(
+            "{MINIMAL}[sandbox]\nkind = \"bwrap\"\n{executor}network = \"deny\"\n\
+             read_only = [\"~/.tool\"]\nwritable = [\"~/.agent\", \"~/.agent\", \"/var/agent\"]\n"
+        ))
+        .unwrap();
+        let own = &config.executors[0].sandbox;
+        assert_eq!(own.network, Some(SandboxNetwork::Deny));
+        assert_eq!(own.read_only, ["~/.tool"]);
+        assert_eq!(own.writable, ["~/.agent", "/var/agent"]);
+        assert!(!own.is_default());
+
+        // Said nothing, the kind of executor decides.
+        let config =
+            Config::from_toml_str(&format!("{MINIMAL}[sandbox]\nkind = \"bwrap\"\n{executor}"))
+                .unwrap();
+        assert!(config.executors[0].sandbox.is_default());
+        assert_eq!(config.executors[0].sandbox.network, None);
+
+        // Without a confinement none of it can be enforced.
+        for (text, key) in [
+            ("network = \"host\"", "executor.cloud.network"),
+            ("read_only = [\"~/.tool\"]", "executor.cloud.read_only"),
+            ("writable = [\"~/.agent\"]", "executor.cloud.writable"),
+        ] {
+            assert_problem(&format!("{executor}{text}\n"), key, "takes a confinement");
+        }
+        assert_problem(
+            &format!("[sandbox]\nkind = \"bwrap\"\n{executor}network = \"lan\"\n"),
+            "executor.cloud.network",
+            "not a choice",
+        );
+        assert_problem(
+            &format!("[sandbox]\nkind = \"bwrap\"\n{executor}writable = [\"~/ok\", \"../up\"]\n"),
+            "executor.cloud.writable[1]",
+            "has to start with / or ~/",
+        );
     }
 
     #[test]

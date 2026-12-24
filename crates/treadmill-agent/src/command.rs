@@ -407,7 +407,7 @@ impl Executor for CommandExecutor {
         let spec = Spec {
             program: program.into(),
             args,
-            cwd: Some(workdir),
+            cwd: Some(workdir.clone()),
             stdin,
             env: Env {
                 inherit: BASE_ENVIRONMENT
@@ -435,6 +435,22 @@ impl Executor for CommandExecutor {
                 max_bytes: TRANSCRIPT_BYTES,
             },
         };
+        // Confined, the program sees the working tree and, of the record
+        // of the call, only what it is handed: the prompt to read, and the
+        // file for its last message to fill. That file has to be there to
+        // be handed over.
+        let mut writable = vec![workdir.as_path()];
+        let mut readable = Vec::new();
+        if !request.sandbox.is_none() {
+            if via_file {
+                readable.push(files.prompt.as_path());
+            }
+            if let Some(path) = &files.last_message {
+                write_private(path, b"").map_err(io_error("cannot write", path))?;
+                writable.push(path.as_path());
+            }
+        }
+        let spec = request.sandbox.wrap_with(spec, &writable, &readable);
         let outcome = treadmill_proc::run(&spec, cancel)?;
 
         // From here on the call has happened and has to be accounted for:

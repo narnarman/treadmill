@@ -35,8 +35,11 @@
 | `gate[].retries` | 정수 | `0` | 0에서 5. 재시도로 통과하면 "불안정"으로 기록 |
 | `gate[].parallel` | 참거짓 | `false` | 이웃한 `parallel` 게이트끼리 동시에 실행 |
 | `gate[].max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
-| `sandbox.kind` | `none`, `bwrap` | `"none"` | `bwrap`이면 게이트와 실험을 bubblewrap 안에서 돌린다: 읽기 전용 파일 시스템, 빈 홈 디렉터리, 보이지 않는 상태 디렉터리, 따로 쓰는 프로세스 번호. 쓸 수 있는 곳은 작업 트리와 실험의 결과 디렉터리뿐이다. 에이전트는 아직 가두지 않는다(M6 2부). `podman`은 아직 받지 않는다 |
-| `sandbox.network` | `deny`, `host` | `"deny"` | `kind = "bwrap"`일 때만 적을 수 있다. `deny`는 자기만의 루프백뿐, `host`는 제한 없음. `allowlist`는 아직 받지 않는다 |
+| `sandbox.kind` | `none`, `bwrap` | `"none"` | `bwrap`이면 게이트와 실험을 bubblewrap 안에서 돌린다: 읽기 전용 파일 시스템, 빈 홈 디렉터리, 보이지 않는 상태 디렉터리, 따로 쓰는 프로세스 번호. 쓸 수 있는 곳은 작업 트리와 실험의 결과 디렉터리뿐이다. 에이전트도 가둔다: 에이전트 프로그램과, 내장 에이전트가 모델의 요청으로 돌리는 프로그램. `podman`은 아직 받지 않는다 |
+| `sandbox.network` | `deny`, `host` | `"deny"` | `kind = "bwrap"`일 때만 적을 수 있다. `deny`는 자기만의 루프백뿐, `host`는 제한 없음. `allowlist`는 아직 받지 않는다. 게이트, 실험, 내장 에이전트가 돌리는 프로그램이 따른다 |
+| `executor.<이름>.network` | `deny`, `host` | 종류에 따라 | `sandbox.kind = "bwrap"`일 때만. 이 실행기의 프로그램이 닿는 네트워크. 적지 않으면 에이전트 프로그램(`command`)은 `host`(자기 서비스를 불러야 한다), 내장 에이전트(`openai-compat`)가 돌리는 프로그램은 `sandbox.network` |
+| `executor.<이름>.read_only` | 경로 목록 | `[]` | `sandbox.kind = "bwrap"`일 때만. `sandbox.read_only`에 더해 이 실행기의 프로그램만 읽는 경로 |
+| `executor.<이름>.writable` | 경로 목록 | `[]` | `sandbox.kind = "bwrap"`일 때만. 이 실행기의 프로그램이 쓰는 경로. 에이전트 프로그램이 로그인 정보와 설정을 두는 디렉터리를 여기에 적는다 |
 | `sandbox.read_only` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 홈 디렉터리 안에 있어도 읽게 해 줄 경로(예: `~/.cargo`, `~/.rustup`). `/`나 `~/`로 시작한다. 없는 경로는 빠진다 |
 | `sandbox.writable` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 작업 트리 말고도 쓰게 해 줄 경로(예: 빌드 캐시) |
 | `sandbox.env_allow` | 문자열 목록 | `[]` | 게이트에 추가로 넘길 환경 변수 이름 |
@@ -276,8 +279,8 @@ mirror_branch = "treadmill/ledger"   # treadmill/ 아래. 기본값이 이것
 
 - 모르는 키는 오류다. 오타가 조용히 무시되지 않게 한다. (M1)
 - `merge.mode = "auto"`인데 필수 게이트가 없으면 오류다. (M2) `review`에서 필수 게이트가 없으면 `doctor`가 경고한다.
-- `merge.mode = "auto"`이고 `sandbox.kind = "none"`이면 오류다. `i_understand_the_risk = true`로만 풀 수 있다. (M6 2부에서. 지금은 `doctor`의 경고다. 에이전트는 아직 가두지 못하므로, `auto`는 믿는 에이전트와 믿는 레포에서만 켠다.)
-- `sandbox.network`, `sandbox.read_only`, `sandbox.writable`은 `sandbox.kind = "bwrap"`일 때만 적을 수 있다. 가두지 않는 설정에 적으면 오류다. (M6 1부)
+- `merge.mode = "auto"`이고 `sandbox.kind = "none"`이면 오류다. `i_understand_the_risk = true`로만 풀 수 있다. (만들지 않았다. `doctor`의 경고로 둔다. 이유는 [11](11-milestones.md)의 M6 2부.)
+- `sandbox.network`, `sandbox.read_only`, `sandbox.writable`은 `sandbox.kind = "bwrap"`일 때만 적을 수 있다. 가두지 않는 설정에 적으면 오류다. 실행기의 `network`, `read_only`, `writable`도 같다. (M6 1부, 2부)
 - 지표의 이름은 `<실험 이름>.<키>`이고 그 실험이 설정에 있어야 한다. 없으면 오류다. 실험이 그 키를 실제로 내놓는지는 설정만으로 알 수 없다. `treadmill experiment run`으로 미리 보고, 캠페인에서는 판정에 끼는 지표에 값이 없으면 변경을 닫는다. (M3 4부)
 - `tolerance`는 `ratchet = true`와 함께만 쓴다. `at_least`가 `at_most`보다 크면 오류다. 실험과 지표의 이름은 겹칠 수 없다. (M3 4부)
 - 초안의 `[[experiment]]` 키 `parallel`과 `seed`는 받지 않는다. 모르는 키 오류가 된다([07](07-experiments-and-oracle.md) 3.3절). 내장 지표(`tests.count` 등)도 아직 없다.
