@@ -1,0 +1,37 @@
+# One tick of the campaign named after the "@". Started by treadmill@.timer.
+#
+# The campaign's state is /var/lib/treadmill/<name>. Settings that belong to
+# one machine (the forge token, PATH for the agent's CLI) go in
+# /etc/treadmill/<name>.env, readable by root only.
+
+[Unit]
+Description=Treadmill campaign %i: one tick
+Documentation=https://github.com/narnarman/treadmill/blob/main/docs/guide/cli.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=treadmill
+Group=treadmill
+StateDirectory=treadmill
+StateDirectoryMode=0750
+Environment=TREADMILL_CAMPAIGN=%i
+EnvironmentFile=-/etc/treadmill/%i.env
+ExecStart=/usr/bin/treadmill tick
+
+# 1: a step failed for an outside reason and the next tick tries again.
+# 4: the campaign is halted; treadmill-watchdog@.service is what reports it.
+# Neither is a failure of this unit. Anything else (a setting that cannot
+# be read, a damaged ledger) is, and shows in `systemctl --failed`.
+SuccessExitStatus=1 4
+
+# A tick takes as long as its work does. The engine's budgets bound it.
+TimeoutStartSec=infinity
+# Whatever the tick started ends with it.
+KillMode=control-group
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

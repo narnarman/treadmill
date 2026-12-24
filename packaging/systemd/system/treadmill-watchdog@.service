@@ -1,0 +1,32 @@
+# Says when the campaign named after the "@" has been quiet for too long.
+# Started by treadmill-watchdog@.timer, which is not the timer that wakes
+# the engine: this one is what notices when that one is gone.
+#
+# It fails, with exit code 7 and the reason in the journal, when a person
+# should look. To be told, add a drop-in that names a unit of yours:
+#
+#   [Unit]
+#   OnFailure=my-alert@%i.service
+#
+# To change the limits, replace ExecStart in a drop-in, for example
+#   ExecStart=
+#   ExecStart=/usr/bin/treadmill watchdog --no-progress 2h --max-wait 12h
+
+[Unit]
+Description=Treadmill campaign %i: check that it is not quiet for too long
+Documentation=https://github.com/narnarman/treadmill/blob/main/docs/guide/cli.md
+
+[Service]
+Type=oneshot
+User=treadmill
+Group=treadmill
+StateDirectory=treadmill
+StateDirectoryMode=0750
+Environment=TREADMILL_CAMPAIGN=%i
+ExecStart=/usr/bin/treadmill watchdog
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
