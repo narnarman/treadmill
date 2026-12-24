@@ -272,7 +272,7 @@ scratch/                               # git 출력, 커밋 메시지, HTTP 요�
 | HTTP | 시스템의 `curl` 호출 | 아래 9.1절. |
 | 직렬화 | serde, serde_json, toml | 저널은 JSONL, 설정은 TOML. |
 | CLI | clap | 자동 완성과 man 페이지 생성. |
-| 로그 | tracing | 구조화 로그, journald 연동. |
+| 로그 | 표준 오류의 줄 | 저널의 스트림일 때 줄마다 수준을 붙인다. 구조화된 기록은 원장이고, 기계가 읽는 출력은 명령의 `--json`이다. `tracing`은 들이지 않았다([11](11-milestones.md)의 M4 4부). |
 | 해시 | SHA-256 | 변조·손상 탐지 용도. 널리 검증됐고 도구 호환이 좋다. |
 | 테스트 | 표준 테스트, proptest | 속성 테스트로 저널과 상태 기계를 검증. |
 
