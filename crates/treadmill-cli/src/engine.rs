@@ -33,6 +33,7 @@ use treadmill_git::{Credential, Git, Options as GitOptions, is_valid_branch_name
 use treadmill_ledger::RunLock;
 use treadmill_proc::Cancel;
 
+use crate::alert::{WEBHOOK_ENV, Webhook};
 use crate::campaign::{AnchorPolicy, Campaign, Layout, replay_into};
 use crate::cli::TickArgs;
 use crate::commands::{Io, check_name, describe_halt, plural, report_open_notes};
@@ -527,6 +528,35 @@ pub(crate) fn tick(
     ended.failed.map_or(Ok(()), Err)
 }
 
+/// Sends what the tick recorded that a person should hear of to the
+/// webhook, when the machine has one. An alert that does not arrive is a
+/// warning and nothing more: the record is in the ledger, `status` shows
+/// it, and a halted campaign is what the watchdog reports for as long as
+/// it lasts.
+fn send_alerts(layout: &Layout, campaign: &mut Campaign, now: Timestamp, io: &mut Io<'_>) {
+    let alerts = campaign.take_alerts();
+    if alerts.is_empty() {
+        return;
+    }
+    let Some(webhook) = Webhook::to(
+        std::env::var_os(WEBHOOK_ENV).as_deref(),
+        &layout.root().join(SCRATCH_DIR),
+        Cancel::new(),
+    ) else {
+        return;
+    };
+    let name = campaign
+        .state()
+        .campaign
+        .as_ref()
+        .map_or_else(|| "?".to_owned(), |info| info.name.clone());
+    for alert in &alerts {
+        if let Err(why) = webhook.send(&name, now, alert) {
+            io.note(format_args!("warning: {why}"));
+        }
+    }
+}
+
 /// How a tick ended, for whoever decides when the next one is due.
 #[derive(Debug)]
 pub(crate) struct Ended {
@@ -640,6 +670,9 @@ pub(crate) fn tick_under(
             },
         )
     };
+    // What the tick handed over to a person is told whether or not the
+    // tick itself ended well: the records are made.
+    send_alerts(layout, &mut campaign, now, io);
     let report = result.map_err(from_engine)?;
     show_tick(&report, campaign.state(), args.json, io)?;
     // Said on standard error either way: a timer's log keeps it.

@@ -55,6 +55,29 @@ fn ends_the_loop(error: &CliError) -> bool {
     }
 }
 
+/// How many iterations the campaign has finished, as its snapshot says.
+///
+/// The limit on iterations is held against this and not against what each
+/// tick reports: a tick that finishes an iteration and then fails, say
+/// because the remote cannot be reached, reports nothing, and its
+/// iteration is in the ledger all the same.
+fn finished(layout: &Layout) -> Option<u64> {
+    let bytes = std::fs::read(layout.snapshot_path()).ok()?;
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    snapshot["state"]["totals"]["iterations"].as_u64()
+}
+
+/// How many of `limit` iterations are left, when `before` were finished at
+/// the start, `now` are finished, and the ticks reported `counted` in all.
+/// The snapshot is believed where it can be read.
+fn left_of(limit: u64, before: Option<u64>, now: Option<u64>, counted: u64) -> u64 {
+    let done = match (before, now) {
+        (Some(before), Some(now)) => now.saturating_sub(before).max(counted),
+        _ => counted,
+    };
+    limit.saturating_sub(done)
+}
+
 fn length(flag: &str, text: &str) -> Result<Duration, CliError> {
     parse_duration(text)
         .ok()
@@ -104,6 +127,8 @@ pub(crate) fn run(
         activity: &activity,
     };
     let mut left = args.max_iterations;
+    let finished_before = finished(layout);
+    let mut counted = 0_u64;
     // What the last tick said. A campaign that waits says the same thing
     // tick after tick, and a log should hold it once.
     let mut said: Option<(Vec<u8>, Vec<u8>)> = None;
@@ -163,9 +188,11 @@ pub(crate) fn run(
             return Err(error);
         }
 
-        if let Some(left) = &mut left {
-            *left = left.saturating_sub(iterations);
-            if *left == 0 {
+        counted = counted.saturating_add(iterations);
+        if let Some(limit) = args.max_iterations {
+            let remaining = left_of(limit, finished_before, finished(layout), counted);
+            left = Some(remaining);
+            if remaining == 0 {
                 break;
             }
         }
@@ -217,6 +244,19 @@ mod tests {
             SHORTEST_REST
         );
         assert_eq!(rest(Duration::from_millis(1), None, at(100)), SHORTEST_REST);
+    }
+
+    #[test]
+    fn iterations_a_failed_tick_finished_count_against_the_limit() {
+        // Every tick reported what it did.
+        assert_eq!(left_of(3, Some(10), Some(11), 1), 2);
+        // A tick finished one and then failed: it reported nothing, and
+        // the snapshot knows better.
+        assert_eq!(left_of(3, Some(10), Some(12), 1), 1);
+        assert_eq!(left_of(2, Some(10), Some(13), 0), 0);
+        // Without a snapshot the reports are what there is.
+        assert_eq!(left_of(3, None, Some(12), 1), 2);
+        assert_eq!(left_of(3, Some(10), None, 3), 0);
     }
 
     #[test]

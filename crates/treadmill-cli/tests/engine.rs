@@ -2046,6 +2046,246 @@ fn an_engine_that_stays_ends_on_a_signal_and_not_on_a_request_to_stop() {
     assert_eq!(wrong.code, USAGE, "{}", wrong.stderr);
 }
 
+/// Where a webhook would be: a web server on this machine that keeps what
+/// is posted to it. It runs until the test process ends.
+struct Inbox {
+    /// The address alerts are sent to. Its path is the secret part.
+    url: String,
+    posted: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    /// The status it answers with.
+    answer: std::sync::Arc<std::sync::atomic::AtomicU16>,
+}
+
+impl Inbox {
+    const SECRET: &str = "kept-out-of-every-output";
+
+    fn open() -> Self {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/hook/{}",
+            listener.local_addr().unwrap().port(),
+            Self::SECRET
+        );
+        let posted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let answer = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let (keep, status) = (posted.clone(), answer.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let body = loop {
+                    let Ok(read) = stream.read(&mut buffer) else {
+                        break None;
+                    };
+                    if read == 0 {
+                        break None;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    if request.len() >= end + 4 + length {
+                        break Some(request[end + 4..end + 4 + length].to_vec());
+                    }
+                };
+                if let Some(body) = body {
+                    keep.lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&body).unwrap());
+                }
+                let status = status.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        Self {
+            url,
+            posted,
+            answer,
+        }
+    }
+
+    fn env(&self) -> [(&str, &str); 1] {
+        [("TREADMILL_WEBHOOK_URL", self.url.as_str())]
+    }
+
+    /// The kinds of everything posted so far.
+    fn kinds(&self) -> Vec<String> {
+        self.posted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|alert| alert["kind"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn answer_with(&self, status: u16) {
+        self.answer
+            .store(status, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_change_left_to_a_person_is_told_to_the_webhook_and_its_address_is_shown_nowhere() {
+    let bench = Bench::new(&Cast::builder("cheater"));
+    let inbox = Inbox::open();
+    let tick = bench.run_with(&inbox.env(), &["tick", "--max-iterations", "1"]);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert_eq!(bench.outcomes(), ["escalated"]);
+
+    let posted = inbox.posted.lock().unwrap().clone();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    let alert = &posted[0];
+    assert_eq!(alert["kind"], "escalated");
+    assert_eq!(alert["iter"], 1);
+    assert_eq!(alert["campaign"], "demo");
+    assert_eq!(alert["source"], "treadmill");
+    assert_eq!(
+        alert["text"],
+        "[treadmill demo] Iteration 1 is left to a person: its change waits to be merged or \
+         turned down."
+    );
+    assert!(alert["at"].is_string(), "{alert}");
+
+    // A tick that records nothing of the kind sends nothing.
+    bench.run_with(&inbox.env(), &["tick"]);
+    assert_eq!(inbox.kinds(), ["escalated"]);
+
+    // The address is a secret: it is in no output and in no record.
+    assert!(!tick.stdout.contains(Inbox::SECRET) && !tick.stderr.contains(Inbox::SECRET));
+    let journal = fs::read_to_string(
+        bench
+            .state()
+            .join("ledger/journal-00000000000000000001.jsonl"),
+    )
+    .unwrap();
+    assert!(!journal.contains(Inbox::SECRET));
+
+    // A webhook that turns the alert down is a warning, and the work goes
+    // on as it would have.
+    let remote = bench.remote();
+    bench.git(
+        &remote,
+        &[
+            "update-ref",
+            "refs/heads/main",
+            "refs/heads/treadmill/i000001",
+        ],
+    );
+    inbox.answer_with(500);
+    let other = Bench::new(&Cast::builder("cheater"));
+    let tick = other.run_with(&inbox.env(), &["tick", "--max-iterations", "1"]);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert!(
+        tick.stderr
+            .contains("warning: the webhook answered 500 to the alert \"escalated\""),
+        "{}",
+        tick.stderr
+    );
+    assert!(!tick.stderr.contains(Inbox::SECRET));
+    assert_eq!(other.outcomes(), ["escalated"]);
+}
+
+#[test]
+fn a_halted_campaign_is_told_once_by_the_engine_and_then_by_the_watchdog_until_it_is_over() {
+    let bench = Bench::new(&Cast::all("noop"));
+    let inbox = Inbox::open();
+    let tick = bench.run_with(&inbox.env(), &["tick"]);
+    assert_eq!(tick.code, HALTED, "{}", tick.stderr);
+    assert_eq!(inbox.kinds(), ["halted"]);
+    let halted = inbox.posted.lock().unwrap()[0].clone();
+    assert!(
+        halted["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[treadmill demo] The campaign is halted: circuit breaker, after 3"),
+        "{halted}"
+    );
+    // Halted stays halted, and the engine does not say it twice.
+    bench.run_with(&inbox.env(), &["tick"]);
+    assert_eq!(inbox.kinds(), ["halted"]);
+
+    // The watchdog without --notify sends nothing and writes nothing.
+    let told = bench.state().join("watchdog.json");
+    let quiet = bench.run_with(&inbox.env(), &["watchdog", "--json"]);
+    assert_eq!(quiet.code, ALARM);
+    let said: Value = serde_json::from_str(&quiet.stdout).unwrap();
+    assert_eq!(said["alert"], "off");
+    assert!(!told.exists());
+
+    // A webhook that does not take the alert: the exit code is the alarm
+    // all the same, and nothing is remembered, so the next look tries
+    // again.
+    inbox.answer_with(503);
+    let failed = bench.run_with(&inbox.env(), &["watchdog", "--notify", "--json"]);
+    assert_eq!(failed.code, ALARM);
+    let said: Value = serde_json::from_str(&failed.stdout).unwrap();
+    assert_eq!(said["alert"], "failed");
+    assert!(
+        failed.stderr.contains("warning: the webhook answered 503"),
+        "{}",
+        failed.stderr
+    );
+    assert!(!failed.stderr.contains(Inbox::SECRET));
+    assert!(!told.exists());
+    inbox.posted.lock().unwrap().clear();
+    inbox.answer_with(200);
+
+    // With it, the trouble is sent, and not again a moment later.
+    let first = bench.run_with(&inbox.env(), &["watchdog", "--notify", "--json"]);
+    assert_eq!(first.code, ALARM);
+    let said: Value = serde_json::from_str(&first.stdout).unwrap();
+    assert_eq!(said["alert"], "sent");
+    let second = bench.run_with(&inbox.env(), &["watchdog", "--notify", "--json"]);
+    assert_eq!(
+        second.code, ALARM,
+        "the alarm does not depend on the webhook"
+    );
+    let said: Value = serde_json::from_str(&second.stdout).unwrap();
+    assert_eq!(said["alert"], "held");
+    assert_eq!(inbox.kinds(), ["deadman"]);
+    let deadman = inbox.posted.lock().unwrap()[0].clone();
+    assert!(
+        deadman["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[treadmill demo] the campaign is halted since "),
+        "{deadman}"
+    );
+    let memory: Value = serde_json::from_slice(&fs::read(&told).unwrap()).unwrap();
+    assert_eq!(
+        (&memory["about"], &memory["times"]),
+        (&json!("halted"), &json!(1))
+    );
+
+    // Without an address nothing is sent, and that is no error.
+    let off = bench.run(&["watchdog", "--notify", "--json"]);
+    assert_eq!(off.code, ALARM);
+    let said: Value = serde_json::from_str(&off.stdout).unwrap();
+    assert_eq!(said["alert"], "off");
+
+    // Somebody looks into it and resumes. That it is over is said once.
+    bench.ok(&["resume"]);
+    let over = bench.run_with(&inbox.env(), &["watchdog", "--notify", "--json"]);
+    assert_eq!(over.code, OK, "{}", over.stderr);
+    let said: Value = serde_json::from_str(&over.stdout).unwrap();
+    assert_eq!(said["alert"], "recovered");
+    assert!(!told.exists());
+    let again = bench.run_with(&inbox.env(), &["watchdog", "--notify", "--json"]);
+    let said: Value = serde_json::from_str(&again.stdout).unwrap();
+    assert_eq!(said["alert"], "none");
+    assert_eq!(inbox.kinds(), ["deadman", "recovered"]);
+}
+
 #[test]
 fn a_pause_lets_the_running_step_finish_and_loses_no_work() {
     let bench = patient_bench();

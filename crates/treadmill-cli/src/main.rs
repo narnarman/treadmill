@@ -5,6 +5,7 @@
 //! the campaign stands, pauses, stops and resumes it, checks its ledger and
 //! its configuration, and runs its gates by hand.
 
+mod alert;
 mod campaign;
 mod checks;
 mod cli;
