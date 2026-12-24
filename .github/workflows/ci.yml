@@ -70,9 +70,26 @@ jobs:
           sudo apt-get install --yes --no-install-recommends bubblewrap
           sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --unshare-user --unshare-pid --ro-bind / / -- /bin/true
+      # The bounds of a confined command are kept by a control group that
+      # the service manager of the user makes. The runner's user is not
+      # logged in, so its service manager has to be started for it.
+      - name: Start the service manager of the user
+        run: |
+          sudo loginctl enable-linger "$(id --user --name)"
+          runtime="/run/user/$(id --user)"
+          for _ in $(seq 1 30); do
+            test -S "$runtime/bus" && break
+            sleep 1
+          done
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+            systemd-run --user --scope --quiet --collect \
+            --property MemoryMax=64M --property CPUQuota=50% --property TasksMax=64 -- /bin/true
       - run: cargo +stable test --workspace --locked
         env:
           TREADMILL_REQUIRE_BWRAP: "1"
+          TREADMILL_REQUIRE_SCOPE: "1"
 
   msrv:
     name: test (minimum Rust)
@@ -94,9 +111,26 @@ jobs:
           sudo apt-get install --yes --no-install-recommends bubblewrap
           sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --unshare-user --unshare-pid --ro-bind / / -- /bin/true
+      # The bounds of a confined command are kept by a control group that
+      # the service manager of the user makes. The runner's user is not
+      # logged in, so its service manager has to be started for it.
+      - name: Start the service manager of the user
+        run: |
+          sudo loginctl enable-linger "$(id --user --name)"
+          runtime="/run/user/$(id --user)"
+          for _ in $(seq 1 30); do
+            test -S "$runtime/bus" && break
+            sleep 1
+          done
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+            systemd-run --user --scope --quiet --collect \
+            --property MemoryMax=64M --property CPUQuota=50% --property TasksMax=64 -- /bin/true
       - run: cargo "+$MSRV" test --workspace --locked
         env:
           TREADMILL_REQUIRE_BWRAP: "1"
+          TREADMILL_REQUIRE_SCOPE: "1"
 
   # The oldest git the engine accepts, as Ubuntu 22.04 packages it. Every
   # other job runs with the runner's git, which is years newer, so without

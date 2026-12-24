@@ -319,9 +319,26 @@ pub struct SandboxConfig {
     /// Paths a confined command may write, in addition to its working
     /// tree. Each is absolute or starts with `~/`.
     pub writable: Vec<String>,
+    /// Most bytes of memory one confined command and everything it starts
+    /// may hold. `None`: no bound.
+    pub memory_max: Option<u64>,
+    /// Most processor time of one confined command and everything it
+    /// starts, in hundredths of one processor. `None`: no bound.
+    pub cpu_percent: Option<u32>,
+    /// Most processes and threads of one confined command at a time.
+    /// `None`: no bound.
+    pub tasks_max: Option<u64>,
     /// Environment variables passed on to gates, in addition to the basic
     /// ones every command needs.
     pub env_allow: Vec<String>,
+}
+
+impl SandboxConfig {
+    /// Whether a confined command is bounded in what it uses.
+    #[must_use]
+    pub const fn is_bounded(&self) -> bool {
+        self.memory_max.is_some() || self.cpu_percent.is_some() || self.tasks_max.is_some()
+    }
 }
 
 /// How commands are confined.
@@ -800,12 +817,18 @@ struct RawSandbox {
     network: Option<String>,
     read_only: Option<Vec<String>>,
     writable: Option<Vec<String>>,
+    memory_max: Option<String>,
+    cpu_max: Option<String>,
+    tasks_max: Option<i64>,
     env_allow: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
 // Checking.
 // ---------------------------------------------------------------------------
+
+/// The most `sandbox.cpu_max` takes: a thousand processors.
+const MOST_CPU_PERCENT: u32 = 100_000;
 
 const NO_LIMIT_HINT: &str = "must be greater than 0; leave the key out for no limit";
 
@@ -1714,6 +1737,62 @@ impl RawSandbox {
         let read_only = paths("read_only", self.read_only);
         let writable = paths("writable", self.writable);
 
+        let memory_max = self.memory_max.and_then(|text| {
+            unenforced("memory_max", problems);
+            match parse_size(&text) {
+                Ok(0) => {
+                    problems.add("sandbox.memory_max", NO_LIMIT_HINT);
+                    None
+                }
+                Ok(bytes) => Some(bytes),
+                Err(why) => {
+                    problems.add("sandbox.memory_max", why);
+                    None
+                }
+            }
+        });
+        let cpu_percent = self.cpu_max.and_then(|text| {
+            unenforced("cpu_max", problems);
+            let percent = text
+                .trim()
+                .strip_suffix('%')
+                .and_then(|number| number.trim_end().parse::<u32>().ok());
+            match percent {
+                Some(0) => {
+                    problems.add("sandbox.cpu_max", NO_LIMIT_HINT);
+                    None
+                }
+                Some(percent) if percent <= MOST_CPU_PERCENT => Some(percent),
+                Some(_) => {
+                    problems.add(
+                        "sandbox.cpu_max",
+                        format!("{text:?} is more than {MOST_CPU_PERCENT}%"),
+                    );
+                    None
+                }
+                None => {
+                    problems.add(
+                        "sandbox.cpu_max",
+                        format!(
+                            "{text:?} is not a share of processor time; write hundredths of \
+                             one processor such as \"200%\" for two"
+                        ),
+                    );
+                    None
+                }
+            }
+        });
+        let tasks_max = self.tasks_max.and_then(|tasks| {
+            unenforced("tasks_max", problems);
+            match u64::try_from(tasks) {
+                Ok(tasks) if tasks > 0 => Some(tasks),
+                _ => {
+                    problems.add("sandbox.tasks_max", NO_LIMIT_HINT);
+                    None
+                }
+            }
+        });
+
         let mut env_allow = Vec::new();
         for (index, name) in self.env_allow.unwrap_or_default().into_iter().enumerate() {
             if !is_valid_env_name(&name) {
@@ -1731,6 +1810,9 @@ impl RawSandbox {
             network,
             read_only,
             writable,
+            memory_max,
+            cpu_percent,
+            tasks_max,
             env_allow,
         }
     }
@@ -3066,6 +3148,75 @@ mod tests {
         assert_eq!(SandboxKind::None.as_str(), "none");
         assert_eq!(SandboxNetwork::Deny.as_str(), "deny");
         assert_eq!(SandboxNetwork::Host.as_str(), "host");
+    }
+
+    #[test]
+    fn a_confinement_can_bound_what_a_command_uses() {
+        let bounded = |keys: &str| {
+            Config::from_toml_str(&format!("{MINIMAL}[sandbox]\nkind = \"bwrap\"\n{keys}"))
+        };
+        let config = bounded("").unwrap();
+        assert!(!config.sandbox.is_bounded());
+        assert_eq!(config.sandbox.memory_max, None);
+        assert_eq!(config.sandbox.cpu_percent, None);
+        assert_eq!(config.sandbox.tasks_max, None);
+
+        let config = bounded("memory_max = \"4G\"\ncpu_max = \"250%\"\ntasks_max = 512\n").unwrap();
+        assert!(config.sandbox.is_bounded());
+        assert_eq!(config.sandbox.memory_max, Some(4 << 30));
+        assert_eq!(config.sandbox.cpu_percent, Some(250));
+        assert_eq!(config.sandbox.tasks_max, Some(512));
+        for key in ["memory_max = \"1G\"", "cpu_max = \"50 %\"", "tasks_max = 1"] {
+            assert!(
+                bounded(&format!("{key}\n")).unwrap().sandbox.is_bounded(),
+                "{key}"
+            );
+        }
+
+        for (keys, at, why) in [
+            ("memory_max = \"4\"", "sandbox.memory_max", "has no unit"),
+            (
+                "memory_max = \"0G\"",
+                "sandbox.memory_max",
+                "greater than 0",
+            ),
+            (
+                "cpu_max = \"2\"",
+                "sandbox.cpu_max",
+                "hundredths of one processor",
+            ),
+            (
+                "cpu_max = \"1.5%\"",
+                "sandbox.cpu_max",
+                "hundredths of one processor",
+            ),
+            ("cpu_max = \"0%\"", "sandbox.cpu_max", "greater than 0"),
+            (
+                "cpu_max = \"100001%\"",
+                "sandbox.cpu_max",
+                "more than 100000%",
+            ),
+            ("tasks_max = 0", "sandbox.tasks_max", "greater than 0"),
+            ("tasks_max = -3", "sandbox.tasks_max", "greater than 0"),
+        ] {
+            let error = bounded(&format!("{keys}\n")).unwrap_err().to_string();
+            assert!(error.contains(at) && error.contains(why), "{keys}: {error}");
+        }
+
+        // Nothing keeps a bound where nothing is confined.
+        for keys in [
+            "memory_max = \"4G\"",
+            "cpu_max = \"100%\"",
+            "tasks_max = 64",
+        ] {
+            let error = Config::from_toml_str(&format!("{MINIMAL}[sandbox]\n{keys}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("takes a confinement to enforce"),
+                "{keys}: {error}"
+            );
+        }
     }
 
     #[test]

@@ -4764,6 +4764,169 @@ fn burglar(marker: &'static str, sandbox: &'static str) -> (Bench, String) {
     (bench, found)
 }
 
+/// A program named as the one that asks the service manager for a control
+/// group, in a directory to put first on the `PATH`. `body` is what it does
+/// once it has noted, in the file returned, what it was asked.
+fn scope_stand_in(bench: &Bench, body: &str) -> (String, PathBuf) {
+    let bin = bench.path("scope-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let asked = bench.path("scope-asked");
+    let program = bin.join("systemd-run");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n{{ echo \"$*\" | tr '\\n' ' '; echo; }} >> {}\n{body}\n",
+            asked.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    (path, asked)
+}
+
+const BOUNDS: &str =
+    "[sandbox]\nkind = \"bwrap\"\nmemory_max = \"2G\"\ncpu_max = \"150%\"\ntasks_max = 300\n";
+
+/// [`CONFINED`] with [`BOUNDS`] in its `[sandbox]` table.
+fn bounded_measures() -> &'static str {
+    let measures = CONFINED.replacen("[sandbox]\nkind = \"bwrap\"\n", BOUNDS, 1);
+    assert!(measures.contains("tasks_max"));
+    measures.leak()
+}
+
+#[test]
+fn a_bounded_campaign_runs_every_agent_gate_and_experiment_in_a_group_with_the_bounds() {
+    if !bwrap_runs() {
+        return;
+    }
+    let cast = Cast {
+        measures: bounded_measures(),
+        ..Cast::all("good")
+    };
+    let bench = Bench::outside_tmp(&cast);
+    // As the real one does: becomes what follows the first `--`.
+    let (path, asked) = scope_stand_in(
+        &bench,
+        "while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"",
+    );
+    let env = [("PATH", path.as_str())];
+
+    let check = bench
+        .run_with(
+            &env,
+            &["config", "check", "--config", "seed/treadmill.toml"],
+        )
+        .stdout;
+    assert!(
+        check.contains("each confined command: memory 2 GiB, processor time 150%, 300 tasks"),
+        "{check}"
+    );
+    let doctor = bench.run_with(&env, &["doctor"]);
+    assert_eq!(doctor.code, 0, "{}", doctor.stderr);
+    assert!(
+        doctor.stdout.contains(
+            "each confined command is bounded: memory 2 GiB, processor time 150%, 300 tasks"
+        ),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        !doctor.stdout.contains("no bound on memory"),
+        "{}",
+        doctor.stdout
+    );
+    fs::remove_file(&asked).unwrap();
+
+    let tick = bench.run_with(&env, &["tick", "--max-iterations", "1", "--json"]);
+    let tick: Value = serde_json::from_str(&tick.stdout).unwrap();
+    assert_eq!(tick["trouble"], Value::Null, "{tick}");
+    assert_eq!(tick["totals"]["merged"], 1, "{tick}");
+    assert_eq!(
+        bench.run_file(1, "build/check.1/confined.1.stdout"),
+        "nothing in reach\n"
+    );
+
+    // Everything that was confined was asked for with the bounds, and
+    // among it the agents, the gate and the experiment.
+    let asked = fs::read_to_string(&asked).unwrap();
+    let bounds = "--user --scope --quiet --collect --property MemoryMax=2147483648 \
+                  --property MemorySwapMax=0 --property CPUQuota=150% --property TasksMax=300 \
+                  -- bwrap ";
+    for line in asked.lines() {
+        assert!(line.starts_with(bounds), "{line}");
+    }
+    for of in [
+        "agents/good.sh",
+        "nothing in reach",
+        "metrics.json",
+        "exit 0",
+    ] {
+        assert!(
+            asked.lines().any(|line| line.contains(of)),
+            "nothing asked for {of:?}:\n{asked}"
+        );
+    }
+    bench.assert_ledger_is_sound();
+}
+
+#[test]
+fn bounds_that_cannot_be_kept_are_trouble_and_nothing_runs_unbounded() {
+    if !bwrap_runs() {
+        return;
+    }
+    let cast = Cast {
+        measures: bounded_measures(),
+        ..Cast::all("good")
+    };
+    let bench = Bench::outside_tmp(&cast);
+    // As on a machine where the user has no service manager.
+    let (path, asked) = scope_stand_in(
+        &bench,
+        "echo 'Failed to connect to bus: No medium found' >&2\nexit 1",
+    );
+    let env = [("PATH", path.as_str())];
+
+    let doctor = bench.run_with(&env, &["doctor"]);
+    assert_ne!(doctor.code, 0, "{}", doctor.stdout);
+    for part in [
+        "Failed to connect to bus: No medium found",
+        "systemd-run --user --scope",
+        "loginctl enable-linger",
+    ] {
+        assert!(doctor.stdout.contains(part), "{part:?}:\n{}", doctor.stdout);
+    }
+    // The confinement itself is there, and the finding does not blame it.
+    assert!(
+        doctor
+            .stdout
+            .contains("bwrap: agents, gates and experiments are confined"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        !doctor.stdout.contains("user.max_user_namespaces"),
+        "{}",
+        doctor.stdout
+    );
+
+    let tick = bench.run_with(&env, &["tick", "--max-iterations", "1", "--json"]);
+    let tick_json: Value = serde_json::from_str(&tick.stdout).unwrap();
+    let trouble = tick_json["trouble"].as_str().unwrap_or_default().to_owned();
+    assert!(trouble.contains("cannot confine"), "{tick_json}");
+    assert!(trouble.contains("Failed to connect to bus"), "{tick_json}");
+    assert_eq!(tick_json["totals"]["merged"], 0, "{tick_json}");
+    // Nothing but trial runs was asked for: no agent was started.
+    let asked = fs::read_to_string(&asked).unwrap();
+    assert!(
+        asked
+            .lines()
+            .all(|line| line.trim_end().ends_with("/bin/sh -c exit 0")),
+        "{asked}"
+    );
+    bench.assert_ledger_is_sound();
+}
+
 #[test]
 fn a_confined_agent_finds_nothing_to_take_and_leaves_nothing_behind() {
     if !bwrap_runs() {

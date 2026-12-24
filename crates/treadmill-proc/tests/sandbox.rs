@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use treadmill_proc::{
-    Bwrap, Cancel, Capture, End, Env, Limits, Network, Outcome, Sandbox, Spec, Stdin, run,
+    Bounds, Bwrap, Cancel, Capture, End, Env, Limits, Network, Outcome, Sandbox, Spec, Stdin, run,
 };
 
 fn sh(out: &Path, script: &str) -> Spec {
@@ -396,4 +396,201 @@ fn nothing_a_confined_child_started_outlives_it() {
 
 fn run_spec(spec: &Spec) -> Outcome {
     run(spec, &Cancel::new()).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Bounds. The first test needs only bubblewrap: a program of the test's own
+// stands in for the one that asks for a control group. The others need the
+// service manager of the user and say so where it is missing, unless
+// `TREADMILL_REQUIRE_SCOPE` is set, which the project's CI does.
+// ---------------------------------------------------------------------------
+
+fn bounded(bounds: Bounds) -> Sandbox {
+    Sandbox::Bwrap(Bwrap {
+        bounds,
+        ..Bwrap::default()
+    })
+}
+
+#[test]
+fn a_bounded_child_is_started_through_the_program_that_asks_for_its_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !bwrap_runs() {
+        return;
+    }
+    let bench = plain_dir();
+    let tree = bench.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    let asked = bench.path().join("asked");
+    // Says what it was asked and where it was told the session is, then
+    // becomes what follows the first `--`, as the real one does.
+    let stand_in = bench.path().join("stand-in");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\n\
+             {{ echo \"session ${{XDG_RUNTIME_DIR:-untold}}\"; \
+             for word in \"$@\"; do [ \"$word\" = -- ] && break; echo \"$word\"; done; }} > {}\n\
+             while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+            asked.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sandbox = bounded(Bounds {
+        program: stand_in.into(),
+        tasks_max: Some(99),
+        ..Bounds::default()
+    });
+    let out = plain_dir();
+    let mut spec = sh(
+        out.path(),
+        "echo \"inside ${XDG_RUNTIME_DIR:-untold} ${DBUS_SESSION_BUS_ADDRESS:-untold}\"; \
+         echo kept > kept.txt; exit 7",
+    );
+    spec.cwd = Some(tree.clone());
+    spec.env
+        .set
+        .push(("XDG_RUNTIME_DIR".into(), "/the/session".into()));
+    spec.env.set.push((
+        "DBUS_SESSION_BUS_ADDRESS".into(),
+        "unix:path=/the/session/bus".into(),
+    ));
+    let outcome = run_spec(&sandbox.wrap(spec, &[&tree]));
+
+    // The one that asks knew the session and was asked for the bound.
+    let asked = fs::read_to_string(&asked).unwrap();
+    assert_eq!(
+        lines(&asked),
+        [
+            "session /the/session",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--property",
+            "TasksMax=99",
+        ]
+    );
+    // The child ran confined, was not told the session, and its end is the
+    // end of the run.
+    assert_eq!(outcome.end, End::Exited { code: 7 });
+    let stdout = fs::read_to_string(out.path().join("stdout")).unwrap();
+    assert_eq!(stdout, "inside untold untold\n");
+    assert_eq!(fs::read_to_string(tree.join("kept.txt")).unwrap(), "kept\n");
+}
+
+/// Whether a trivial confined child runs here in a control group of its
+/// own. Says why not, once per test.
+fn scope_runs() -> bool {
+    if !bwrap_runs() {
+        return false;
+    }
+    let out = plain_dir();
+    let sandbox = bounded(Bounds {
+        tasks_max: Some(64),
+        ..Bounds::default()
+    });
+    let why = match run(&sandbox.wrap(sh(out.path(), "exit 0"), &[]), &Cancel::new()) {
+        Ok(outcome) if outcome.end == (End::Exited { code: 0 }) => return true,
+        Ok(outcome) => format!(
+            "{:?}: {}",
+            outcome.end,
+            String::from_utf8_lossy(&fs::read(out.path().join("stderr")).unwrap_or_default())
+        ),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        std::env::var_os("TREADMILL_REQUIRE_SCOPE").is_none(),
+        "a control group of the user's service manager is required here and cannot be had: {why}"
+    );
+    eprintln!("skipped: no control group can be had here: {why}");
+    false
+}
+
+#[test]
+fn a_bounded_child_cannot_start_more_tasks_than_it_was_given() {
+    if !scope_runs() {
+        return;
+    }
+    let tree = plain_dir();
+    let many = "n=0; while [ $n -lt 60 ]; do sleep 20 & started=\"$started $!\"; n=$((n+1)); \
+                done; echo started; kill $started; wait; exit 0";
+    let roomy = bounded(Bounds {
+        tasks_max: Some(400),
+        ..Bounds::default()
+    });
+    let run = confined(&roomy, many, &[tree.path()]);
+    assert_eq!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stderr);
+    assert_eq!(run.stdout, "started\n");
+
+    let tight = bounded(Bounds {
+        tasks_max: Some(20),
+        ..Bounds::default()
+    });
+    let started = Instant::now();
+    let run = confined(&tight, many, &[tree.path()]);
+    assert_ne!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stdout);
+    assert_ne!(run.stdout, "started\n");
+    assert!(run.stderr.to_lowercase().contains("fork"), "{}", run.stderr);
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn a_bounded_child_is_ended_when_it_takes_more_memory_than_it_was_given() {
+    if !scope_runs() {
+        return;
+    }
+    let tree = plain_dir();
+    // `tail` has to keep the one endless line it is reading.
+    let hungry = "head -c 300000000 /dev/zero | tail -c 1 | wc -c";
+    let roomy = bounded(Bounds {
+        memory_max: Some(2 << 30),
+        ..Bounds::default()
+    });
+    let run = confined(&roomy, hungry, &[tree.path()]);
+    assert_eq!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stderr);
+    assert_eq!(run.stdout.trim(), "1");
+
+    let tight = bounded(Bounds {
+        memory_max: Some(48 << 20),
+        ..Bounds::default()
+    });
+    let run = confined(&tight, hungry, &[tree.path()]);
+    // The kernel ended `tail`; nothing came out of it.
+    assert_eq!(run.stdout.trim(), "0", "{}", run.stderr);
+}
+
+#[test]
+fn a_bounded_child_gets_no_more_processor_time_than_it_was_given() {
+    if !scope_runs() {
+        return;
+    }
+    let tree = plain_dir();
+    // Spins for three seconds by the clock, then says how much processor
+    // time that took: `times` prints minutes and seconds for the shell and
+    // for what it started.
+    let spin =
+        "end=$(($(date +%s) + 3)); while [ \"$(date +%s)\" -lt \"$end\" ]; do :; done; times";
+    let seconds = |text: &str| -> f64 {
+        text.split_whitespace()
+            .map(|span| {
+                let (minutes, rest) = span.split_once('m').unwrap();
+                let seconds = rest.trim_end_matches('s').replace(',', ".");
+                minutes.parse::<f64>().unwrap() * 60.0 + seconds.parse::<f64>().unwrap()
+            })
+            .sum()
+    };
+    let tight = bounded(Bounds {
+        cpu_percent: Some(20),
+        ..Bounds::default()
+    });
+    let run = confined(&tight, spin, &[tree.path()]);
+    assert_eq!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stderr);
+    let used = seconds(&run.stdout);
+    // A fifth of a processor for three to four seconds.
+    assert!(used < 1.5, "used {used} seconds: {}", run.stdout);
+    assert!(used > 0.2, "used {used} seconds: {}", run.stdout);
 }
