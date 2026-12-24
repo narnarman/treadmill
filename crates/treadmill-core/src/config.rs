@@ -39,7 +39,9 @@ use crate::metrics::{
     RESERVED_EXPERIMENT_NAMES, is_valid_metric_key,
 };
 use crate::phase::Phase;
+use crate::plan::WorkKind;
 use crate::progress::NoProgressPolicy;
+use crate::select::SelectionPolicy;
 
 pub use executor::{
     AGENT_PHASES, ExecutorConfig, LAST_MESSAGE_FILE_PLACEHOLDER, MAX_LIMIT_PATTERN_LEN,
@@ -84,6 +86,8 @@ pub struct Config {
     /// How often the agent may be called within one phase to get the phase
     /// to pass. At least 1.
     pub max_agent_attempts: u32,
+    /// Which backlog item an iteration may take up.
+    pub selection: SelectionPolicy,
     /// The gates, in the order they are declared and run.
     pub gates: Vec<GateConfig>,
     /// The experiments, in the order they are declared and run.
@@ -672,6 +676,9 @@ struct RawLoop {
     breaker_threshold: Option<i64>,
     backoff_initial: Option<String>,
     backoff_max: Option<String>,
+    item_max_attempts: Option<i64>,
+    kind_max_streak: Option<i64>,
+    streak_kinds: Option<Vec<String>>,
     no_progress: Option<RawNoProgress>,
 }
 
@@ -734,7 +741,7 @@ struct RawSandbox {
 const NO_LIMIT_HINT: &str = "must be greater than 0; leave the key out for no limit";
 
 impl RawConfig {
-    fn check(self, problems: &mut Problems) -> Config {
+    fn check(mut self, problems: &mut Problems) -> Config {
         match self.version {
             Some(version) if version == i64::from(CONFIG_VERSION) => {}
             Some(version) => problems.add(
@@ -774,6 +781,7 @@ impl RawConfig {
                 "must be at least 1: a phase that may not call its agent cannot pass",
             );
         }
+        let selection = self.loop_control.selection(problems);
         let (policy, no_progress) = self.loop_control.check(budget, problems);
 
         let mut seen = BTreeSet::new();
@@ -865,6 +873,7 @@ impl RawConfig {
             policy,
             no_progress,
             max_agent_attempts,
+            selection,
             gates,
             experiments,
             metrics,
@@ -1075,6 +1084,56 @@ fn small_count(key: &str, value: Option<i64>, default: u32, problems: &mut Probl
 }
 
 impl RawLoop {
+    /// The keys that rule which backlog item may be taken up. They are
+    /// taken out of the table, and the rest is left for [`Self::check`].
+    fn selection(&mut self, problems: &mut Problems) -> SelectionPolicy {
+        let defaults = SelectionPolicy::default();
+        let item_max_attempts = small_count(
+            "loop.item_max_attempts",
+            self.item_max_attempts.take(),
+            defaults.item_max_attempts,
+            problems,
+        );
+        let kind_max_streak = small_count(
+            "loop.kind_max_streak",
+            self.kind_max_streak.take(),
+            defaults.kind_max_streak,
+            problems,
+        );
+        let streak_kinds = match self.streak_kinds.take() {
+            None => defaults.streak_kinds,
+            Some(names) => {
+                let mut kinds = Vec::new();
+                for (index, name) in names.iter().enumerate() {
+                    match WorkKind::parse(name) {
+                        Some(kind) if kinds.contains(&kind) => problems.add(
+                            format!("loop.streak_kinds[{index}]"),
+                            format!("{name:?} is in the list twice"),
+                        ),
+                        Some(kind) => kinds.push(kind),
+                        None => problems.add(
+                            format!("loop.streak_kinds[{index}]"),
+                            format!(
+                                "{name:?} is not a kind of work; expected one of {}",
+                                WorkKind::ALL
+                                    .iter()
+                                    .map(|kind| kind.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        ),
+                    }
+                }
+                kinds
+            }
+        };
+        SelectionPolicy {
+            item_max_attempts,
+            kind_max_streak,
+            streak_kinds,
+        }
+    }
+
     fn check(self, budget: BudgetPolicy, problems: &mut Problems) -> (Policy, NoProgressPolicy) {
         let defaults = Policy::default();
 
@@ -1985,6 +2044,7 @@ mod tests {
         assert!(config.executors.is_empty());
         assert_eq!(config.phases, None);
         assert_eq!(config.max_agent_attempts, DEFAULT_AGENT_ATTEMPTS);
+        assert_eq!(config.selection, SelectionPolicy::default());
         assert_eq!(config.forge, ForgeConfig::Local);
         assert_eq!(config.merge, MergeConfig::default());
     }
@@ -2394,6 +2454,48 @@ mod tests {
             let message = parse_size(text).unwrap_err();
             assert!(message.contains(needle), "{text:?}: {message}");
         }
+    }
+
+    #[test]
+    fn the_choice_of_work_can_be_tuned_and_switched_off() {
+        let config = parse(&format!(
+            "{MINIMAL}[loop]\nitem_max_attempts = 5\nkind_max_streak = 0\n\
+             streak_kinds = [\"test\", \"docs\"]\n"
+        ));
+        assert_eq!(
+            config.selection,
+            SelectionPolicy {
+                item_max_attempts: 5,
+                kind_max_streak: 0,
+                streak_kinds: vec![WorkKind::Test, WorkKind::Docs],
+            }
+        );
+        assert!(
+            parse(&format!("{MINIMAL}[loop]\nstreak_kinds = []\n"))
+                .selection
+                .streak_kinds
+                .is_empty()
+        );
+        assert_problem(
+            "[loop]\nitem_max_attempts = -1\n",
+            "loop.item_max_attempts",
+            "whole number",
+        );
+        assert_problem(
+            "[loop]\nkind_max_streak = -1\n",
+            "loop.kind_max_streak",
+            "whole number",
+        );
+        assert_problem(
+            "[loop]\nstreak_kinds = [\"docs\", \"poetry\"]\n",
+            "loop.streak_kinds[1]",
+            "not a kind of work",
+        );
+        assert_problem(
+            "[loop]\nstreak_kinds = [\"docs\", \"docs\"]\n",
+            "loop.streak_kinds[1]",
+            "twice",
+        );
     }
 
     #[test]
