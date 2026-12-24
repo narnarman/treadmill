@@ -384,10 +384,25 @@ pub fn classify(status: u16, retry_after: Option<&str>, body: &[u8]) -> ApiError
             String::new(),
         )
     });
+    // An error inside a stream that began well comes under status 200.
+    // What it is, is then in the error itself: `"code": 503`, or a name.
+    let named = |words: &[&str]| {
+        let names = format!("{kind_name} {code}").to_ascii_lowercase();
+        words.iter().any(|word| names.contains(word))
+    };
+    let status_meant = match code.parse::<u16>() {
+        Ok(inner) if status == 200 && (400..600).contains(&inner) => inner,
+        _ if status != 200 => status,
+        _ if named(&["rate_limit", "too_many_requests"]) => 429,
+        _ if named(&["unavailable", "overloaded", "server_error", "timeout"]) => 503,
+        _ if named(&["authentication", "permission", "invalid_api_key"]) => 401,
+        _ if named(&["not_found"]) => 404,
+        _ => status,
+    };
     let kind = if says_context_overflow(&message, &kind_name, &code) {
         ApiErrorKind::ContextOverflow
     } else {
-        match status {
+        match status_meant {
             401 | 403 => ApiErrorKind::Unauthorized,
             404 => ApiErrorKind::NotFound,
             429 => ApiErrorKind::RateLimited,
@@ -595,7 +610,6 @@ pub fn parse_stream(body: &[u8]) -> Result<Reply, ReplyError> {
     let mut usage = None;
     let mut done = false;
     let mut events = 0_u64;
-    let mut unreadable = None;
 
     // An event is the `data:` lines up to a blank line. Every server at
     // hand writes one line for an event, so a line is read as it comes and
@@ -617,12 +631,15 @@ pub fn parse_stream(body: &[u8]) -> Result<Reply, ReplyError> {
         }
         let event: Value = match serde_json::from_str(data) {
             Ok(event) => event,
-            Err(error) => {
-                if whole && unreadable.is_none() {
-                    unreadable = Some(format!("an event is not JSON: {error}"));
-                }
-                continue;
+            // Half a line is where the stream broke off. A whole line
+            // that cannot be read is a piece of the answer gone, and what
+            // comes after it is not the answer the model gave.
+            Err(error) if whole => {
+                return Err(ReplyError::Malformed(format!(
+                    "an event is not JSON: {error}"
+                )));
             }
+            Err(_) => continue,
         };
         if event.get("error").is_some_and(|error| !error.is_null()) {
             return Err(ReplyError::Refused(classify(200, None, data.as_bytes())));
@@ -668,7 +685,7 @@ pub fn parse_stream(body: &[u8]) -> Result<Reply, ReplyError> {
                 .any(|field| start.starts_with(field));
         return if is_stream {
             // A stream that said nothing an answer is made of.
-            Err(unreadable.map_or_else(nothing, ReplyError::Malformed))
+            Err(nothing())
         } else {
             // Not a stream. A server that ignores `stream` answers whole,
             // and one that refuses answers with an error object.
@@ -988,6 +1005,48 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // An error in a stream says in itself what it is.
+        for (event, kind) in [
+            (
+                r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#,
+                ApiErrorKind::Unavailable,
+            ),
+            (
+                r#"{"error":{"message":"slow down","type":"rate_limit_exceeded"}}"#,
+                ApiErrorKind::RateLimited,
+            ),
+            (
+                r#"{"error":{"message":"overloaded","type":"overloaded_error"}}"#,
+                ApiErrorKind::Unavailable,
+            ),
+            (
+                r#"{"error":{"message":"bad key","code":"invalid_api_key"}}"#,
+                ApiErrorKind::Unauthorized,
+            ),
+            (
+                r#"{"error":{"message":"no such model","code":"model_not_found"}}"#,
+                ApiErrorKind::NotFound,
+            ),
+            (r#"{"error":{"message":"no"}}"#, ApiErrorKind::Rejected),
+            (r#"{"error":"plain words"}"#, ApiErrorKind::Rejected),
+        ] {
+            match parse_stream(&stream(&[event])) {
+                Err(ReplyError::Refused(error)) => {
+                    assert_eq!(error.kind, kind, "{event}");
+                    assert_eq!(error.status, 200);
+                }
+                other => panic!("{event}: {other:?}"),
+            }
+        }
+        // A whole event that cannot be read is not passed over, whatever
+        // comes after it: a piece of the answer is gone.
+        let body = stream(&[
+            r#"{"choices":[{"delta":{"content":"rm -rf build"}}]}"#,
+            r#"{"choices":[{"delta":{"content":" --dry-"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ]);
+        assert!(matches!(parse_stream(&body), Err(ReplyError::Malformed(_))));
         // A server that does not stream answers whole.
         let whole = br#"{"choices":[{"message":{"content":"Done."},"finish_reason":"stop"}]}"#;
         assert_eq!(parse_stream(whole).unwrap().content, "Done.");
