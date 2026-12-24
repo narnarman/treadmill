@@ -393,7 +393,8 @@ impl BudgetPolicy {
 }
 
 /// One slice of the daily window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowEntry {
     /// Time of the latest charge in the slice.
     pub at: Timestamp,
@@ -402,7 +403,8 @@ pub struct WindowEntry {
 }
 
 /// What the campaign has spent, beyond the open iteration.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BudgetState {
     /// Since the campaign was created.
     pub total: Usage,
