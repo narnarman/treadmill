@@ -413,6 +413,38 @@ fn nothing_is_left_in_the_scratch_directory() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+#[test]
+fn packing_leaves_no_loose_object_and_loses_none() {
+    let fixture = Fixture::new();
+    let (tree, base) = fixture.worktree();
+    write(&tree, "a.txt", "a\n");
+    let kept = fixture.git.commit_all(&tree, "Add a\n").unwrap().commit;
+    // A snapshot no branch leads to: only a record of the campaign names it.
+    write(&tree, "b.txt", "b\n");
+    let adrift = fixture.git.stage_all(&tree).unwrap();
+    fixture.git.restore_worktree(&tree).unwrap();
+
+    let repo = fixture.repo();
+    let before = fixture.git.loose_objects(&repo).unwrap();
+    assert!(before >= 4, "{before}");
+    fixture.git.pack(&repo).unwrap();
+    // Git packs what drifts only into a repository that has a pack, so
+    // the first time the snapshot's own two objects stay as they are.
+    assert!(fixture.git.loose_objects(&repo).unwrap() <= 2);
+
+    assert_eq!(fixture.git.head(&tree).unwrap(), kept);
+    assert!(fixture.git.is_ancestor(&repo, &base, &kept).unwrap());
+    // The tree that drifts is still there, and the tree can be put back to it.
+    fixture.git.restore_snapshot(&tree, &adrift).unwrap();
+    assert_eq!(fs::read_to_string(tree.join("b.txt")).unwrap(), "b\n");
+    // The second time they are packed too, and still there.
+    fixture.git.pack(&repo).unwrap();
+    assert_eq!(fixture.git.loose_objects(&repo).unwrap(), 0);
+    fixture.git.restore_worktree(&tree).unwrap();
+    fixture.git.restore_snapshot(&tree, &adrift).unwrap();
+    assert_eq!(fs::read_to_string(tree.join("b.txt")).unwrap(), "b\n");
+}
+
 // ---------------------------------------------------------------------------
 // The engine's repository.
 // ---------------------------------------------------------------------------

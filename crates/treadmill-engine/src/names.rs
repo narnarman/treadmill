@@ -99,11 +99,25 @@ pub fn control_marker(campaign: &str) -> String {
     format!("treadmill:control:{}", campaign.replace('-', "_"))
 }
 
+/// The directory of all run files, relative to the state directory.
+pub const RUNS_DIR: &str = "runs";
+
 /// Where the files of a run are kept, relative to the state directory:
 /// `runs/i000007/build`.
 #[must_use]
 pub fn run_dir(iter: u64, part: &str) -> String {
     format!("runs/i{iter:06}/{part}")
+}
+
+/// The iteration a directory below `runs` belongs to: 7 for `i000007`.
+/// `None` for a name the engine did not give.
+#[must_use]
+pub fn run_of(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('i')?;
+    if digits.len() < 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// The summary of a finished iteration, relative to the state directory:
@@ -145,6 +159,16 @@ pub fn is_bookkeeping(path: &str, iter: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_directory_names_its_iteration_and_nothing_else_does() {
+        assert_eq!(run_of("i000007"), Some(7));
+        assert_eq!(run_of("i1234567"), Some(1_234_567));
+        assert_eq!(run_dir(7, "build"), format!("{RUNS_DIR}/i000007/build"));
+        for other in ["", "i", "i7", "000007", "i00000x", "i000007.bak", "notes"] {
+            assert_eq!(run_of(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn every_name_comes_from_the_number() {

@@ -510,6 +510,42 @@ impl Git {
         Ok(true)
     }
 
+    /// How many objects of the repository are files of their own, outside
+    /// any pack.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git fails or its answer cannot be read.
+    pub fn loose_objects(&self, repo: &Path) -> Result<u64, Error> {
+        let output = self.run_ok(repo, &["count-objects"], Reach::Local)?;
+        // `4153 objects, 16612 kilobytes`
+        output
+            .text()
+            .split_whitespace()
+            .next()
+            .and_then(|count| count.parse().ok())
+            .ok_or_else(|| output.unexpected("a count of objects"))
+    }
+
+    /// Puts every object of the repository into one pack. Nothing is
+    /// thrown away: an object no branch leads to any more is packed with
+    /// the rest (`--keep-unreachable`), since a record of the campaign may
+    /// still name it. (Git packs such objects only into a repository that
+    /// already has a pack, so the first call leaves them loose and the
+    /// next one packs them.) The command runs to its end in the foreground.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git fails.
+    pub fn pack(&self, repo: &Path) -> Result<(), Error> {
+        self.run_ok(
+            repo,
+            &["repack", "-a", "-d", "-l", "--keep-unreachable", "--quiet"],
+            Reach::Local,
+        )?;
+        Ok(())
+    }
+
     /// Deletes a branch the engine owns from the remote. Returns whether
     /// there was one.
     ///

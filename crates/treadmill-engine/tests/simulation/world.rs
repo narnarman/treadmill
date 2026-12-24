@@ -1378,6 +1378,11 @@ impl Host for Sim {
         Path::new("/sim/state").join(relative)
     }
 
+    fn forget_runs(&self, _before: u64) -> Result<u64, PortError> {
+        // The simulated records are kept whole: tests read them afterwards.
+        Ok(0)
+    }
+
     fn write_record(&self, relative: &str, content: &[u8]) -> Result<(), PortError> {
         self.effect(|inner| {
             inner.records.insert(relative.to_owned(), content.to_vec());
@@ -1648,6 +1653,10 @@ impl Workspace for Sim {
             inner.remote.remove(&names::branch(iter));
             Ok(())
         })
+    }
+
+    fn tidy(&self) -> Result<bool, PortError> {
+        Ok(false)
     }
 
     fn drop_local_branch(&self, iter: u64) -> Result<(), PortError> {

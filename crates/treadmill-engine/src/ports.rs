@@ -103,6 +103,15 @@ pub trait Host {
     /// as `runs/i000007/build`. The directory need not exist yet.
     fn run_dir(&self, relative: &str) -> PathBuf;
 
+    /// Removes the run files of every iteration before `before` and returns
+    /// how many iterations lost theirs. The journal keeps what happened;
+    /// these are the transcripts and reports beside it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a directory cannot be read or removed.
+    fn forget_runs(&self, before: u64) -> Result<u64, PortError>;
+
     /// Writes a file below the state directory, replacing what is there.
     /// These files are derived: reports and summaries for people and for
     /// the next planner, and measurements kept so that a commit is not
@@ -397,6 +406,16 @@ pub trait Workspace {
     ///
     /// Returns an error when the remote cannot be reached.
     fn drop_remote_branch(&self, iter: u64) -> Result<(), PortError>;
+
+    /// Keeps the repository from turning into a great many small files:
+    /// packs its objects once enough of them lie loose. Returns whether it
+    /// packed. Nothing is thrown away. Called between iterations, when no
+    /// working tree is in use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the repository cannot be looked at or packed.
+    fn tidy(&self) -> Result<bool, PortError>;
 
     /// Deletes the iteration's branch here, if it is there. The working
     /// tree must be gone first.
