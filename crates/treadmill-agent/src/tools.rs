@@ -24,6 +24,7 @@
 //!   command is split into words here, and its first word must be on the
 //!   list. With an empty list the function is not offered at all.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -698,14 +699,41 @@ impl Toolbox {
         if !matches!(outcome.ok()?.end, End::Exited { code: 0 }) {
             return None;
         }
+        // Git lists what its index names, whatever is on the disk now: a
+        // directory that was replaced by a link still has its files
+        // listed, and opening one of those would follow the link out of
+        // the tree. A walk never goes into a link, and neither does this.
+        let mut real: HashMap<PathBuf, bool> = HashMap::new();
         Some(
             listed
                 .ok()?
                 .split(|byte| *byte == 0)
                 .filter(|name| !name.is_empty())
-                .map(|name| self.root.join(std::ffi::OsStr::from_bytes(name)))
+                .map(|name| Path::new(std::ffi::OsStr::from_bytes(name)))
+                .filter(|name| {
+                    name.parent()
+                        .is_none_or(|parent| self.is_real_directory(parent, &mut real))
+                })
+                .map(|name| self.root.join(name))
                 .collect(),
         )
+    }
+
+    /// Whether `relative`, a path below the root, is a directory with no
+    /// symbolic link on the way to it. `known` remembers the answers.
+    fn is_real_directory(&self, relative: &Path, known: &mut HashMap<PathBuf, bool>) -> bool {
+        if relative.as_os_str().is_empty() {
+            return true;
+        }
+        if let Some(answer) = known.get(relative) {
+            return *answer;
+        }
+        let answer = relative
+            .parent()
+            .is_none_or(|parent| self.is_real_directory(parent, known))
+            && fs::symlink_metadata(self.root.join(relative)).is_ok_and(|meta| meta.is_dir());
+        known.insert(relative.to_owned(), answer);
+        answer
     }
 
     /// Puts `content` in the place of a file in one step, so that a reader

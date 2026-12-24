@@ -814,3 +814,55 @@ fn a_search_in_a_working_tree_of_git_leaves_out_what_git_ignores() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+#[test]
+fn a_search_does_not_follow_a_tracked_directory_that_became_a_link() {
+    let bench = Bench::new();
+    let tree = bench.tree();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", bench.dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=A Person"])
+            .args(["-c", "user.email=person@example.invalid"])
+            .current_dir(&tree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    fs::create_dir_all(tree.join("src/deep")).unwrap();
+    fs::create_dir_all(tree.join("docs")).unwrap();
+    fs::write(tree.join("src/secret.txt"), "the needle, in the tree\n").unwrap();
+    fs::write(tree.join("src/deep/secret.txt"), "the needle, deeper\n").unwrap();
+    fs::write(tree.join("docs/note.txt"), "the needle, in a note\n").unwrap();
+    git(&["init", "--quiet"]);
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "--message", "seed"]);
+
+    // Outside the tree: files of the same names, which git's list still
+    // names once the directory is a link to here.
+    let outside = bench.dir.path().join("outside");
+    fs::create_dir_all(outside.join("deep")).unwrap();
+    fs::write(outside.join("secret.txt"), "the needle, somebody else's\n").unwrap();
+    fs::write(outside.join("deep/secret.txt"), "the needle, theirs too\n").unwrap();
+    fs::remove_dir_all(tree.join("src")).unwrap();
+    symlink(&outside, tree.join("src")).unwrap();
+
+    let found = bench.done("search", json!({"text": "needle"}));
+    assert_eq!(
+        found.lines().collect::<Vec<_>>(),
+        ["docs/note.txt:1: the needle, in a note"],
+        "{found}"
+    );
+    // Asked for by name, the link is refused as every path through a link
+    // out of the tree is.
+    let refused = bench.failed("search", json!({"text": "needle", "path": "src"}));
+    assert!(refused.contains("leads out of the repository"), "{refused}");
+}
