@@ -19,7 +19,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use treadmill_agent::{AgentError, AgentOutcome, AgentRequest, CommandExecutor, Executor as _};
+use treadmill_agent::{
+    AgentError, AgentOutcome, AgentRequest, ApiExecutor, CommandExecutor, Executor as _,
+};
 use treadmill_core::{ExecutorConfig, PathChange, Timestamp};
 use treadmill_git::{ChangeKind, EntryKind, Error as GitError, Git, Merged, Oid};
 use treadmill_ledger::write_atomic;
@@ -34,6 +36,7 @@ use crate::ports::{
     Changed, Host, JournalMirror, MirrorState, PortError, Runner, StopRequest, TakeIn, Workspace,
     below,
 };
+use crate::wire::CurlWire;
 
 /// The engine's bare repository, below the state directory.
 pub const REPO_DIR: &str = "repo";
@@ -645,7 +648,25 @@ impl Runner for ProcessRunner {
         request: &AgentRequest<'_>,
         cancel: &Cancel,
     ) -> Result<AgentOutcome, AgentError> {
-        CommandExecutor::new(executor.clone()).run(request, cancel)
+        let Some(api) = &executor.api else {
+            return CommandExecutor::new(executor.clone()).run(request, cancel);
+        };
+        // Read at the moment of the call, so that a key that was changed
+        // is the one that is used.
+        let key = match &api.api_key_env {
+            None => None,
+            Some(variable) => match std::env::var(variable) {
+                Ok(key) if !key.trim().is_empty() => Some(key.trim().to_owned()),
+                _ => {
+                    return Err(AgentError::InvalidRequest(format!(
+                        "the executor {} takes its key from the environment variable \
+                         {variable}, which is not set for this process",
+                        executor.name
+                    )));
+                }
+            },
+        };
+        ApiExecutor::new(executor.clone(), &CurlWire, key).run(request, cancel)
     }
 }
 

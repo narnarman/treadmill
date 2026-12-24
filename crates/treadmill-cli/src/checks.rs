@@ -166,6 +166,35 @@ fn describe_executor(executor: &ExecutorConfig) -> String {
     if let Some((preset, version)) = &executor.preset {
         text.push_str(&format!("preset {preset} v{version}, "));
     }
+    if let Some(api) = &executor.api {
+        text.push_str(&format!(
+            "asks the model {} at {}, {}, at most {} turns, {} tokens and {}",
+            api.model,
+            api.base_url,
+            match &api.api_key_env {
+                Some(variable) => format!("key from {variable}"),
+                None => "without a key".to_owned(),
+            },
+            api.max_turns,
+            api.max_tokens,
+            human_duration(executor.timeout)
+        ));
+        if let Some(window) = api.context_window {
+            text.push_str(&format!(", context of {window} tokens"));
+        }
+        if let Some(idle) = executor.idle_timeout {
+            text.push_str(&format!(
+                ", gives up after {} of silence",
+                human_duration(idle)
+            ));
+        }
+        if api.run_allow.is_empty() {
+            text.push_str(", may run no programs");
+        } else {
+            text.push_str(&format!(", may run {}", api.run_allow.join(", ")));
+        }
+        return text;
+    }
     let command: Vec<String> = executor
         .argv
         .iter()

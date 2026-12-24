@@ -4229,3 +4229,219 @@ fn a_state_directory_given_as_a_relative_path_is_the_same_directory() {
     assert!(history.stdout.contains("escalated"), "{}", history.stdout);
     assert_eq!(history.stderr, "");
 }
+
+// ---------------------------------------------------------------------------
+// A builder that is a model on a server (kind = "openai-compat")
+// ---------------------------------------------------------------------------
+
+/// A server on this machine that plays a model for the builder. It lists
+/// its one model, and answers each question with the next of `answers`:
+/// the calls the model makes in that turn. Returns the `base_url` and what
+/// the questions were.
+fn model_server(
+    listed: &'static str,
+    answers: Vec<Vec<(&'static str, Value)>>,
+) -> (String, std::sync::mpsc::Receiver<Value>) {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (asked, questions) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut answers = answers.into_iter();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut bytes = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let (head, body) = loop {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length: usize = head
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:").map(str::to_owned))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    if body.len() >= length {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                }
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                if count == 0 {
+                    break (text, String::new());
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+            };
+            let content = if head.starts_with("GET /v1/models ") {
+                json!({"object": "list", "data": [{"id": listed, "object": "model"}]}).to_string()
+            } else {
+                let _ = asked.send(serde_json::from_str(&body).unwrap_or(Value::Null));
+                let calls: Vec<Value> = answers
+                    .next()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (name, arguments))| {
+                        json!({"id": format!("call_{index}"), "type": "function",
+                               "function": {"name": name, "arguments": arguments.to_string()}})
+                    })
+                    .collect();
+                json!({
+                    "id": "c", "object": "chat.completion", "model": listed,
+                    "choices": [{"index": 0, "finish_reason": "tool_calls",
+                        "message": {"role": "assistant", "content": null, "tool_calls": calls}}],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 40, "total_tokens": 540}
+                })
+                .to_string()
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\n\r\n{content}",
+                    content.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (base_url, questions)
+}
+
+/// A campaign whose planner and reviewer are the usual stand-ins and whose
+/// builder asks `model` at `base_url`.
+fn bench_with_a_model_as_builder(base_url: &str, model: &str) -> Bench {
+    let cast = Cast::all("good");
+    let bench = Bench::unattached(&cast);
+    let seed = bench.path("seed");
+    let config = cast.config();
+    let from = config.find("[executor.builder]").unwrap();
+    let to = config.find("[executor.reviewer]").unwrap();
+    let config = format!(
+        "{}[executor.builder]\nkind = \"openai-compat\"\nbase_url = \"{base_url}\"\n\
+         model = \"{model}\"\ncontext_window = 8192\ntimeout = \"1m\"\n\n{}",
+        &config[..from],
+        &config[to..]
+    );
+    fs::write(seed.join("treadmill.toml"), config).unwrap();
+    bench.git(
+        &seed,
+        &["commit", "--quiet", "--all", "--message", "a model builds"],
+    );
+    bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+    let remote = bench.remote();
+    bench.ok(&[
+        "init",
+        "--campaign",
+        "demo",
+        "--mission",
+        MISSION,
+        "--repo",
+        remote.to_str().unwrap(),
+    ]);
+    bench
+}
+
+#[test]
+fn a_model_on_a_server_builds_and_its_work_is_merged() {
+    let writes = |name: &'static str| {
+        vec![(
+            "write_file",
+            json!({"path": format!("src/{name}.txt"), "content": format!("the work of {name}\n")}),
+        )]
+    };
+    let finishes = || vec![("finish", json!({"summary": "Wrote the file."}))];
+    let (base_url, questions) = model_server(
+        "stand-in",
+        vec![
+            writes("task-000001"),
+            finishes(),
+            writes("task-000002"),
+            finishes(),
+        ],
+    );
+    let bench = bench_with_a_model_as_builder(&base_url, "stand-in");
+
+    let check = bench
+        .ok(&["config", "check", "--config", "seed/treadmill.toml"])
+        .stdout;
+    assert!(
+        check.contains("builder: asks the model stand-in at http://127.0.0.1"),
+        "{check}"
+    );
+    assert!(check.contains("may run no programs"), "{check}");
+    let doctor = bench.ok(&["doctor"]).stdout;
+    assert!(
+        doctor.contains("builder: the model stand-in at http://127.0.0.1"),
+        "{doctor}"
+    );
+    assert!(
+        doctor.ends_with("everything a tick needs is in place\n"),
+        "{doctor}"
+    );
+    // The doctor asked for the list of models and asked no model anything.
+    assert!(questions.try_recv().is_err());
+
+    let tick: Value = serde_json::from_str(
+        &bench
+            .ok(&["tick", "--max-iterations", "2", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(tick["totals"]["merged"], 2, "{tick}");
+    assert_eq!(bench.outcomes(), ["merged"; 2]);
+    let remote = bench.remote();
+    for name in ["task-000001", "task-000002"] {
+        assert_eq!(
+            bench.git(&remote, &["show", &format!("main:src/{name}.txt")]),
+            format!("the work of {name}")
+        );
+    }
+
+    // Two questions per iteration, and the task of the build phase in the
+    // first of them.
+    let questions: Vec<Value> = questions.try_iter().collect();
+    assert_eq!(questions.len(), 4);
+    assert_eq!(questions[0]["model"], "stand-in");
+    assert_eq!(questions[0]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(questions[1]["messages"].as_array().unwrap().len(), 4);
+    // The record of the call is where the record of an agent program is.
+    let record = bench.state().join("runs/i000001/build");
+    let transcript = fs::read_to_string(record.join("build.1.stdout")).unwrap();
+    assert!(
+        transcript.contains("the work of task-000001"),
+        "{transcript}"
+    );
+    let log = fs::read_to_string(record.join("build.1.stderr")).unwrap();
+    assert!(log.contains("ended as finished after 2 turns"), "{log}");
+}
+
+#[test]
+fn the_doctor_says_when_the_model_server_is_missing_or_lacks_the_model() {
+    // A server that has another model.
+    let (base_url, _questions) = model_server("another-model", Vec::new());
+    let bench = bench_with_a_model_as_builder(&base_url, "stand-in");
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, FAILURE, "{}", doctor.stdout);
+    assert!(
+        doctor
+            .stdout
+            .contains("does not list the model stand-in. It has: another-model"),
+        "{}",
+        doctor.stdout
+    );
+
+    // No server at all: a port that was taken and let go again.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let bench = bench_with_a_model_as_builder(&format!("http://127.0.0.1:{port}/v1"), "stand-in");
+    let doctor = bench.run(&["doctor"]);
+    assert_eq!(doctor.code, FAILURE, "{}", doctor.stdout);
+    assert!(
+        doctor.stdout.contains("gives no answer"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(doctor.stdout.contains("Is it running"), "{}", doctor.stdout);
+}

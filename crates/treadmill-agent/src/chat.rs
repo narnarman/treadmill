@@ -75,7 +75,9 @@ pub enum Message {
 }
 
 impl Message {
-    fn to_json(&self) -> Value {
+    /// The message as the API writes it.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
         match self {
             Self::System(text) => json!({"role": "system", "content": text}),
             Self::User(text) => json!({"role": "user", "content": text}),

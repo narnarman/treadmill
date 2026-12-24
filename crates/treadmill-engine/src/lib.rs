@@ -28,6 +28,7 @@ mod report;
 mod run;
 mod steering;
 mod tick;
+pub mod wire;
 pub mod world;
 
 pub use error::EngineError;

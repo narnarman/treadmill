@@ -81,11 +81,11 @@ impl CommandExecutor {
     }
 }
 
-fn invalid(message: String) -> AgentError {
+pub(crate) fn invalid(message: String) -> AgentError {
     AgentError::InvalidRequest(message)
 }
 
-fn io_error(what: &'static str, path: &Path) -> impl FnOnce(io::Error) -> AgentError {
+pub(crate) fn io_error(what: &'static str, path: &Path) -> impl FnOnce(io::Error) -> AgentError {
     let path = path.to_owned();
     move |source| AgentError::Io { what, path, source }
 }
@@ -113,7 +113,7 @@ fn fill(argument: &str, paths: &[(&str, Option<&Path>)]) -> OsString {
 }
 
 /// Writes a file that only the owner can read.
-fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -161,7 +161,7 @@ fn read_end(path: &Path, limit: usize) -> Vec<u8> {
 }
 
 /// `text` as one line that is safe to print and at most `limit` bytes long.
-fn one_line(text: &str, limit: usize) -> String {
+pub(crate) fn one_line(text: &str, limit: usize) -> String {
     let clean = strip_control_sequences(text);
     let mut line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.len() > limit {
@@ -176,7 +176,7 @@ fn one_line(text: &str, limit: usize) -> String {
 }
 
 /// The agent's last words, fit to be kept: printable, bounded, or nothing.
-fn final_message(raw: &[u8]) -> Option<String> {
+pub(crate) fn final_message(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
     let mut text = strip_control_sequences(&text).trim().to_owned();
     if text.len() > MAX_FINAL_MESSAGE_BYTES {
@@ -218,6 +218,49 @@ impl CommandExecutor {
         };
         AgentStatus::Failed { reason }
     }
+}
+
+/// Where a call works and where its record goes, as absolute paths. The
+/// directory for the record is made, for its owner only.
+///
+/// # Errors
+///
+/// Returns an error when the working tree is not a directory, when the
+/// record would lie inside it, or when the directory cannot be made.
+pub(crate) fn place(request: &AgentRequest<'_>) -> Result<(PathBuf, PathBuf), AgentError> {
+    // The program starts in the working tree, so every path it is given
+    // must hold from there.
+    let absolute = |path: &Path| {
+        std::path::absolute(path).map_err(io_error("cannot make an absolute path of", path))
+    };
+    let workdir = absolute(request.workdir)?;
+    let out_dir = absolute(request.out_dir)?;
+    if !workdir.is_dir() {
+        return Err(invalid(format!(
+            "the working tree {} is not a directory",
+            workdir.display()
+        )));
+    }
+    // Compared as the places they really are: a symbolic link or a
+    // `..` on the way must not lead the record into the tree unnoticed.
+    let real_workdir = workdir
+        .canonicalize()
+        .map_err(io_error("cannot resolve", &workdir))?;
+    let real_out_dir = resolve_existing(&out_dir).map_err(io_error("cannot resolve", &out_dir))?;
+    if real_out_dir.starts_with(&real_workdir) {
+        return Err(invalid(format!(
+            "the output directory {} is inside the working tree {}; the record of a call \
+             must not be part of the change the call makes",
+            out_dir.display(),
+            workdir.display()
+        )));
+    }
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&out_dir)
+        .map_err(io_error("cannot create", &out_dir))?;
+    Ok((workdir, out_dir))
 }
 
 /// Where `path` really is: symbolic links and `..` are resolved for the
@@ -277,39 +320,7 @@ impl Executor for CommandExecutor {
             None => config.timeout,
         };
 
-        // The program starts in the working tree, so every path it is given
-        // must hold from there.
-        let absolute = |path: &Path| {
-            std::path::absolute(path).map_err(io_error("cannot make an absolute path of", path))
-        };
-        let workdir = absolute(request.workdir)?;
-        let out_dir = absolute(request.out_dir)?;
-        if !workdir.is_dir() {
-            return Err(invalid(format!(
-                "the working tree {} is not a directory",
-                workdir.display()
-            )));
-        }
-        // Compared as the places they really are: a symbolic link or a
-        // `..` on the way must not lead the record into the tree unnoticed.
-        let real_workdir = workdir
-            .canonicalize()
-            .map_err(io_error("cannot resolve", &workdir))?;
-        let real_out_dir =
-            resolve_existing(&out_dir).map_err(io_error("cannot resolve", &out_dir))?;
-        if real_out_dir.starts_with(&real_workdir) {
-            return Err(invalid(format!(
-                "the output directory {} is inside the working tree {}; the record of a call \
-                 must not be part of the change the call makes",
-                out_dir.display(),
-                workdir.display()
-            )));
-        }
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&out_dir)
-            .map_err(io_error("cannot create", &out_dir))?;
+        let (workdir, out_dir) = place(request)?;
 
         let stem = format!("{}.{}", request.phase, request.attempt);
         let file = |kind: &str| out_dir.join(format!("{stem}.{kind}"));
