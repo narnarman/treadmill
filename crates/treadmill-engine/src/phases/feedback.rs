@@ -296,6 +296,21 @@ impl Run<'_> {
                     }
                     result["revert_branch"] = json!(word(gone));
                 }
+                // Housekeeping, so that a campaign of ten thousand
+                // iterations is not ten thousand times the files of one.
+                // It is no part of what the iteration did: a failure here
+                // is tried again after the next iteration.
+                if workspace.tidy().unwrap_or(false) {
+                    result["repository"] = json!("packed");
+                }
+                let kept = u64::from(run.loaded()?.config.run_files_kept);
+                if kept > 0 {
+                    let before = (iter + 1).saturating_sub(kept);
+                    let forgotten = run.world.host.forget_runs(before).unwrap_or(0);
+                    if forgotten > 0 {
+                        result["run_files_forgotten"] = json!(forgotten);
+                    }
+                }
                 Ok(result)
             },
         )?;

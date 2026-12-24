@@ -415,7 +415,7 @@ fn probe_engine(layout: &Layout) -> (Engine, Option<u32>) {
 }
 
 /// Compares what the snapshot acknowledged with what the journal holds.
-fn loss_warning(
+pub(crate) fn loss_warning(
     anchor: Option<Head>,
     report: &ScanReport,
     hash_at_anchor: Option<treadmill_ledger::ChainHash>,

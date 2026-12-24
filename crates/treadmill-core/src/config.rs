@@ -34,6 +34,15 @@ use crate::backoff::Backoff;
 use crate::budget::{BudgetPolicy, Limits};
 use crate::decide::Policy;
 use crate::lessons::{DEFAULT_LEARNINGS_MAX_BYTES, MAX_LEARNINGS_MAX_BYTES};
+
+/// For how many of the latest iterations the run files are kept when the
+/// configuration does not say.
+const DEFAULT_RUN_FILES_KEPT: u32 = 500;
+
+/// The least `loop.run_files_kept` may be, short of 0 for "all". The
+/// planner is shown the summaries of the latest iterations, and a person
+/// looking into a failure wants more than the last one.
+const MIN_RUN_FILES_KEPT: u32 = 16;
 use crate::merge::{DependencyPolicy, MergeConfig, MergeMode, pattern_problem};
 use crate::metrics::{
     Aggregate, Direction, ExperimentConfig, MAX_EXPERIMENTS, MAX_METRICS, MAX_TRIALS, MetricConfig,
@@ -92,6 +101,10 @@ pub struct Config {
     /// How many bytes of the lessons file are put into a prompt. Zero when
     /// the lessons are not passed on.
     pub learnings_max_bytes: usize,
+    /// For how many of the latest iterations the run files (transcripts,
+    /// prompts, reports) are kept below the state directory. Zero keeps
+    /// them all.
+    pub run_files_kept: u32,
     /// The gates, in the order they are declared and run.
     pub gates: Vec<GateConfig>,
     /// The experiments, in the order they are declared and run.
@@ -684,6 +697,7 @@ struct RawLoop {
     kind_max_streak: Option<i64>,
     streak_kinds: Option<Vec<String>>,
     learnings_max_bytes: Option<i64>,
+    run_files_kept: Option<i64>,
     no_progress: Option<RawNoProgress>,
 }
 
@@ -800,6 +814,22 @@ impl RawConfig {
                     DEFAULT_LEARNINGS_MAX_BYTES
                 }),
         };
+        let run_files_kept = match self.loop_control.run_files_kept.take() {
+            None => DEFAULT_RUN_FILES_KEPT,
+            Some(count) => u32::try_from(count)
+                .ok()
+                .filter(|count| *count == 0 || *count >= MIN_RUN_FILES_KEPT)
+                .unwrap_or_else(|| {
+                    problems.add(
+                        "loop.run_files_kept",
+                        format!(
+                            "must be 0 (keep all) or a whole number from {MIN_RUN_FILES_KEPT} up: \
+                             the planner reads the summaries of the latest iterations"
+                        ),
+                    );
+                    DEFAULT_RUN_FILES_KEPT
+                }),
+        };
         let (policy, no_progress) = self.loop_control.check(budget, problems);
 
         let mut seen = BTreeSet::new();
@@ -893,6 +923,7 @@ impl RawConfig {
             max_agent_attempts,
             selection,
             learnings_max_bytes,
+            run_files_kept,
             gates,
             experiments,
             metrics,
@@ -2473,6 +2504,22 @@ mod tests {
         ] {
             let message = parse_size(text).unwrap_err();
             assert!(message.contains(needle), "{text:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn for_how_many_iterations_run_files_are_kept_can_be_set() {
+        assert_eq!(parse(MINIMAL).run_files_kept, 500);
+        let config = parse(&format!("{MINIMAL}[loop]\nrun_files_kept = 0\n"));
+        assert_eq!(config.run_files_kept, 0);
+        let config = parse(&format!("{MINIMAL}[loop]\nrun_files_kept = 16\n"));
+        assert_eq!(config.run_files_kept, 16);
+        for wrong in ["-1", "1", "15"] {
+            assert_problem(
+                &format!("[loop]\nrun_files_kept = {wrong}\n"),
+                "loop.run_files_kept",
+                "must be 0 (keep all) or a whole number from 16 up",
+            );
         }
     }
 

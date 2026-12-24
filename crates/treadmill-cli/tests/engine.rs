@@ -4179,3 +4179,53 @@ fn standard_error_carries_levels_only_when_it_is_the_journal_s_stream() {
         );
     }
 }
+
+#[test]
+fn run_files_of_old_iterations_are_removed_and_the_journal_keeps_them() {
+    let mut cast = Cast::all("good");
+    cast.loop_keys = "run_files_kept = 16";
+    let bench = Bench::new(&cast);
+    // Somebody's own notes among the run files are not the engine's to remove.
+    fs::create_dir_all(bench.state().join("runs/notes")).unwrap();
+    fs::create_dir_all(bench.state().join("runs/i1")).unwrap();
+    bench.ok(&["tick", "--max-iterations", "18"]);
+    assert_eq!(bench.outcomes().len(), 18);
+
+    let mut left: Vec<String> = fs::read_dir(bench.state().join("runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    let mut expected: Vec<String> = (3..=18).map(|iter| format!("i{iter:06}")).collect();
+    expected.push("i1".to_owned());
+    expected.push("notes".to_owned());
+    assert_eq!(left, expected);
+
+    // What happened in the iterations whose files are gone is still told.
+    let history = bench.ok(&["history", "--json"]).stdout;
+    let history: Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(history["rows"].as_array().unwrap().len(), 18);
+    let verify = bench.ok(&["ledger", "verify"]);
+    assert_eq!(verify.stderr, "");
+}
+
+#[test]
+fn a_state_directory_given_as_a_relative_path_is_the_same_directory() {
+    let bench = Bench::new(&Cast::builder("cheater"));
+    let inbox = Inbox::open();
+    // Relative to where the command is given, which is the bench's
+    // directory. What the engine starts runs elsewhere: git in a working
+    // tree, curl among its request files.
+    let mut env = inbox.env().to_vec();
+    env.push(("TREADMILL_STATE_DIR", "state"));
+    let tick = bench.run_with(&env, &["tick", "--max-iterations", "1"]);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    assert!(!tick.stderr.contains("warning"), "{}", tick.stderr);
+    assert_eq!(bench.outcomes(), ["escalated"]);
+    assert_eq!(inbox.kinds(), ["escalated"]);
+
+    let history = bench.run_with(&env, &["history"]);
+    assert_eq!(history.code, OK, "{}", history.stderr);
+    assert!(history.stdout.contains("escalated"), "{}", history.stdout);
+    assert_eq!(history.stderr, "");
+}

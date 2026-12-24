@@ -41,6 +41,13 @@ pub const REPO_DIR: &str = "repo";
 pub const WORKTREES_DIR: &str = "worktrees";
 /// The records of the local forge, below the state directory.
 pub const FORGE_DIR: &str = "forge";
+/// How many objects may lie outside a pack before the repository is
+/// packed. The engine's git never packs by itself (a command of the engine
+/// starts nothing that outlives it), so without this every commit of every
+/// iteration stays a few files for good. Packing reads the whole
+/// repository, which is why it does not happen after every iteration.
+pub const PACK_AT_LOOSE_OBJECTS: u64 = 2000;
+
 /// The scratch directory of git commands, below the state directory.
 pub const SCRATCH_DIR: &str = "scratch";
 
@@ -83,6 +90,32 @@ impl Host for SystemHost {
 
     fn run_dir(&self, relative: &str) -> PathBuf {
         below(&self.state_dir, relative)
+    }
+
+    fn forget_runs(&self, before: u64) -> Result<u64, PortError> {
+        let runs = below(&self.state_dir, names::RUNS_DIR);
+        let entries = match fs::read_dir(&runs) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(io_error("cannot read", &runs, &error)),
+        };
+        let mut forgotten = 0;
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error("cannot read", &runs, &error))?;
+            // Only what the engine named itself; a person's file stays.
+            let old = entry
+                .file_name()
+                .to_str()
+                .and_then(names::run_of)
+                .is_some_and(|iter| iter < before);
+            if old {
+                let path = entry.path();
+                fs::remove_dir_all(&path)
+                    .map_err(|error| io_error("cannot remove", &path, &error))?;
+                forgotten += 1;
+            }
+        }
+        Ok(forgotten)
     }
 
     fn write_record(&self, relative: &str, content: &[u8]) -> Result<(), PortError> {
@@ -453,6 +486,14 @@ impl Workspace for GitWorkspace {
     fn drop_local_branch(&self, iter: u64) -> Result<(), PortError> {
         Self::git(self.git.delete_branch(&self.repo, &names::branch(iter)))?;
         Ok(())
+    }
+
+    fn tidy(&self) -> Result<bool, PortError> {
+        if Self::git(self.git.loose_objects(&self.repo))? < PACK_AT_LOOSE_OBJECTS {
+            return Ok(false);
+        }
+        Self::git(self.git.pack(&self.repo))?;
+        Ok(true)
     }
 
     fn push_revert(
