@@ -57,6 +57,19 @@ const RESOLVER_DIRECTORY: &str = "/run/systemd/resolve";
 /// does not get them, and could not reach what they name.
 const SESSION_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
+/// The files of a control group that say what it is held to.
+pub const KEPT_FILES: [&str; 4] = ["memory.max", "memory.swap.max", "pids.max", "cpu.max"];
+
+/// Says what is in each of [`KEPT_FILES`] for the group the shell is in.
+const PROBE: &str = "dir=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
+for file in memory.max memory.swap.max pids.max cpu.max; do\n\
+  printf '%s ' \"$file\"\n\
+  cat \"$dir/$file\" 2>/dev/null || echo missing\n\
+done\n";
+
+/// More than the largest page of memory the kernel rounds a bound to.
+const MOST_PAGE: u64 = 1 << 16;
+
 /// What a confined child and everything it starts may use together.
 ///
 /// Kept by a control group of the run's own, which takes the service
@@ -93,6 +106,82 @@ impl Bounds {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.memory_max.is_none() && self.cpu_percent.is_none() && self.tasks_max.is_none()
+    }
+
+    /// The `Spec` that, run in the place of `spec`, says on its standard
+    /// output what the kernel holds a control group with these bounds to:
+    /// a line for each of [`KEPT_FILES`], the name of the file and what is
+    /// in it, or `missing`. [`Bounds::kept`] reads it.
+    ///
+    /// Asking for a group is not having its bounds: a service manager that
+    /// was not handed a controller starts the group all the same and
+    /// leaves the bound of that controller out.
+    #[must_use]
+    pub fn probe(&self, spec: Spec) -> Spec {
+        self.wrap(Spec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), PROBE.into()],
+            ..spec
+        })
+    }
+
+    /// Whether what a [`Bounds::probe`] said is these bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first bound that is not kept, in words.
+    pub fn kept(&self, said: &str) -> Result<(), String> {
+        let held = |file: &str| -> Option<&str> {
+            said.lines()
+                .find_map(|line| line.strip_prefix(file)?.strip_prefix(' '))
+                .map(str::trim)
+                .filter(|value| *value != "missing")
+        };
+        let not_kept = |what: &str, file: &str, controller: &str| {
+            let found = held(file).map_or_else(
+                || format!("the group has no {file}"),
+                |value| format!("{file} of the group is {value:?}"),
+            );
+            format!(
+                "the bound on {what} is not kept: {found}. The service manager of this user \
+                 has to be handed the {controller} controller"
+            )
+        };
+        if let Some(bytes) = self.memory_max {
+            // The kernel rounds down to whole pages.
+            let kept = held("memory.max")
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|value| value <= bytes && bytes - value < MOST_PAGE);
+            if !kept {
+                return Err(not_kept("memory", "memory.max", "memory"));
+            }
+            // Where the kernel does not account for swap there is no such
+            // file, and nothing to keep.
+            if held("memory.swap.max").is_some_and(|value| value != "0") {
+                return Err(not_kept("memory", "memory.swap.max", "memory"));
+            }
+        }
+        if let Some(tasks) = self.tasks_max
+            && held("pids.max").and_then(|value| value.parse::<u64>().ok()) != Some(tasks)
+        {
+            return Err(not_kept("tasks", "pids.max", "pids"));
+        }
+        if let Some(percent) = self.cpu_percent {
+            // Microseconds of processor time in each period of so many.
+            let kept = held("cpu.max")
+                .and_then(|value| {
+                    let (quota, period) = value.split_once(' ')?;
+                    Some((quota.parse::<u64>().ok()?, period.parse::<u64>().ok()?))
+                })
+                .is_some_and(|(quota, period)| {
+                    let asked = u64::from(percent) * period;
+                    period > 0 && (quota * 100).abs_diff(asked) * 100 <= asked
+                });
+            if !kept {
+                return Err(not_kept("processor time", "cpu.max", "cpu"));
+            }
+        }
+        Ok(())
     }
 
     /// The `Spec` that runs `spec` in a control group with these bounds.
@@ -181,6 +270,15 @@ pub enum Sandbox {
 }
 
 impl Sandbox {
+    /// What a confined child may use, where anything is bounded.
+    #[must_use]
+    pub fn bounds(&self) -> Option<&Bounds> {
+        match self {
+            Self::Bwrap(bwrap) if !bwrap.bounds.is_empty() => Some(&bwrap.bounds),
+            Self::None | Self::Bwrap(_) => None,
+        }
+    }
+
     /// Whether children run as they are.
     #[must_use]
     pub const fn is_none(&self) -> bool {
@@ -689,5 +787,90 @@ mod tests {
         })
         .opened(Some(Network::Host), &[], &[]);
         assert!(matches!(opened, Sandbox::Bwrap(bwrap) if bwrap.bounds == bounds));
+    }
+
+    #[test]
+    fn a_group_is_taken_at_what_the_kernel_says_it_holds() {
+        let bounds = Bounds {
+            memory_max: Some(64 << 20),
+            cpu_percent: Some(150),
+            tasks_max: Some(300),
+            ..Bounds::default()
+        };
+        let said = |memory: &str, swap: &str, pids: &str, cpu: &str| {
+            format!("memory.max {memory}\nmemory.swap.max {swap}\npids.max {pids}\ncpu.max {cpu}\n")
+        };
+        assert_eq!(
+            bounds.kept(&said("67108864", "0", "300", "150000 100000")),
+            Ok(())
+        );
+        // Rounded down to a page; another period; no accounting of swap.
+        assert_eq!(
+            bounds.kept(&said("67104768", "missing", "300", "75000 50000")),
+            Ok(())
+        );
+
+        for (answer, what) in [
+            (
+                said("max", "0", "300", "150000 100000"),
+                "memory.max of the group is \"max\"",
+            ),
+            (
+                said("missing", "0", "300", "150000 100000"),
+                "the group has no memory.max",
+            ),
+            (said("134217728", "0", "300", "150000 100000"), "memory.max"),
+            (said("1048576", "0", "300", "150000 100000"), "memory.max"),
+            (
+                said("67108864", "max", "300", "150000 100000"),
+                "memory.swap.max",
+            ),
+            (
+                said("67108864", "0", "max", "150000 100000"),
+                "pids.max of the group is \"max\"",
+            ),
+            (said("67108864", "0", "299", "150000 100000"), "pids.max"),
+            (
+                said("67108864", "0", "300", "max 100000"),
+                "cpu.max of the group is \"max 100000\"",
+            ),
+            (
+                said("67108864", "0", "300", "missing"),
+                "the group has no cpu.max",
+            ),
+            (said("67108864", "0", "300", "200000 100000"), "cpu.max"),
+            (said("67108864", "0", "300", "100000 100000"), "cpu.max"),
+            (String::new(), "the group has no memory.max"),
+        ] {
+            let why = bounds.kept(&answer).unwrap_err();
+            assert!(why.contains(what), "{answer:?}: {why}");
+            assert!(why.contains("controller"), "{why}");
+        }
+        // What was not asked for is not looked at.
+        let tasks = Bounds {
+            tasks_max: Some(300),
+            ..Bounds::default()
+        };
+        assert_eq!(tasks.kept(&said("max", "max", "300", "max 100000")), Ok(()));
+        assert_eq!(Bounds::default().kept(""), Ok(()));
+
+        // The probe runs in the group and outside the confinement.
+        let tree = tempfile::tempdir().unwrap();
+        let probe = bounds.probe(spec(tree.path()));
+        assert_eq!(probe.program, "systemd-run");
+        let words = words(&probe);
+        let split = words.iter().position(|word| word == "--").unwrap();
+        assert!(words[..split].contains(&"TasksMax=300".to_owned()));
+        assert_eq!(words[split + 1..split + 3], ["/bin/sh", "-c"]);
+        for file in KEPT_FILES {
+            assert!(words[split + 3].contains(file));
+        }
+        let sandbox = Sandbox::Bwrap(Bwrap {
+            bounds: bounds.clone(),
+            ..Bwrap::default()
+        });
+        assert_eq!(sandbox.bounds(), Some(&bounds));
+        assert_eq!(Sandbox::Bwrap(Bwrap::default()).bounds(), None);
+        assert_eq!(Sandbox::None.bounds(), None);
     }
 }

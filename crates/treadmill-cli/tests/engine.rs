@@ -4785,6 +4785,19 @@ fn scope_stand_in(bench: &Bench, body: &str) -> (String, PathBuf) {
     (path, asked)
 }
 
+/// The body of a stand-in that does as the real program does, becoming
+/// what follows the first `--`, in a group that holds the bounds of
+/// [`BOUNDS`] but for the processor time, which is `cpu`. It has no group
+/// to show, so it answers the look at the group itself.
+fn scope_that_holds(cpu: &str) -> String {
+    format!(
+        "while [ \"$1\" != -- ]; do shift; done\nshift\n\
+         if [ \"$1\" != bwrap ]; then\n\
+         printf 'memory.max 2147483648\\nmemory.swap.max 0\\npids.max 300\\ncpu.max {cpu}\\n'\n\
+         exit 0\nfi\nexec \"$@\""
+    )
+}
+
 const BOUNDS: &str =
     "[sandbox]\nkind = \"bwrap\"\nmemory_max = \"2G\"\ncpu_max = \"150%\"\ntasks_max = 300\n";
 
@@ -4805,11 +4818,7 @@ fn a_bounded_campaign_runs_every_agent_gate_and_experiment_in_a_group_with_the_b
         ..Cast::all("good")
     };
     let bench = Bench::outside_tmp(&cast);
-    // As the real one does: becomes what follows the first `--`.
-    let (path, asked) = scope_stand_in(
-        &bench,
-        "while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"",
-    );
+    let (path, asked) = scope_stand_in(&bench, &scope_that_holds("150000 100000"));
     let env = [("PATH", path.as_str())];
 
     let check = bench
@@ -4852,7 +4861,7 @@ fn a_bounded_campaign_runs_every_agent_gate_and_experiment_in_a_group_with_the_b
     let asked = fs::read_to_string(&asked).unwrap();
     let bounds = "--user --scope --quiet --collect --property MemoryMax=2147483648 \
                   --property MemorySwapMax=0 --property CPUQuota=150% --property TasksMax=300 \
-                  -- bwrap ";
+                  -- ";
     for line in asked.lines() {
         assert!(line.starts_with(bounds), "{line}");
     }
@@ -4863,10 +4872,21 @@ fn a_bounded_campaign_runs_every_agent_gate_and_experiment_in_a_group_with_the_b
         "exit 0",
     ] {
         assert!(
-            asked.lines().any(|line| line.contains(of)),
+            asked
+                .lines()
+                .any(|line| line.contains("-- bwrap ") && line.contains(of)),
             "nothing asked for {of:?}:\n{asked}"
         );
     }
+    // And each kind of run was preceded by a look at what the group holds.
+    assert!(
+        asked
+            .lines()
+            .filter(|line| line.contains("cpu.max"))
+            .count()
+            >= 3,
+        "{asked}"
+    );
     bench.assert_ledger_is_sound();
 }
 
@@ -4916,14 +4936,53 @@ fn bounds_that_cannot_be_kept_are_trouble_and_nothing_runs_unbounded() {
     assert!(trouble.contains("cannot confine"), "{tick_json}");
     assert!(trouble.contains("Failed to connect to bus"), "{tick_json}");
     assert_eq!(tick_json["totals"]["merged"], 0, "{tick_json}");
-    // Nothing but trial runs was asked for: no agent was started.
+    // Nothing was asked to run confined: no agent was started.
     let asked = fs::read_to_string(&asked).unwrap();
+    assert!(!asked.contains("bwrap"), "{asked}");
+    bench.assert_ledger_is_sound();
+}
+
+#[test]
+fn a_group_that_does_not_hold_a_bound_is_trouble_although_it_starts() {
+    if !bwrap_runs() {
+        return;
+    }
+    let cast = Cast {
+        measures: bounded_measures(),
+        ..Cast::all("good")
+    };
+    let bench = Bench::outside_tmp(&cast);
+    // As where the service manager of the user was not handed the cpu
+    // controller: the group starts, and its processor time is unbounded.
+    let (path, asked) = scope_stand_in(&bench, &scope_that_holds("max 100000"));
+    let env = [("PATH", path.as_str())];
+
+    let doctor = bench.run_with(&env, &["doctor"]);
+    assert_ne!(doctor.code, 0, "{}", doctor.stdout);
+    for part in [
+        "the bound on processor time is not kept",
+        "cpu.max of the group is \"max 100000\"",
+        "handed the cpu controller",
+    ] {
+        assert!(doctor.stdout.contains(part), "{part:?}:\n{}", doctor.stdout);
+    }
     assert!(
-        asked
-            .lines()
-            .all(|line| line.trim_end().ends_with("/bin/sh -c exit 0")),
-        "{asked}"
+        !doctor.stdout.contains("each confined command is bounded"),
+        "{}",
+        doctor.stdout
     );
+
+    let tick = bench.run_with(&env, &["tick", "--max-iterations", "1", "--json"]);
+    let tick_json: Value = serde_json::from_str(&tick.stdout).unwrap();
+    let trouble = tick_json["trouble"].as_str().unwrap_or_default().to_owned();
+    assert!(trouble.contains("cannot confine"), "{tick_json}");
+    assert!(
+        trouble.contains("the bound on processor time is not kept"),
+        "{tick_json}"
+    );
+    assert_eq!(tick_json["totals"]["merged"], 0, "{tick_json}");
+    let asked = fs::read_to_string(&asked).unwrap();
+    assert!(!asked.contains("bwrap"), "{asked}");
     bench.assert_ledger_is_sound();
 }
 

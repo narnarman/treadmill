@@ -1060,7 +1060,7 @@ tasks_max = 512       # 프로세스와 스레드를 합친 수. 넘으면 새�
 ```
 
 - **사용자의 systemd가 필요하다.** 상한은 `systemd-run --user --scope`가 만드는 cgroup이 지킨다. 로그인한 사용자의 터미널과 사용자 유닛에서는 그대로 된다. 로그인하지 않는 사용자로 돌린다면 `loginctl enable-linger <사용자>`로 그 사용자의 systemd를 띄워 두고, 엔진의 환경에 `XDG_RUNTIME_DIR=/run/user/<uid>`를 준다. cgroup v2가 아닌 기계와 systemd가 없는 컨테이너에서는 걸 수 없다.
-- **`treadmill doctor`가 실제로 걸어 본다.** 되면 `each confined command is bounded: memory 4 GiB, processor time 200%, 512 tasks`라고 말한다. 안 되면 `systemd-run`이 한 말을 그대로 보여 준다. bubblewrap은 되는데 상한만 안 되는 경우를 가려서 말한다.
+- **`treadmill doctor`가 실제로 걸어 본다.** scope를 띄우고 그 cgroup이 지키는 값을 읽어서 적은 값과 견준다. scope는 뜨는데 상한이 빠지는 기계가 있어서다(사용자의 systemd가 `cpu` 같은 컨트롤러를 넘겨받지 못한 경우. 그때는 `the bound on processor time is not kept`라고 말한다). 되면 `each confined command is bounded: memory 4 GiB, processor time 200%, 512 tasks`라고 말한다. 안 되면 `systemd-run`이 한 말을 그대로 보여 준다. bubblewrap은 되는데 상한만 안 되는 경우를 가려서 말한다.
 - **걸 수 없게 되면 틱이 곤란으로 끝난다.** 상한 없이 대신 돌리지 않는다.
 - **메모리 상한에 걸린 게이트는 실패한 게이트다.** 판정에는 끝난 모양(신호나 종료 코드)만 남고 "메모리 때문"이라는 말은 없다. 상한을 처음 둘 때는 `treadmill gate run`으로 게이트가 그 안에서 통과하는지 먼저 본다.
 - 적지 않은 상한은 걸리지 않는다. 셋 다 적지 않으면 `systemd-run`을 거치지 않는다.

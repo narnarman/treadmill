@@ -544,15 +544,16 @@ fn a_bounded_child_is_ended_when_it_takes_more_memory_than_it_was_given() {
         return;
     }
     let tree = plain_dir();
-    // `tail` has to keep the one endless line it is reading.
-    let hungry = "head -c 300000000 /dev/zero | tail -c 1 | wc -c";
+    // `tail` has to keep the one line it is reading until the line ends,
+    // and the line is all there is.
+    let hungry = "head -c 300000000 /dev/zero | tail -n 1 | wc -c";
     let roomy = bounded(Bounds {
         memory_max: Some(2 << 30),
         ..Bounds::default()
     });
     let run = confined(&roomy, hungry, &[tree.path()]);
     assert_eq!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stderr);
-    assert_eq!(run.stdout.trim(), "1");
+    assert_eq!(run.stdout.trim(), "300000000");
 
     let tight = bounded(Bounds {
         memory_max: Some(48 << 20),

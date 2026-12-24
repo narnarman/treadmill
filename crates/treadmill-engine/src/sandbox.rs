@@ -143,13 +143,29 @@ pub fn check(
             max_bytes: CHECK_NOTE_BYTES,
         },
     };
-    let outcome = treadmill_proc::run(&sandbox.wrap(spec, &[workdir]), cancel)
-        .map_err(|error| format!("the confinement could not be started: {error}"))?;
+    // First whether the group holds what was asked of it, then whether a
+    // command runs confined in such a group.
+    if let Some(bounds) = sandbox.bounds() {
+        trial(&bounds.probe(spec.clone()), &file, cancel)
+            .and_then(|said| bounds.kept(&said))
+            .map_err(|why| format!("no group with the bounds can be had here: {why}"))?;
+    }
+    trial(&sandbox.wrap(spec, &[workdir]), &file, cancel)
+        .map(|_| ())
+        .map_err(|why| format!("the confinement cannot be set up here: {why}"))
+}
+
+/// One trial run. Its standard output when it ended well, with its files
+/// removed; what it said on standard error otherwise.
+fn trial(spec: &Spec, file: &dyn Fn(&str) -> PathBuf, cancel: &Cancel) -> Result<String, String> {
+    let outcome = treadmill_proc::run(spec, cancel)
+        .map_err(|error| format!("it could not be started: {error}"))?;
     match outcome.end {
         End::Exited { code: 0 } => {
+            let said = std::fs::read(file("stdout")).unwrap_or_default();
             let _ = std::fs::remove_file(file("stdout"));
             let _ = std::fs::remove_file(file("stderr"));
-            Ok(())
+            Ok(String::from_utf8_lossy(&said).into_owned())
         }
         End::Cancelled => Err("the run was cancelled".to_owned()),
         end => {
@@ -157,9 +173,9 @@ pub fn check(
             let said = String::from_utf8_lossy(&said);
             let said = said.trim();
             Err(if said.is_empty() {
-                format!("the confinement cannot be set up here ({end:?})")
+                format!("{end:?}")
             } else {
-                format!("the confinement cannot be set up here ({end:?}): {said}")
+                format!("{end:?}: {said}")
             })
         }
     }
