@@ -9,6 +9,7 @@
 | `tick` | 엔진을 한 번 깨워 캠페인이 쉴 때까지 일하게 하기 | 캠페인, 레포 |
 | `status` | 어디까지 왔는지 읽기 | 캠페인 |
 | `pause`, `stop`, `resume` | 멈추기, 돌던 것까지 끝내며 멈추기, 풀기 | 캠페인 |
+| `backlog release` | 거듭 실패해 제쳐 둔 작업 항목을 다시 고를 수 있게 하기 | 캠페인 |
 | `ledger verify`, `ledger accept-loss` | 원장 검사와 유실 받아들이기 | 캠페인 |
 | `ledger restore` | 레포에 둔 저널의 사본에서 캠페인 되살리기 | 빈 상태 디렉터리, 레포 |
 | `config check` | 설정 파일 확인 | 설정 파일 |
@@ -208,6 +209,7 @@ next        look whether a person has decided the change that is waiting
 - `waiting`이 `for the stop signal to be taken off the place the campaign is steered from`이면 GitHub의 제어 이슈에 정지 라벨이 붙어 있는 것이다. 라벨을 떼면 이어 간다([GitHub에서 캠페인 쉬게 하기](#github에서-캠페인-쉬게-하기)).
 - `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
 - 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못했거나 병합 뒤의 base를 검증하지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
+- `failing` 줄은 이터레이션이 실패한 작업 항목이 있을 때 항목마다 나온다. 횟수가 `loop.item_max_attempts`(기본 2)에 닿은 항목은 제쳐 둔 것이다([backlog release](#backlog-release)). `--json`에서는 `state.work.item_failures`다.
 - 지금까지 쓴 시간, 토큰, 비용, 에이전트 호출 수는 `--json`의 `state.budget.total`에 있다. 호출 하나하나의 값은 원장의 `budget.charged` 기록에 있다.
 
 경고는 표준 오류로, `--json`에서는 `warnings` 배열로 나온다.
@@ -237,6 +239,32 @@ treadmill resume --campaign demo
 - 엔진이 요청을 읽기 전에 틱이 끝났으면, 다음 틱이 무엇보다 먼저 그 요청을 읽고 일시정지한다. 요청은 사라지지 않는다.
 - `status`와 `doctor`가 기다리는 요청을 보여 준다.
 - 거둘 요청이 없는 `resume`, 그리고 `attach`, `doctor`, `ledger accept-loss`처럼 캠페인을 잠가야 하는 그 밖의 명령은 엔진이 일하는 동안 종료 코드 5로 거절한다.
+
+### backlog release
+
+```
+treadmill backlog release 0012 --campaign demo
+```
+
+엔진은 백로그에서 무엇을 할지를 계획 에이전트에게 맡기되 순서를 정해 준다. 결함(`source`가 `regression`이나 `experiment`)이 먼저고, 사람이 올린 항목이 다음이고, 나머지가 마지막이다. 같은 묶음에서는 `priority` 숫자가 작은 것이 먼저다. 순서는 base 브랜치의 백로그로 정한다. 그 순서를 어긴 계획은 받아들이지 않는다.
+
+어떤 항목을 계획한 이터레이션이 두 번(`loop.item_max_attempts`) 실패하면 엔진은 그 항목을 **제쳐 둔다**. 캠페인은 멈추지 않고 다른 항목을 하며, 할 항목이 없으면 계획 에이전트가 새 항목을 쓴다. 항목 파일은 그대로다. `status`의 `failing` 줄이 어느 항목이 몇 번 실패했는지 보여 준다.
+
+```
+failing     0012: 2 failed iterations since it was last merged or released
+```
+
+이 명령은 그 횟수를 지워 항목을 다시 고를 수 있게 한다. 원장에 `item.released`로 남는다.
+
+```
+released 0012 (2 failed iterations forgotten); it can be planned again
+```
+
+- 풀기 전에 항목을 보자. 두 번 실패했다면 항목이 너무 크거나 수용 기준이 맞지 않을 수 있다. 항목 파일을 고치거나 쪼개서 base에 올린 다음에 푸는 것이 보통이다. 그만둘 항목이면 `status = "dropped"`로 바꿔 올리면 되고, 풀 필요는 없다.
+- 쌓인 실패가 없는 항목에는 아무것도 기록하지 않는다.
+- 세는 것은 항목에 대해 말해 주는 실패다. 실행기를 띄우지 못했거나 엔진이 거듭 죽어서 끝난 이터레이션, 사람에게 넘긴 이터레이션은 세지 않는다. 병합된 뒤에 되돌려진 이터레이션은 센다.
+- 문서, 리팩터링, 잡일(`loop.streak_kinds`)이 세 번(`loop.kind_max_streak`) 이어서 병합되면, 다른 종류의 열린 항목이 있는 동안 그 종류는 차례를 넘긴다. 이것은 풀 것이 없다. 다른 종류가 한 번 병합되면 돌아온다.
+- 엔진이 일하는 동안에는 종료 코드 5로 거절한다. 틱 사이에 내린다.
 
 ### ledger verify
 

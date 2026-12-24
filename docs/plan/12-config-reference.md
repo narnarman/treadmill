@@ -125,9 +125,10 @@ breaker_threshold = 3                # 연속 실패 시 정지
 breaker_auto_reset = false           # M4
 backoff_initial = "1m"
 backoff_max = "1h"
-item_max_attempts = 2                # 같은 작업 항목 실패 시 격리. M2
-kind_max_streak = 3                  # 같은 종류 연속 상한. M2
-backlog_min = 5                      # 이보다 적으면 발굴. M2
+item_max_attempts = 2                # 한 작업 항목의 이터레이션이 이만큼 실패하면 격리. 0이면 끔. M3 7부
+kind_max_streak = 3                  # 아래 종류가 병합으로 이만큼 이어지면 물러섬. 0이면 끔. M3 7부
+streak_kinds = ["docs", "refactor", "chore"]   # 연속 상한을 두는 종류. M3 7부
+backlog_min = 5                      # 이보다 적으면 발굴. 아직 없음
 
 [loop.no_progress]
 unchanged_tree = 2                   # 변경 없는 시도 연속 횟수
