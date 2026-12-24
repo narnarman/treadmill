@@ -263,8 +263,9 @@ pub(crate) struct Campaign {
     state: CampaignState,
     /// Told about every record, when an engine shows a sign of life.
     pulse: Option<Pulse>,
-    /// What was recorded that a person should hear of, until it is taken.
-    alerts: Vec<Alert>,
+    /// What was recorded that a person should hear of, and when, until
+    /// it is taken.
+    alerts: Vec<(Timestamp, Alert)>,
     /// When the whole journal was last read from its first record.
     verified_at: Timestamp,
     // Field order matters: the journal is closed before the lock is released.
@@ -441,17 +442,18 @@ impl Campaign {
         if let Some(pulse) = &self.pulse {
             pulse.note(at, self.seq(), &self.state, event);
         }
-        self.alerts.extend(Alert::of(event));
+        self.alerts
+            .extend(Alert::of(event).map(|alert| (at, alert)));
         self.write_snapshot(at)
     }
 
-    /// The number of the journal's last record. Zero for an empty journal.
     /// What was recorded since the last call that a person should hear
-    /// of.
-    pub(crate) fn take_alerts(&mut self) -> Vec<Alert> {
+    /// of, each with the time of its record.
+    pub(crate) fn take_alerts(&mut self) -> Vec<(Timestamp, Alert)> {
         std::mem::take(&mut self.alerts)
     }
 
+    /// The number of the journal's last record. Zero for an empty journal.
     pub(crate) fn seq(&self) -> u64 {
         self.journal.head().map_or(0, |head| head.seq)
     }

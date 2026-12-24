@@ -194,8 +194,16 @@ impl Chronicle {
                     });
                 }
             }
-            Event::PhaseResumed { iter, phase, .. } => {
+            Event::PhaseResumed {
+                iter,
+                phase,
+                attempt,
+                ..
+            } => {
                 if let Some(run) = self.open_phase(*iter, *phase) {
+                    // A phase found open without a word of explanation
+                    // is taken up as a new attempt.
+                    run.attempt = *attempt;
                     run.resumed = run.resumed.saturating_add(1);
                 }
             }
@@ -741,6 +749,29 @@ fn usage_line(usage: &Usage, estimated: bool) -> String {
     )
 }
 
+/// The lines that say how long things took. Phases are shown also when
+/// no iteration finished in the period: a long iteration has phases that
+/// did.
+fn took_lines(report: &Report) -> Vec<String> {
+    let mut lines = Vec::new();
+    match &report.iteration_took {
+        Some(spread) => lines.push(format!(
+            "how long an iteration took, start to finish: {}",
+            spread.line()
+        )),
+        None if report.phase_took.is_empty() => return lines,
+        None => lines.push("how long a phase took (no iteration finished):".to_owned()),
+    }
+    for (phase, spread) in &report.phase_took {
+        lines.push(format!(
+            "  {phase:<10} {} ({})",
+            spread.line(),
+            plural(spread.count, "run", "runs")
+        ));
+    }
+    lines
+}
+
 /// `treadmill report`.
 pub(crate) fn report(
     layout: &Layout,
@@ -826,19 +857,12 @@ pub(crate) fn report(
         io.say(format_args!("  {phase:<10} {}", usage_line(usage, false)))?;
     }
 
-    if let Some(spread) = &report.iteration_took {
+    let lengths = took_lines(&report);
+    if !lengths.is_empty() {
         io.say(format_args!(""))?;
-        io.say(format_args!(
-            "how long an iteration took, start to finish: {}",
-            spread.line()
-        ))?;
-        for (phase, spread) in &report.phase_took {
-            io.say(format_args!(
-                "  {phase:<10} {} ({})",
-                spread.line(),
-                plural(spread.count, "run", "runs")
-            ))?;
-        }
+    }
+    for line in lengths {
+        io.say(format_args!("{line}"))?;
     }
 
     if !report.waits.is_empty() {
@@ -944,7 +968,7 @@ mod tests {
             Event::PhaseResumed {
                 iter: 1,
                 phase: Phase::Build,
-                attempt: 1,
+                attempt: 2,
                 cause: "the engine was gone".into(),
             },
         );
@@ -1049,6 +1073,11 @@ mod tests {
         assert_eq!(rows[0].phases[0].took_ms, Some(4 * 60_000));
         assert_eq!(rows[0].phases[0].spent.tokens_in, 12_000);
         assert_eq!(rows[0].phases[1].resumed, 1);
+        // The attempt is the one the phase was taken up again as.
+        assert_eq!(
+            (rows[0].phases[0].attempt, rows[0].phases[1].attempt),
+            (1, 2)
+        );
         assert_eq!(rows[0].phases[1].took_ms, Some(20 * 60_000));
         assert_eq!(why(&rows[0]), None);
         assert_eq!(
@@ -1138,6 +1167,35 @@ mod tests {
             early.waits,
             vec![("rate_limited".to_owned(), 1, 18 * 60_000)]
         );
+    }
+
+    #[test]
+    fn phases_are_timed_also_when_no_iteration_finished_in_the_period() {
+        let told = chronicle();
+        // Minutes 2 to 28: both phases of the first iteration finish, the
+        // iteration itself does not.
+        let report = Report::of(&told, Some(at(2)), at(28));
+        assert_eq!((report.finished, report.iteration_took), (0, None));
+        let lines = took_lines(&report);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], "how long a phase took (no iteration finished):");
+        assert!(
+            lines[1].starts_with("  build      median 20m, "),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].starts_with("  plan       median 4m, "),
+            "{lines:?}"
+        );
+
+        let lines = took_lines(&Report::of(&told, None, at(100)));
+        assert!(
+            lines[0].starts_with("how long an iteration took, start to finish: median 10m, "),
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        // Nothing finished at all: nothing is said.
+        assert!(took_lines(&Report::of(&told, None, at(1))).is_empty());
     }
 
     #[test]
