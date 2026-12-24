@@ -16,7 +16,9 @@ use treadmill_ledger::{Error as LedgerError, Head, RunLock, ScanReport, scan_anc
 
 use crate::campaign::{AnchorPolicy, Campaign, Layout, OpenNotes, read_anchor, replay_read_only};
 use crate::checks;
-use crate::cli::{Cli, Command, ConfigCommand, ExperimentCommand, GateCommand, LedgerCommand};
+use crate::cli::{
+    BacklogCommand, Cli, Command, ConfigCommand, ExperimentCommand, GateCommand, LedgerCommand,
+};
 use crate::engine;
 use crate::error::CliError;
 use crate::paths::{Env, resolve_state_dir, validate_campaign_name};
@@ -80,6 +82,9 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         Command::Pause { reason } => hold(&layout()?, campaign, StopAction::Pause, reason, now, io),
         Command::Stop { reason } => hold(&layout()?, campaign, StopAction::Stop, reason, now, io),
         Command::Resume => resume(&layout()?, campaign, now, io),
+        Command::Backlog {
+            command: BacklogCommand::Release { item },
+        } => release(&layout()?, campaign, item, now, io),
         Command::Ledger { command } => match command {
             LedgerCommand::Verify { json } => verify(&layout()?, *json, io),
             LedgerCommand::AcceptLoss { confirm } => accept_loss(&layout()?, *confirm, now, io),
@@ -258,6 +263,33 @@ fn withdraw_request(layout: &Layout) -> Result<bool, CliError> {
         control::request_path(layout.root()).display()
     )))?;
     Ok(waiting)
+}
+
+fn release(
+    layout: &Layout,
+    expected: Option<&str>,
+    item: &str,
+    now: Timestamp,
+    io: &mut Io<'_>,
+) -> Result<(), CliError> {
+    let mut campaign = open_existing(layout, expected, now, io)?;
+    let failures = campaign.state().work.failures_of(item);
+    if failures == 0 {
+        return io.say(format_args!(
+            "nothing is held against {item}: no iteration that planned it has failed since it \
+             was last merged or released"
+        ));
+    }
+    campaign.record(
+        now,
+        &Event::ItemReleased {
+            item: item.to_owned(),
+        },
+    )?;
+    io.say(format_args!(
+        "released {item} ({} forgotten); it can be planned again",
+        plural(u64::from(failures), "failed iteration", "failed iterations")
+    ))
 }
 
 fn resume(
@@ -732,6 +764,27 @@ fn render_status(
                 );
             }
         }
+    }
+    for (item, failures) in &state.work.item_failures {
+        row(
+            "failing",
+            format!(
+                "{item}: {} since it was last merged or released",
+                plural(
+                    u64::from(*failures),
+                    "failed iteration",
+                    "failed iterations"
+                )
+            ),
+        );
+    }
+    if !state.work.item_failures.is_empty() {
+        row(
+            "",
+            "an item is set aside at loop.item_max_attempts failures (2 unless the \
+             configuration says otherwise); `treadmill backlog release <item>` forgets them"
+                .to_owned(),
+        );
     }
     let totals = state.totals;
     row(

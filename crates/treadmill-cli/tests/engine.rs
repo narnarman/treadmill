@@ -1057,6 +1057,79 @@ fn a_builder_that_changes_nothing_is_stopped_early() {
 }
 
 #[test]
+fn an_item_that_fails_twice_is_set_aside_until_it_is_released() {
+    let bench = Bench::new(&Cast {
+        loop_keys: "breaker_threshold = 0",
+        ..Cast::builder("noop")
+    });
+    // The backlog has one item, which a person wrote.
+    let seed = bench.path("seed");
+    fs::create_dir_all(seed.join(".treadmill/backlog")).unwrap();
+    fs::write(
+        seed.join(".treadmill/backlog/stubborn.md"),
+        "+++\nid = \"stubborn\"\ntitle = \"Work nobody gets done\"\nkind = \"feature\"\n\
+         status = \"open\"\n+++\n\nAdd src/stubborn.txt.\n",
+    )
+    .unwrap();
+    bench.git(&seed, &["add", "--all"]);
+    bench.git(&seed, &["commit", "--quiet", "--message", "an item"]);
+    bench.git(
+        &seed,
+        &["push", "--quiet", bench.remote().to_str().unwrap(), "main"],
+    );
+    let planned = |iter: u64| {
+        bench.step(iter, "plan.accept")["item"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    bench.tick_until(2);
+    let item = planned(1);
+    assert_eq!(item, "stubborn");
+    assert_eq!(planned(2), item);
+    assert_eq!(bench.outcomes(), ["abandoned"; 2]);
+    assert_eq!(
+        bench.status()["state"]["work"]["item_failures"][&item],
+        2,
+        "{}",
+        bench.status()
+    );
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains(&format!(
+            "{item}: 2 failed iterations since it was last merged or released"
+        )),
+        "{status}"
+    );
+
+    // The third iteration is told to leave the item alone, and does.
+    bench.tick_until(3);
+    assert_ne!(planned(3), item);
+    assert_eq!(bench.calls(3, "plan"), 1);
+    let prompt = bench.run_file(3, "plan/plan.1.prompt.md");
+    assert!(
+        prompt.contains(&format!("- `{item}`: 2 iterations failed")),
+        "{prompt}"
+    );
+
+    // A person lets it be planned again. That is one record, once.
+    let records = bench.records().len();
+    let released = bench.ok(&["backlog", "release", &item]).stdout;
+    assert!(
+        released.contains(&format!("released {item} (2 failed iterations forgotten)")),
+        "{released}"
+    );
+    assert_eq!(bench.events("item.released").len(), 1);
+    let again = bench.ok(&["backlog", "release", &item]).stdout;
+    assert!(again.contains("nothing is held against"), "{again}");
+    assert_eq!(bench.records().len(), records + 1);
+
+    bench.tick_until(4);
+    assert_eq!(planned(4), item);
+    bench.assert_ledger_is_sound();
+}
+
+#[test]
 fn a_builder_that_goes_back_and_forth_is_stopped_at_the_first_repeat() {
     let bench = Bench::new(&Cast::builder("flipflop"));
     bench.ok(&["tick", "--max-iterations", "1"]);

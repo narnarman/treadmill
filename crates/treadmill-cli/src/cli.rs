@@ -102,6 +102,11 @@ pub(crate) enum Command {
     },
     /// Let a paused or halted campaign continue.
     Resume,
+    /// Decide about items of the backlog.
+    Backlog {
+        #[command(subcommand)]
+        command: BacklogCommand,
+    },
     /// Inspect and maintain the ledger.
     Ledger {
         #[command(subcommand)]
@@ -248,6 +253,23 @@ pub(crate) struct ExperimentRunArgs {
 pub(crate) enum StageArg {
     Build,
     Experiment,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum BacklogCommand {
+    /// Let an item that was set aside be planned again.
+    ///
+    /// An item whose iterations failed `loop.item_max_attempts` times is
+    /// set aside: no plan for it is accepted, and the campaign goes on
+    /// with other work. `treadmill status` lists the failures on record.
+    /// This forgets them for one item, and the count starts again. It is
+    /// recorded in the ledger. Change the item first if the failures said
+    /// something about it.
+    Release {
+        /// The identifier of the item, as in its file.
+        #[arg(value_name = "ITEM")]
+        item: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
