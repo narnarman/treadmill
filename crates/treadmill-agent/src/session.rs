@@ -65,11 +65,13 @@ pub trait Model {
 pub trait Hands {
     /// The functions, as they are described to the model.
     fn specs(&self) -> Vec<ToolSpec>;
-    /// Carries out one call.
+    /// Carries out one call. `time_left` is how long the session may
+    /// still take; a call that can take long must not outlast it.
     fn call(
         &self,
         name: &str,
         arguments: &serde_json::Map<String, Value>,
+        time_left: Duration,
         cancel: &Cancel,
     ) -> ToolOutcome;
 }
@@ -83,9 +85,10 @@ impl Hands for Toolbox {
         &self,
         name: &str,
         arguments: &serde_json::Map<String, Value>,
+        time_left: Duration,
         cancel: &Cancel,
     ) -> ToolOutcome {
-        Self::call(self, name, arguments, cancel)
+        self.call_within(name, arguments, time_left, cancel)
     }
 }
 
@@ -529,11 +532,18 @@ pub fn run(
             });
         }
         for call in &reply.tool_calls {
+            // An answer can ask for many calls, and a call can take long.
+            // None is started after the time is up, and none is given more
+            // time than is left.
+            let time_left = limits.max_time.saturating_sub(clock.elapsed());
+            if time_left.is_zero() {
+                break 'session Stop::TimeLimit;
+            }
             let (text, failed) = match parse_arguments(&call.arguments) {
                 Err(reason) => (format!("error: {reason}"), true),
                 Ok(arguments) => {
                     session.calls = session.calls.saturating_add(1);
-                    match hands.call(&call.name, &arguments, cancel) {
+                    match hands.call(&call.name, &arguments, time_left, cancel) {
                         ToolOutcome::Finished(summary) => break 'session Stop::Finished(summary),
                         ToolOutcome::Cancelled => break 'session Stop::Cancelled,
                         outcome @ ToolOutcome::Done(_) => (outcome.text(), false),

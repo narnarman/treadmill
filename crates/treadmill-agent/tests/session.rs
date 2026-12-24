@@ -83,6 +83,9 @@ impl Model for Script {
 struct Table {
     calls: RefCell<Vec<String>>,
     counter: Cell<u32>,
+    time: Rc<Time>,
+    /// The time each call was given.
+    time_left: RefCell<Vec<Duration>>,
 }
 
 impl Hands for Table {
@@ -94,7 +97,14 @@ impl Hands for Table {
         }]
     }
 
-    fn call(&self, name: &str, arguments: &Map<String, Value>, _: &Cancel) -> ToolOutcome {
+    fn call(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+        time_left: Duration,
+        _: &Cancel,
+    ) -> ToolOutcome {
+        self.time_left.borrow_mut().push(time_left);
         self.calls.borrow_mut().push(name.to_owned());
         let text = arguments
             .get("x")
@@ -103,6 +113,13 @@ impl Hands for Table {
             .to_owned();
         match name {
             "ok" => ToolOutcome::Done(text),
+            "slow" => {
+                // Four seconds of work.
+                self.time
+                    .now
+                    .set(self.time.now.get() + Duration::from_secs(4));
+                ToolOutcome::Done(text)
+            }
             "count" => {
                 self.counter.set(self.counter.get() + 1);
                 ToolOutcome::Done(self.counter.get().to_string())
@@ -163,6 +180,7 @@ struct Played {
     seen: Vec<ChatRequest>,
     calls: Vec<String>,
     slept: Vec<Duration>,
+    time_left: Vec<Duration>,
 }
 
 fn play_with(
@@ -174,11 +192,15 @@ fn play_with(
     let mut model = Script::new(&time, lines);
     let cancel = Cancel::new();
     prepare(&mut model, &cancel);
-    let table = Table::default();
+    let table = Table {
+        time: Rc::clone(&time),
+        ..Table::default()
+    };
     let session = run(&OPENING, &mut model, &table, limits, &*time, &cancel);
     Played {
         session,
         seen: model.seen,
+        time_left: table.time_left.into_inner(),
         calls: table.calls.into_inner(),
         slept: time.slept.borrow().clone(),
     }
@@ -311,6 +333,24 @@ fn every_limit_ends_the_session() {
     let played = play(vec![call("count", "")], &limits);
     assert_eq!(played.session.stop, Stop::TimeLimit);
     assert_eq!(played.session.turns, 5);
+
+    // One answer that asks for more work than there is time for: every
+    // call is told how much time is left, and none is started after the
+    // time is up.
+    let limits = Limits {
+        max_time: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let slow = [("slow", "{}"); 5];
+    let played = play(vec![reply("", &slow, Some((100, 10)))], &limits);
+    assert_eq!(played.session.stop, Stop::TimeLimit);
+    assert_eq!(played.calls, ["slow"; 3]);
+    assert_eq!(
+        played.time_left,
+        [9, 5, 1].map(Duration::from_secs),
+        "the answer took a second, each call four"
+    );
+    assert_eq!((played.session.turns, played.session.asks), (1, 1));
 
     // A server that counts no tokens is bounded by turns.
     let limits = Limits {
@@ -660,7 +700,8 @@ proptest! {
             Stop::Stuck(_) => prop_assert!(session.warned),
             _ => {}
         }
-        // Every call the model made got exactly one answer, under its name.
+        // Every call the model made got exactly one answer, under its name,
+        // as long as the conversation went on.
         let mut open: Vec<String> = Vec::new();
         for message in &session.messages {
             match message {
@@ -675,6 +716,8 @@ proptest! {
                 Message::User(_) | Message::System(_) => prop_assert!(open.is_empty()),
             }
         }
-        prop_assert!(open.is_empty());
+        // The one exception: the time ran out between an answer and its
+        // calls. Nothing is asked after that, so nothing is left hanging.
+        prop_assert!(open.is_empty() || session.stop == Stop::TimeLimit, "{open:?}");
     }
 }

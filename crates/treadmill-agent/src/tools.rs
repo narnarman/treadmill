@@ -269,13 +269,29 @@ impl Toolbox {
     /// Carries out one call.
     #[must_use]
     pub fn call(&self, name: &str, arguments: &Map<String, Value>, cancel: &Cancel) -> ToolOutcome {
+        self.call_within(name, arguments, Duration::MAX, cancel)
+    }
+
+    /// Carries out one call that may take `time_left` at most. Only `run`
+    /// can take long: its program is stopped at the shorter of this and
+    /// [`ToolLimits::run_timeout`].
+    #[must_use]
+    pub fn call_within(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+        time_left: Duration,
+        cancel: &Cancel,
+    ) -> ToolOutcome {
         let result = match name {
             "read_file" => self.read_file(arguments),
             "list_dir" => self.list_dir(arguments),
             "search" => self.search(arguments),
             "write_file" => self.write_file(arguments),
             "edit_file" => self.edit_file(arguments),
-            "run" if !self.run_allow.is_empty() => return self.run(arguments, cancel),
+            "run" if !self.run_allow.is_empty() => {
+                return self.run(arguments, time_left, cancel);
+            }
             "finish" => {
                 return match Arguments::new(arguments, &["summary"])
                     .and_then(|arguments| arguments.text_or("summary", ""))
@@ -687,7 +703,13 @@ impl Toolbox {
         }
     }
 
-    fn run(&self, arguments: &Map<String, Value>, cancel: &Cancel) -> ToolOutcome {
+    fn run(
+        &self,
+        arguments: &Map<String, Value>,
+        time_left: Duration,
+        cancel: &Cancel,
+    ) -> ToolOutcome {
+        let timeout = self.limits.run_timeout.min(time_left);
         let words = Arguments::new(arguments, &["command"])
             .and_then(|arguments| arguments.text("command"))
             .and_then(|command| split_command(&command));
@@ -721,7 +743,7 @@ impl Toolbox {
                 set: Vec::new(),
             },
             limits: Limits {
-                timeout: self.limits.run_timeout,
+                timeout,
                 idle_timeout: None,
                 max_output_bytes: Some(self.limits.run_output_bytes),
                 term_grace: Duration::from_secs(2),
@@ -755,10 +777,7 @@ impl Toolbox {
             End::Cancelled => return ToolOutcome::Cancelled,
             End::Exited { code } => format!("exit code {code}"),
             End::Signaled { signal } => format!("ended by signal {signal}"),
-            End::TimedOut => format!(
-                "stopped: it ran longer than {} seconds",
-                self.limits.run_timeout.as_secs()
-            ),
+            End::TimedOut => format!("stopped: it ran longer than {} seconds", timeout.as_secs()),
             End::Stalled => "stopped: it was silent for too long".to_owned(),
             End::OutputLimit => "stopped: it printed too much".to_owned(),
         };

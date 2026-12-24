@@ -591,6 +591,25 @@ fn a_program_that_runs_too_long_or_prints_too_much_is_stopped() {
         "{reason}"
     );
 
+    // A call that is given less time than the limit ends at that time.
+    let patient = Bench::new();
+    let arguments = json!({"command": "sleep 30"});
+    let started = std::time::Instant::now();
+    let outcome = patient.tools.call_within(
+        "run",
+        arguments.as_object().unwrap(),
+        Duration::from_millis(300),
+        &Cancel::new(),
+    );
+    let ToolOutcome::Failed(reason) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        reason.starts_with("stopped: it ran longer than"),
+        "{reason}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+
     fs::write(
         bench.tree().join("loud.sh"),
         "i=0; while [ $i -lt 2000 ]; do echo \"line $i of many\"; i=$((i+1)); done\n",
