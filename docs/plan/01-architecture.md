@@ -136,7 +136,9 @@ pub trait Forge {
     fn merge(&self, id: &ChangeId, req: &MergeRequest) -> Result<MergeResult, ForgeError>;
     fn close(&self, id: &ChangeId, reason: &str) -> Result<(), ForgeError>;
     fn upsert_comment(&self, id: &ChangeId, marker: &str, body: &str) -> Result<(), ForgeError>;
+    fn flag(&self, id: &ChangeId) -> Result<(), ForgeError>;                       // 사람 몫 표시 (M3 6부)
     fn control_signals(&self) -> Result<ControlSignals, ForgeError>;               // 정지 라벨 등
+    fn note_control(&self, marker: &str, body: &str) -> Result<(), ForgeError>;    // 제어 이슈의 알림 글 (M3 6부)
 }
 ```
 

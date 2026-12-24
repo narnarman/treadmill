@@ -34,11 +34,19 @@ pub const WAIT_REVIEW: &str = "human_review";
 /// may not or cannot merge it. Like [`WAIT_REVIEW`], it has no deadline.
 pub const WAIT_REVERT: &str = "revert_review";
 
-/// Whether a wait with this `reason` is for a person's decision about a
-/// change. No clock ends such a wait: the engine asks the forge.
+/// The `reason` of a wait for a person to let the campaign go on: somebody
+/// asked through the forge that it rest (at GitHub, with the stop label on
+/// its control issue), and the wait lasts until that is taken back. The
+/// engine starts nothing meanwhile, in the middle of an iteration or
+/// between two.
+pub const WAIT_STOP: &str = "stop_signal";
+
+/// Whether a wait with this `reason` is for a person: for a decision about
+/// a change, or for the word that the campaign may go on. No clock ends
+/// such a wait: the engine asks the forge.
 #[must_use]
 pub fn waits_for_a_person(reason: &str) -> bool {
-    reason == WAIT_REVIEW || reason == WAIT_REVERT
+    reason == WAIT_REVIEW || reason == WAIT_REVERT || reason == WAIT_STOP
 }
 
 /// The `reason` of a wait for the forge's own checks (continuous

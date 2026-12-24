@@ -30,6 +30,10 @@ pub(crate) struct Checker {
     /// The text shaped like a credential that the simulated agents and
     /// tools let slip.
     token: String,
+    /// The engine asked the forge to merge the change of the open
+    /// iteration, and the forge is not on record with another answer than
+    /// that it did.
+    merge_asked: bool,
 }
 
 fn index(phase: Phase) -> usize {
@@ -53,12 +57,44 @@ impl Checker {
             suspensions: 0,
             takeovers: 0,
             token: crate::agents::token(),
+            merge_asked: false,
         }
     }
 
     /// Looks at an event that is about to be recorded. `before` is the
-    /// state it will be applied to.
-    pub(crate) fn observe(&mut self, before: &CampaignState, event: &Event) {
+    /// state it will be applied to, and `asked_to_rest` says whether the
+    /// stop signal is on the place the campaign is steered from at this
+    /// moment.
+    pub(crate) fn observe(&mut self, before: &CampaignState, event: &Event, asked_to_rest: bool) {
+        // I18: nothing starts while the campaign is asked to rest. The
+        // people of these tests give the signal while the engine works or
+        // at the moment it looks, never between its look and what it then
+        // starts, so the rule can be held against the signal itself.
+        //
+        // What follows a request to merge is the exception the rule names:
+        // the feedback phase is taken up again whoever asks for rest, so
+        // that the base branch is looked at and the merge undone when it
+        // broke it.
+        match event {
+            Event::IterationStarted { .. } => self.merge_asked = false,
+            Event::StepIntent { key, .. } if key.starts_with("feedback.merge.") => {
+                self.merge_asked = true;
+            }
+            Event::StepDone { key, result, .. } if key.starts_with("feedback.merge.") => {
+                self.merge_asked = result["result"] == "merged";
+            }
+            _ => {}
+        }
+        let starts = match event {
+            Event::IterationStarted { .. } | Event::PhaseStarted { .. } => true,
+            Event::PhaseResumed { phase, .. } => !(*phase == Phase::Feedback && self.merge_asked),
+            _ => false,
+        };
+        assert!(
+            !(starts && asked_to_rest),
+            "I18: {} is recorded while the campaign is asked to rest",
+            event.kind()
+        );
         // I17: whatever an agent or a tool said, the record of it holds
         // nothing shaped like a credential. Looked for as plain text in
         // what would be written, not with the engine's own search.

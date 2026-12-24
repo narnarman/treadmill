@@ -106,6 +106,24 @@ pub(crate) enum Act {
     ChecksNeverReport,
     /// One of the forge's own checks never finishes.
     ChecksHang,
+    /// A person asks through the forge that the campaign rest, while the
+    /// builder is at work.
+    RestAskedDuringBuild,
+    /// A person asks the same while the look back is written: the last
+    /// thing before the change is merged.
+    RestAskedBeforeMerge,
+    /// A person asks the same after the iteration before this one, at the
+    /// moment the engine looks.
+    RestAskedBeforeItStarts,
+    /// The forge cannot be reached for the first merge, and by the time the
+    /// engine tries again a person has asked the campaign to rest.
+    RestAskedWhileMergeWaits,
+    /// A person asks the same in the moment after the forge has merged the
+    /// change: the iteration is all but over.
+    RestAskedAfterMerge,
+    /// The place the campaign is steered from stops answering while the
+    /// look back is written, and stays that way until somebody repairs it.
+    PlaceDarkBeforeMerge,
     /// The forge takes no more requests when the merge is first asked for.
     ForgeLimitedOnce,
     /// The work is good and is merged. When the engine next looks at the
@@ -128,6 +146,10 @@ pub(crate) enum Act {
     /// The same as [`LandsBroken`](Self::LandsBroken), and the forge fails
     /// every time it is asked to merge the change that undoes the merge.
     LandsBrokenUndoStuck,
+    /// The same as [`LandsBroken`](Self::LandsBroken), and the forge's
+    /// answer to the request to merge never arrives: the change is merged,
+    /// and the engine is told that the request failed.
+    LandsBrokenAnswerLost,
 }
 
 impl Act {
@@ -141,12 +163,13 @@ impl Act {
                 | Self::LandsBrokenUndoRefused
                 | Self::LandsBrokenLookKills
                 | Self::LandsBrokenUndoStuck
+                | Self::LandsBrokenAnswerLost
         )
     }
 
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 37] = [
+    pub(crate) const ORDINARY: [Self; 43] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -184,6 +207,12 @@ impl Act {
         Self::ForgeLimitedOnce,
         Self::ForgeLimitedBetween,
         Self::LandsBroken,
+        Self::LandsBrokenAnswerLost,
+        Self::RestAskedDuringBuild,
+        Self::RestAskedBeforeMerge,
+        Self::RestAskedBeforeItStarts,
+        Self::RestAskedWhileMergeWaits,
+        Self::RestAskedAfterMerge,
     ];
 }
 
@@ -395,6 +424,10 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
             write(&path, &good)?;
             ask(StopAction::Stop);
         }
+        Act::RestAskedDuringBuild => {
+            write(&path, &good)?;
+            sim.person_asks_to_rest_once(iter, "asked to rest during the build");
+        }
         act if act.lands_broken() => {
             write(&path, &format!("{good}{}", claim(iter)))?;
         }
@@ -411,6 +444,14 @@ fn feedback(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStat
     match act {
         Act::FeedbackSilent => {}
         Act::FeedbackLimited => return Ok(AgentStatus::RateLimited { until: None }),
+        Act::RestAskedBeforeMerge => {
+            write(&names::report_file(iter), &report)?;
+            sim.person_asks_to_rest_once(iter, "asked to rest before the merge");
+        }
+        Act::PlaceDarkBeforeMerge => {
+            write(&names::report_file(iter), &report)?;
+            sim.place_goes_dark_once(iter);
+        }
         Act::FeedbackTouchesCode => {
             write(&names::report_file(iter), &report)?;
             let files = sim.tree(iter).unwrap_or_default();

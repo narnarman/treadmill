@@ -13,7 +13,7 @@ use serde_json::json;
 use treadmill_core::{
     CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, DependencyPolicy, Event,
     ForgeConfig, GithubConfig, IdleReason, MergeMode, Source, Timestamp, WAIT_CHECKS, WAIT_REVERT,
-    WAIT_REVIEW, address_holds_credential, is_valid_mirror_branch, parse_duration,
+    WAIT_REVIEW, WAIT_STOP, address_holds_credential, is_valid_mirror_branch, parse_duration,
 };
 use treadmill_engine::mirror::{MirrorError, Mirrored};
 use treadmill_engine::ports::{
@@ -28,7 +28,7 @@ use treadmill_engine::{
     EngineError, TickEnd, TickOptions, TickReport, World, control, names, read_configuration,
 };
 use treadmill_forge::http::{CurlOptions, CurlTransport, NETWORK_ENVIRONMENT, Secret};
-use treadmill_forge::{Forge, GithubForge, GithubOptions, LocalForge};
+use treadmill_forge::{Forge, GithubForge, GithubOptions, LocalForge, STOP_LABEL};
 use treadmill_git::{Credential, Git, Options as GitOptions, is_valid_branch_name};
 use treadmill_ledger::RunLock;
 use treadmill_proc::Cancel;
@@ -225,6 +225,7 @@ impl CliForges {
         };
         let options = GithubOptions {
             api_url: config.api_url.clone(),
+            control_issue: config.control_issue,
             ..GithubOptions::new(owner, name, Secret::new(token))
         };
         let transport = CurlTransport::new(CurlOptions::new(&self.scratch), self.cancel.clone());
@@ -456,7 +457,22 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
         TickEnd::Waiting {
             until: Some(until),
             reason,
+        } if reason == WAIT_STOP => format!(
+            "resting, because a person asked for it at the forge; the forge takes no more \
+             requests for now, and the next look at the request is due at {until}"
+        ),
+        TickEnd::Waiting {
+            until: Some(until),
+            reason,
         } => format!("waiting until {until} ({reason})"),
+        TickEnd::Waiting {
+            until: None,
+            reason,
+        } if reason == WAIT_STOP => "resting, because a person asked for it at the forge: the \
+                                     stop signal is on the place the campaign is steered from \
+                                     ([forge] control_issue). The campaign goes on by itself \
+                                     at the first tick after the signal is taken off"
+            .to_owned(),
         TickEnd::Waiting {
             until: None,
             reason,
@@ -1308,6 +1324,8 @@ fn check_forge(parts: &Parts, config: &Config, findings: &mut Findings) {
         ),
     }
 
+    check_steering(forge, github, findings);
+
     if Credential::origin_of(&parts.source.repo).is_some() {
         match &parts.git.options().credential {
             Some(_) => findings.add(
@@ -1344,6 +1362,68 @@ fn check_forge(parts: &Parts, config: &Config, findings: &mut Findings) {
                 "merge.require_ci is off: changes are merged without waiting for the \
                  repository's own checks",
             );
+        }
+    }
+}
+
+/// Whether a person can ask the campaign to rest through GitHub, and
+/// whether somebody has. One request that changes nothing.
+fn check_steering(forge: &GithubForge, github: &GithubConfig, findings: &mut Findings) {
+    let Some(number) = github.control_issue else {
+        findings.add(
+            "steering",
+            Level::Ok,
+            format!(
+                "none: the campaign is paused and resumed on this machine only. [forge] \
+                 control_issue = <N> names an issue whose label {STOP_LABEL} makes it rest"
+            ),
+        );
+        return;
+    };
+    match forge.control() {
+        Err(error) => findings.add(
+            "steering",
+            Level::Fail,
+            format!(
+                "the control issue #{number} cannot be read: {}.\nA tick starts nothing while \
+                 it cannot find out whether the campaign was asked to rest",
+                PortError::from_error(&error).message
+            ),
+        ),
+        Ok(None) => {}
+        Ok(Some(view)) => {
+            let what = if view.pull_request {
+                "pull request"
+            } else {
+                "issue"
+            };
+            let place = match &view.url {
+                Some(url) => format!("{what} #{number} ({url})"),
+                None => format!("{what} #{number}"),
+            };
+            if view.stop {
+                findings.add(
+                    "steering",
+                    Level::Warn,
+                    format!(
+                        "{place} carries the label {STOP_LABEL}: the campaign rests, and goes \
+                         on by itself once the label is taken off"
+                    ),
+                );
+            } else {
+                findings.add(
+                    "steering",
+                    Level::Ok,
+                    format!(
+                        "{place}: the label {STOP_LABEL} on it makes the campaign rest{}",
+                        if view.open {
+                            ""
+                        } else {
+                            ". It is closed, and its labels are read all the same"
+                        }
+                    ),
+                );
+            }
         }
     }
 }
@@ -1465,6 +1545,20 @@ mod tests {
         assert_eq!(
             waiting(Some(until), "rate_limit"),
             "waiting until 2027-01-15T08:00:00.000000Z (rate_limit)"
+        );
+        // A campaign that rests because it was asked to at its forge says
+        // where the request is, and that nobody has to resume it.
+        assert_eq!(
+            waiting(None, WAIT_STOP),
+            "resting, because a person asked for it at the forge: the stop signal is on the \
+             place the campaign is steered from ([forge] control_issue). The campaign goes on \
+             by itself at the first tick after the signal is taken off"
+        );
+        assert_eq!(
+            waiting(Some(until), WAIT_STOP),
+            "resting, because a person asked for it at the forge; the forge takes no more \
+             requests for now, and the next look at the request is due at \
+             2027-01-15T08:00:00.000000Z"
         );
         // What waits can be the change that undoes a merge. It has a
         // branch of its own, and the person needs that name.

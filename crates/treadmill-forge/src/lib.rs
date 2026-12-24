@@ -23,8 +23,9 @@
 //! * [`Forge::open_change`] returns the open change of a head branch when
 //!   there is one already.
 //! * [`Forge::merge`] of a change that is merged says so and merges nothing.
-//! * [`Forge::close`], [`Forge::set_draft`] and [`Forge::upsert_comment`]
-//!   set a state and do not mind finding it set.
+//! * [`Forge::close`], [`Forge::set_draft`], [`Forge::upsert_comment`],
+//!   [`Forge::flag`] and [`Forge::note_control`] set a state and do not
+//!   mind finding it set.
 //!
 //! # A merge names the commit it means
 //!
@@ -41,7 +42,10 @@ mod local;
 use std::fmt;
 
 pub use error::ForgeError;
-pub use github::{GithubForge, GithubOptions, HOLD_LABEL, RepositoryView};
+pub use github::{
+    ControlView, GithubForge, GithubOptions, HOLD_LABEL, NEEDS_HUMAN_LABEL, RepositoryView,
+    STOP_LABEL,
+};
 pub use local::{LocalForge, MERGE_FAILPOINTS};
 pub use treadmill_git::Oid;
 
@@ -140,6 +144,9 @@ pub struct Change {
     /// True when a person asked that the change be left alone for now. The
     /// engine does not merge a held change.
     pub held: bool,
+    /// True when the change is marked as waiting for a person (see
+    /// [`Forge::flag`]).
+    pub flagged: bool,
     /// Where a person can look at the change, when there is such a place.
     pub url: Option<String>,
 }
@@ -237,9 +244,25 @@ pub enum MergeResult {
 /// What people asked of the engine through the forge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ControlSignals {
-    /// True when somebody asked the campaign to stop, for example with a
-    /// label on its control issue.
+    /// True when somebody asked the campaign to rest, for example with a
+    /// label on its control issue. It is a state and not an event: the
+    /// campaign rests for as long as this is true.
     pub stop: bool,
+    /// Where people give such signals. `None` when the campaign has no
+    /// such place at this forge, and then `stop` is false.
+    pub place: Option<ControlPlace>,
+}
+
+/// The place at a forge a campaign is steered from, in words. The engine
+/// knows nothing about it beyond these: it uses them to tell a person what
+/// it saw there and what to do there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlPlace {
+    /// The place: `issue #12 of acme/widgets`.
+    pub name: String,
+    /// What a person puts there to make the campaign rest, and takes away
+    /// to let it go on: ``the label `treadmill:stop` ``.
+    pub stop_signal: String,
 }
 
 /// What the engine needs from the place that keeps its changes.
@@ -314,12 +337,38 @@ pub trait Forge {
     /// unusable or the forge cannot be asked.
     fn upsert_comment(&self, id: &ChangeId, marker: &str, body: &str) -> Result<(), ForgeError>;
 
-    /// What people asked of the engine through the forge.
+    /// Marks an open change as waiting for a person, in the way people at
+    /// this forge look for such changes: a label at GitHub. A change that
+    /// is marked already stays as it is, and nothing here takes the mark
+    /// off again.
     ///
     /// # Errors
     ///
-    /// Returns an error when the forge cannot be asked.
+    /// Returns an error when there is no such change or the forge cannot be
+    /// asked, and [`ForgeError::Refused`] when the forge does not let the
+    /// engine mark changes.
+    fn flag(&self, id: &ChangeId) -> Result<(), ForgeError>;
+
+    /// What people asked of the engine through the forge. A forge at which
+    /// the campaign has no place for that answers that nobody asked for
+    /// anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the forge cannot be asked, or when the place
+    /// the campaign is steered from is not there.
     fn control_signals(&self) -> Result<ControlSignals, ForgeError>;
+
+    /// Puts the note known by `marker` at the place the campaign is steered
+    /// from ([`ControlSignals::place`]), replacing the earlier note with
+    /// that marker if there is one: this is where the engine says what it
+    /// made of a signal. Without such a place nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the marker is unusable or the forge cannot be
+    /// asked.
+    fn note_control(&self, marker: &str, body: &str) -> Result<(), ForgeError>;
 }
 
 #[cfg(test)]

@@ -12,6 +12,9 @@
 //! | [`merge`](Forge::merge) | `GET pulls/<n>`, `GET compare/<base>...<sha>`, `PUT pulls/<n>/merge` |
 //! | [`close`](Forge::close) | a comment with the reason, then `PATCH pulls/<n>` |
 //! | [`upsert_comment`](Forge::upsert_comment) | `GET issues/<n>/comments`, then `PATCH` or `POST` |
+//! | [`flag`](Forge::flag) | `POST issues/<n>/labels`; when that is refused, `POST labels` and once more |
+//! | [`control_signals`](Forge::control_signals) | `GET issues/<control issue>` |
+//! | [`note_control`](Forge::note_control) | as `upsert_comment`, on the control issue; `POST labels` when the note changed |
 //!
 //! # What a merge is here
 //!
@@ -32,6 +35,22 @@
 //! merged or closed is found merged or closed. A comment the engine keeps
 //! up to date begins with an HTML comment that carries its marker, which
 //! GitHub does not show.
+//!
+//! A change the engine leaves to a person gets the label
+//! [`NEEDS_HUMAN_LABEL`]. The engine puts it on and never takes it off: a
+//! change that carries it was handed over at some point, and what became
+//! of it shows in its state.
+//!
+//! # The control issue
+//!
+//! A campaign can name one issue of the repository as the place it is
+//! steered from ([`GithubOptions::control_issue`]). While that issue
+//! carries the label [`STOP_LABEL`], the campaign rests. Who may put a
+//! label on an issue is for GitHub to say (people who may triage the
+//! repository), which is what makes a label a signal and a comment not:
+//! anybody may comment. The engine answers with one comment on that issue
+//! that it keeps up to date, and it makes sure the repository has the
+//! label, so that nobody has to type its name to use it.
 
 use std::time::Duration;
 
@@ -42,13 +61,31 @@ use treadmill_git::{Oid, is_valid_branch_name};
 
 use crate::http::{Method, Request, Response, Secret, Transport};
 use crate::{
-    Change, ChangeId, ChangeSpec, ChangeState, CheckSummary, ControlSignals, Forge, ForgeError,
-    MAX_SUBJECT_BYTES, MergeRequest, MergeResult,
+    Change, ChangeId, ChangeSpec, ChangeState, CheckSummary, ControlPlace, ControlSignals, Forge,
+    ForgeError, MAX_SUBJECT_BYTES, MergeRequest, MergeResult,
 };
 
 /// The label a person puts on a pull request to keep the engine from
 /// merging it.
 pub const HOLD_LABEL: &str = "treadmill:hold";
+
+/// The label a person puts on the control issue to make the campaign rest.
+/// It rests for as long as the label is there.
+pub const STOP_LABEL: &str = "treadmill:stop";
+
+/// The label the engine puts on a pull request it leaves to a person.
+pub const NEEDS_HUMAN_LABEL: &str = "treadmill:needs-human";
+
+/// The colour and the description the engine gives a label it has to make.
+/// A description may have a hundred characters at GitHub.
+const STOP_LABEL_LOOKS: (&str, &str) = (
+    "b60205",
+    "Treadmill: the engine starts nothing while this is on the campaign's control issue",
+);
+const NEEDS_HUMAN_LABEL_LOOKS: (&str, &str) = (
+    "fbca04",
+    "Treadmill: the engine left this change for a person to decide",
+);
 
 /// The version of the REST interface that is asked for. It is the one every
 /// GitHub in use understands, GitHub Enterprise Server included.
@@ -89,6 +126,9 @@ pub struct GithubOptions {
     /// What the engine calls itself in the `User-Agent` header, which
     /// GitHub requires.
     pub user_agent: String,
+    /// The number of the issue the campaign is steered from, when it has
+    /// one. See the module documentation.
+    pub control_issue: Option<u64>,
 }
 
 impl GithubOptions {
@@ -104,6 +144,7 @@ impl GithubOptions {
             repo: repo.into(),
             token,
             user_agent: format!("treadmill/{}", env!("CARGO_PKG_VERSION")),
+            control_issue: None,
         }
     }
 
@@ -230,6 +271,31 @@ struct Label {
     name: String,
 }
 
+/// An issue as far as the engine reads one. A label of an issue comes as an
+/// object with a name or, in old answers, as the name alone.
+#[derive(Deserialize)]
+struct Issue {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    labels: Vec<Value>,
+    #[serde(default)]
+    pull_request: Option<Value>,
+}
+
+impl Issue {
+    fn has_label(&self, wanted: &str) -> bool {
+        self.labels.iter().any(|label| {
+            label
+                .as_str()
+                .or_else(|| label["name"].as_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct CheckRuns {
     #[serde(default)]
@@ -308,6 +374,23 @@ pub struct RepositoryView {
     /// Whether the repository allows squash merges, when GitHub says. It
     /// says so to those who may push.
     pub squash_allowed: Option<bool>,
+}
+
+/// What the token sees of the issue the campaign is steered from.
+/// `treadmill doctor` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlView {
+    /// The number of the issue.
+    pub number: u64,
+    /// Whether the issue is open. The engine reads the labels of a closed
+    /// issue all the same.
+    pub open: bool,
+    /// Whether it is a pull request, which GitHub counts among the issues.
+    pub pull_request: bool,
+    /// Whether it carries [`STOP_LABEL`].
+    pub stop: bool,
+    /// Where a person can look at it.
+    pub url: Option<String>,
 }
 
 /// GitHub as a forge. See the module documentation.
@@ -462,6 +545,9 @@ impl GithubForge {
         if options.token.expose().trim().is_empty() {
             return invalid("the token for GitHub is empty".to_owned());
         }
+        if options.control_issue == Some(0) {
+            return invalid("0 is not the number of an issue".to_owned());
+        }
         // GitHub Enterprise Server has REST at /api/v3 and GraphQL at
         // /api/graphql.
         let graphql_url = match api.strip_suffix("/v3") {
@@ -502,6 +588,148 @@ impl GithubForge {
             can_push: repository.permissions.map(|permissions| permissions.push),
             squash_allowed: repository.allow_squash_merge,
         })
+    }
+
+    /// What the token sees of the issue the campaign is steered from, or
+    /// `None` for a campaign without one. One request; nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when GitHub cannot be asked, and
+    /// [`ForgeError::Refused`] with what to do about it when the issue is
+    /// not there for this token.
+    pub fn control(&self) -> Result<Option<ControlView>, ForgeError> {
+        let Some(number) = self.options.control_issue else {
+            return Ok(None);
+        };
+        let response = self.send(Method::Get, self.api(&format!("issues/{number}")), None)?;
+        if response.status != 200 {
+            return Err(self.no_control_issue(number, &response));
+        }
+        let issue: Issue = parsed(&response, "the control issue")?;
+        Ok(Some(ControlView {
+            number,
+            open: issue.state != "closed",
+            stop: issue.has_label(STOP_LABEL),
+            pull_request: issue.pull_request.is_some(),
+            url: issue.html_url,
+        }))
+    }
+
+    /// The answer to a request about the control issue as a refusal that
+    /// names the key of the configuration it comes from. A campaign whose
+    /// control issue cannot be read does not know whether it was asked to
+    /// rest, and whoever reads the error has to know what to repair.
+    fn no_control_issue(&self, number: u64, response: &Response) -> ForgeError {
+        let repository = self.repository();
+        let reason = match response.status {
+            301 => format!(
+                "issue #{number} was moved out of {repository}; name an issue of this \
+                 repository in forge.control_issue"
+            ),
+            404 => format!(
+                "{repository} has no issue #{number} that this token may read \
+                 (forge.control_issue); the token needs read access to issues"
+            ),
+            410 => format!(
+                "issue #{number} of {repository} was deleted, or the repository keeps no \
+                 issues; name another one in forge.control_issue, or take the key out"
+            ),
+            _ => return refused(response),
+        };
+        ForgeError::Refused {
+            status: response.status,
+            reason,
+        }
+    }
+
+    /// Makes sure the repository has the label `name`. Returns whether it
+    /// has: a repository that does not let this token make labels is not
+    /// an error here, because whoever asks has another way to go on.
+    fn ensure_label(&self, name: &str, looks: (&str, &str)) -> Result<bool, ForgeError> {
+        let (color, description) = looks;
+        let response = self.send(
+            Method::Post,
+            self.api("labels"),
+            Some(&json!({"name": name, "color": color, "description": description})),
+        )?;
+        Ok(match response.status {
+            201 => true,
+            // There already: by an earlier call, or made by a person.
+            422 => said(&response)
+                .to_ascii_lowercase()
+                .replace('_', " ")
+                .contains("already exists"),
+            _ => false,
+        })
+    }
+
+    /// Puts the comment known by `marker` on issue `number`, which may be a
+    /// pull request, replacing the earlier one with that marker. Returns
+    /// whether anything was written, or `None` when there is no such issue.
+    fn upsert(&self, number: u64, marker: &str, body: &str) -> Result<Option<bool>, ForgeError> {
+        // The marker goes into an HTML comment, which `--` and `>` end.
+        if marker.is_empty()
+            || marker.len() > MAX_MARKER_LEN
+            || marker.contains("--")
+            || marker
+                .chars()
+                .any(|character| character.is_control() || matches!(character, '<' | '>'))
+        {
+            return Err(ForgeError::InvalidName(marker.to_owned()));
+        }
+        let line = format!("<!-- {marker} -->");
+        let text = format!("{line}\n{}", clip(body, MAX_BODY_BYTES));
+
+        for page in 1..=MAX_PAGES {
+            let url = format!(
+                "{}?per_page={PER_PAGE}&page={page}",
+                self.api(&format!("issues/{number}/comments"))
+            );
+            let response = self.send(Method::Get, url, None)?;
+            match response.status {
+                200 => {}
+                404 => return Ok(None),
+                _ => return Err(refused(&response)),
+            }
+            let comments: Vec<Comment> = parsed(&response, "the comments")?;
+            let count = comments.len();
+            for comment in comments {
+                let existing = comment.body.unwrap_or_default();
+                if existing.lines().next().map(str::trim) != Some(line.as_str()) {
+                    continue;
+                }
+                if existing.trim_end() == text.trim_end() {
+                    return Ok(Some(false));
+                }
+                let response = self.send(
+                    Method::Patch,
+                    self.api(&format!("issues/comments/{}", comment.id)),
+                    Some(&json!({"body": text})),
+                )?;
+                match response.status {
+                    200 => return Ok(Some(true)),
+                    // Somebody else's comment that copies the marker: the
+                    // token may not change it, and it is not ours.
+                    403 | 404 => {}
+                    _ => return Err(refused(&response)),
+                }
+            }
+            if count < PER_PAGE {
+                break;
+            }
+        }
+
+        let response = self.send(
+            Method::Post,
+            self.api(&format!("issues/{number}/comments")),
+            Some(&json!({"body": text})),
+        )?;
+        match response.status {
+            201 => Ok(Some(true)),
+            404 => Ok(None),
+            _ => Err(refused(&response)),
+        }
     }
 
     /// The address of something in the repository: `api("pulls/7")`.
@@ -624,6 +852,10 @@ impl GithubForge {
                 .labels
                 .iter()
                 .any(|label| label.name.eq_ignore_ascii_case(HOLD_LABEL)),
+            flagged: pull
+                .labels
+                .iter()
+                .any(|label| label.name.eq_ignore_ascii_case(NEEDS_HUMAN_LABEL)),
             url: pull.html_url.clone(),
         }
     }
@@ -987,76 +1219,77 @@ impl Forge for GithubForge {
     }
 
     fn upsert_comment(&self, id: &ChangeId, marker: &str, body: &str) -> Result<(), ForgeError> {
-        // The marker goes into an HTML comment, which `--` and `>` end.
-        if marker.is_empty()
-            || marker.len() > MAX_MARKER_LEN
-            || marker.contains("--")
-            || marker
-                .chars()
-                .any(|character| character.is_control() || matches!(character, '<' | '>'))
-        {
-            return Err(ForgeError::InvalidName(marker.to_owned()));
-        }
         let number = Self::number(id)?;
-        let line = format!("<!-- {marker} -->");
-        let text = format!("{line}\n{}", clip(body, MAX_BODY_BYTES));
-
-        for page in 1..=MAX_PAGES {
-            let url = format!(
-                "{}?per_page={PER_PAGE}&page={page}",
-                self.api(&format!("issues/{number}/comments"))
-            );
-            let response = self.send(Method::Get, url, None)?;
-            match response.status {
-                200 => {}
-                404 => return Err(ForgeError::NoSuchChange(id.clone())),
-                _ => return Err(refused(&response)),
-            }
-            let comments: Vec<Comment> = parsed(&response, "the comments")?;
-            let count = comments.len();
-            for comment in comments {
-                let existing = comment.body.unwrap_or_default();
-                if existing.lines().next().map(str::trim) != Some(line.as_str()) {
-                    continue;
-                }
-                if existing.trim_end() == text.trim_end() {
-                    return Ok(());
-                }
-                let response = self.send(
-                    Method::Patch,
-                    self.api(&format!("issues/comments/{}", comment.id)),
-                    Some(&json!({"body": text})),
-                )?;
-                match response.status {
-                    200 => return Ok(()),
-                    // Somebody else's comment that copies the marker: the
-                    // token may not change it, and it is not ours.
-                    403 | 404 => {}
-                    _ => return Err(refused(&response)),
-                }
-            }
-            if count < PER_PAGE {
-                break;
-            }
+        match self.upsert(number, marker, body)? {
+            Some(_) => Ok(()),
+            None => Err(ForgeError::NoSuchChange(id.clone())),
         }
+    }
 
-        let response = self.send(
-            Method::Post,
-            self.api(&format!("issues/{number}/comments")),
-            Some(&json!({"body": text})),
-        )?;
+    fn flag(&self, id: &ChangeId) -> Result<(), ForgeError> {
+        let number = Self::number(id)?;
+        let add = || {
+            self.send(
+                Method::Post,
+                self.api(&format!("issues/{number}/labels")),
+                Some(&json!({"labels": [NEEDS_HUMAN_LABEL]})),
+            )
+        };
+        let mut response = add()?;
+        // GitHub's documentation does not say what becomes of a label the
+        // repository does not have. Where it is refused, the label is made
+        // and the request made once more.
+        if matches!(response.status, 404 | 422)
+            && self.ensure_label(NEEDS_HUMAN_LABEL, NEEDS_HUMAN_LABEL_LOOKS)?
+        {
+            response = add()?;
+        }
         match response.status {
-            201 => Ok(()),
+            200 => Ok(()),
             404 => Err(ForgeError::NoSuchChange(id.clone())),
             _ => Err(refused(&response)),
         }
     }
 
     fn control_signals(&self) -> Result<ControlSignals, ForgeError> {
-        // The control issue and its stop label come with the part of this
-        // milestone that deals with people stepping in. Until then a
-        // campaign is stopped with `treadmill pause`.
-        Ok(ControlSignals::default())
+        Ok(match self.control()? {
+            None => ControlSignals::default(),
+            Some(view) => ControlSignals {
+                stop: view.stop,
+                place: Some(ControlPlace {
+                    name: format!("issue #{} of {}", view.number, self.repository()),
+                    stop_signal: format!("the label `{STOP_LABEL}`"),
+                }),
+            },
+        })
+    }
+
+    fn note_control(&self, marker: &str, body: &str) -> Result<(), ForgeError> {
+        let Some(number) = self.options.control_issue else {
+            return Ok(());
+        };
+        match self.upsert(number, marker, body)? {
+            Some(true) => {
+                // The note tells people which label to use. A label has to
+                // exist before it can be picked, and a name typed by hand
+                // can be typed wrong, which nobody would notice: the
+                // campaign would simply go on. So the engine makes it. One
+                // that cannot be made changes nothing about the note.
+                match self.ensure_label(STOP_LABEL, STOP_LABEL_LOOKS) {
+                    Err(error) if error.is_interruption() => Err(error),
+                    _ => Ok(()),
+                }
+            }
+            Some(false) => Ok(()),
+            None => Err(ForgeError::Refused {
+                status: 404,
+                reason: format!(
+                    "{} has no issue #{number} that this token may write to \
+                     (forge.control_issue)",
+                    self.repository()
+                ),
+            }),
+        }
     }
 }
 

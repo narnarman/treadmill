@@ -23,7 +23,13 @@ pub(crate) struct Pull {
     pub(crate) open: bool,
     pub(crate) draft: bool,
     pub(crate) merged: Option<String>,
+    /// The names of the labels on it.
+    pub(crate) labels: Vec<String>,
 }
+
+/// The number of the issue a campaign of these tests is steered from. The
+/// pull requests are numbered from one, and never get this far.
+pub(crate) const CONTROL_ISSUE: u64 = 100;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -39,6 +45,10 @@ pub(crate) struct State {
     /// next merge, as path and content. GitHub does not turn that merge
     /// down: it joins the change with the base branch it finds.
     pub(crate) race: Option<(String, String)>,
+    /// The labels on the issue [`CONTROL_ISSUE`], which is always there.
+    pub(crate) issue_labels: Vec<String>,
+    /// The labels the repository has, in the order they were made.
+    pub(crate) repository_labels: Vec<String>,
 }
 
 /// The server. It runs until the test process ends.
@@ -52,6 +62,10 @@ struct Server {
     home: PathBuf,
     token: String,
     state: Arc<Mutex<State>>,
+}
+
+fn labels_json(names: &[String]) -> Value {
+    names.iter().map(|name| json!({"name": name})).collect()
 }
 
 fn respond(stream: &mut TcpStream, status: &str, body: &Value) {
@@ -168,7 +182,7 @@ impl Server {
                 "repo": {"full_name": "acme/widgets"},
             },
             "base": {"ref": pull.base, "sha": self.branch(&pull.base), "repo": {"full_name": "acme/widgets"}},
-            "labels": [],
+            "labels": labels_json(&pull.labels),
         })
     }
 
@@ -251,6 +265,7 @@ impl Server {
                     open: true,
                     draft: body["draft"].as_bool().unwrap(),
                     merged: None,
+                    labels: Vec::new(),
                 };
                 let answer = self.pull_json(&pull);
                 state.pulls.push(pull);
@@ -364,6 +379,87 @@ impl Server {
                 state.pulls[at].open = false;
                 state.pulls[at].merged = Some(commit.clone());
                 respond(stream, "200 OK", &json!({"sha": commit, "merged": true}));
+            }
+            // A pull request is an issue as well, and says so.
+            ("GET", ["issues", number]) => {
+                let number: u64 = number.parse().unwrap();
+                if number == CONTROL_ISSUE {
+                    return respond(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "number": number,
+                            "state": "open",
+                            "html_url": format!("https://github.test/acme/widgets/issues/{number}"),
+                            "labels": labels_json(&state.issue_labels),
+                        }),
+                    );
+                }
+                match state.pulls.iter().find(|pull| pull.number == number) {
+                    Some(pull) => respond(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "number": number,
+                            "state": if pull.open { "open" } else { "closed" },
+                            "html_url": format!("https://github.test/acme/widgets/pull/{number}"),
+                            "labels": labels_json(&pull.labels),
+                            "pull_request": {},
+                        }),
+                    ),
+                    None => respond(stream, "404 Not Found", &not_found),
+                }
+            }
+            // GitHub makes a label that the repository does not have.
+            ("POST", ["issues", number, "labels"]) => {
+                let number: u64 = number.parse().unwrap();
+                let names: Vec<String> = body["labels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| name.as_str().unwrap().to_owned())
+                    .collect();
+                for name in &names {
+                    if !state.repository_labels.contains(name) {
+                        state.repository_labels.push(name.clone());
+                    }
+                }
+                let state = &mut *state;
+                let on = if number == CONTROL_ISSUE {
+                    Some(&mut state.issue_labels)
+                } else {
+                    state
+                        .pulls
+                        .iter_mut()
+                        .find(|pull| pull.number == number)
+                        .map(|pull| &mut pull.labels)
+                };
+                match on {
+                    Some(on) => {
+                        for name in names {
+                            if !on.contains(&name) {
+                                on.push(name);
+                            }
+                        }
+                        respond(stream, "200 OK", &labels_json(on));
+                    }
+                    None => respond(stream, "404 Not Found", &not_found),
+                }
+            }
+            ("POST", ["labels"]) => {
+                let name = body["name"].as_str().unwrap().to_owned();
+                if state.repository_labels.contains(&name) {
+                    return respond(
+                        stream,
+                        "422 Unprocessable Entity",
+                        &json!({
+                            "message": "Validation Failed",
+                            "errors": [{"resource": "Label", "code": "already_exists", "field": "name"}],
+                        }),
+                    );
+                }
+                state.repository_labels.push(name.clone());
+                respond(stream, "201 Created", &json!({"name": name}));
             }
             ("GET", ["issues", number, "comments"]) => {
                 let number: u64 = number.parse().unwrap();
