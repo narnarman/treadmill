@@ -206,6 +206,43 @@ fn a_long_file_comes_in_parts_that_join_up() {
 }
 
 #[test]
+fn a_line_longer_than_an_answer_is_said_to_be_cut() {
+    let limits = ToolLimits {
+        max_result_bytes: 600,
+        ..ToolLimits::default()
+    };
+    let bench = Bench::with(limits, &[]);
+    let long = "x".repeat(5000);
+    fs::write(
+        bench.tree().join("min.js"),
+        format!("first\n{long}\nlast\n"),
+    )
+    .unwrap();
+
+    let text = bench.done("read_file", json!({"path": "min.js"}));
+    assert_eq!(
+        text,
+        "[lines 1 to 1 of 3]\nfirst\n[2 more lines; read on with start_line 2]"
+    );
+    let text = bench.done("read_file", json!({"path": "min.js", "start_line": 2}));
+    assert!(text.len() <= 600, "{}", text.len());
+    assert!(text.starts_with("[lines 2 to 2 of 3]\nxxxx"), "{text}");
+    assert!(
+        text.contains("[line 2 is 5000 bytes long; only its first 280 are shown"),
+        "{text}"
+    );
+    // The lines after it can still be reached.
+    assert!(
+        text.ends_with("[1 more lines; read on with start_line 3]"),
+        "{text}"
+    );
+    assert_eq!(
+        bench.done("read_file", json!({"path": "min.js", "start_line": 3})),
+        "[lines 3 to 3 of 3]\nlast\n"
+    );
+}
+
+#[test]
 fn a_directory_is_listed_without_the_repository_record() {
     let bench = Bench::new();
     assert_eq!(bench.done("list_dir", json!({})), "README.md\nsrc/");
@@ -339,6 +376,33 @@ fn a_file_is_written_and_replaced_in_one_step() {
         let reason = bench.failed("write_file", arguments.clone());
         assert!(reason.contains(needle), "{arguments}: {reason}");
     }
+
+    // A name the temporary file would take is in use, as a link to a
+    // file outside. The link is not written through, and stays.
+    let bench = Bench::new();
+    let outside = bench.dir.path().join("outside.txt");
+    for serial in 0..3 {
+        symlink(
+            &outside,
+            bench
+                .tree()
+                .join(format!(".a.txt.{}.{serial}.tmp", std::process::id())),
+        )
+        .unwrap();
+    }
+    let text = bench.done("write_file", json!({"path": "a.txt", "content": "mine\n"}));
+    assert!(text.starts_with("created `a.txt`"), "{text}");
+    assert_eq!(
+        fs::read_to_string(bench.tree().join("a.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "not yours\n");
+    assert!(
+        bench
+            .tree()
+            .join(format!(".a.txt.{}.0.tmp", std::process::id()))
+            .is_symlink()
+    );
 
     let limits = ToolLimits {
         max_write_bytes: 10,

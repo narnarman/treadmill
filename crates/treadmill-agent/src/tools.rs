@@ -414,6 +414,25 @@ impl Toolbox {
             if !body.is_empty() && body.len() + line.len() + 1 > budget {
                 break;
             }
+            if line.len() > budget {
+                // One line that is longer than a whole answer. There is no
+                // reading on inside a line, so it is said that it is cut
+                // and not passed off as read.
+                let mut end = budget.saturating_sub(120);
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let _ = writeln!(
+                    body,
+                    "{}\n[line {} is {} bytes long; only its first {end} are shown, and \
+                     read_file cannot show the rest of it]",
+                    &line[..end],
+                    number + 1,
+                    line.len()
+                );
+                last = number + 1;
+                break;
+            }
             body.push_str(line);
             body.push('\n');
             last = number + 1;
@@ -582,17 +601,39 @@ impl Toolbox {
         let parent = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent).map_err(cannot)?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".{name}.{}.{serial}.tmp", std::process::id()));
-        let written = fs::File::create(&temporary).and_then(|mut file| {
+        // A new file of its own, never one that is there: a name that is
+        // taken may be a link to anywhere, and writing to it would follow
+        // the link past every check made on the path.
+        let mut attempts = 0;
+        let (temporary, created) = loop {
+            let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+            let temporary = parent.join(format!(".{name}.{}.{serial}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+            {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempts < 100 => {
+                    attempts += 1;
+                }
+                created => break (temporary, created),
+            }
+        };
+        let written = created.and_then(|mut file| {
             file.write_all(content.as_bytes())?;
             if let Some(mode) = mode {
                 file.set_permissions(fs::Permissions::from_mode(mode))?;
             }
             file.sync_all()
         });
-        match written.and_then(|()| fs::rename(&temporary, path)) {
-            Ok(()) => Ok(()),
+        match written {
+            Ok(()) => fs::rename(&temporary, path).map_err(|error| {
+                let _ = fs::remove_file(&temporary);
+                cannot(error)
+            }),
+            // The file could not be made, or not written. If it is not
+            // this call's own, it is not this call's to remove.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(cannot(error)),
             Err(error) => {
                 let _ = fs::remove_file(&temporary);
                 Err(cannot(error))
