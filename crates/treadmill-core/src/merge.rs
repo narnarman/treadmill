@@ -267,6 +267,9 @@ pub struct MergeConfig {
     pub max_changed_lines: u64,
     /// Most files that are merged without a person.
     pub max_changed_files: u64,
+    /// Most bytes a file that is not text may have. A change with a larger
+    /// one is not pushed at all (see [`crate::refused_file`]).
+    pub max_binary_bytes: u64,
     /// Protected patterns in addition to [`DEFAULT_PROTECTED_PATHS`].
     pub protected_paths: Vec<String>,
     /// Most test files a change may delete without a person looking.
@@ -287,6 +290,10 @@ pub struct MergeConfig {
     pub dependency_paths: Vec<String>,
 }
 
+/// Most bytes of a file that is not text, unless the campaign says
+/// otherwise: a mebibyte.
+pub const DEFAULT_MAX_BINARY_BYTES: u64 = 1024 * 1024;
+
 impl Default for MergeConfig {
     /// Review mode, 800 lines, 40 files, no extra patterns, no test file
     /// may go, no checks of the forge to wait for, an hour of patience
@@ -297,6 +304,7 @@ impl Default for MergeConfig {
             mode: MergeMode::Review,
             max_changed_lines: 800,
             max_changed_files: 40,
+            max_binary_bytes: DEFAULT_MAX_BINARY_BYTES,
             protected_paths: Vec::new(),
             test_removal_limit: 0,
             require_ci: false,

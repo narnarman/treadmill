@@ -29,10 +29,10 @@ use serde_json::{Value, json};
 use treadmill_core::{
     Attempt, FailureKind, Fingerprint, GateConfig, Phase, PhaseOutcome, Stage, Tracker,
 };
-use treadmill_forge::ChangeSpec;
+use treadmill_forge::{ChangeSpec, Forge as _};
 use treadmill_git::Oid;
 
-use super::{Accepted, findings_text};
+use super::{Accepted, findings_text, refused_text};
 use crate::names;
 use crate::report::{failure_excerpt, gate_lines, section};
 use crate::run::{Flow, Run, clip};
@@ -105,6 +105,12 @@ impl Run<'_> {
         if let Some(found) = findings_text(&scan) {
             return Err(Flow::failed(
                 FailureKind::SecretFound,
+                format!("{found}; nothing was pushed"),
+            ));
+        }
+        if let Some(found) = refused_text(&scan) {
+            return Err(Flow::failed(
+                FailureKind::FileRefused,
                 format!("{found}; nothing was pushed"),
             ));
         }

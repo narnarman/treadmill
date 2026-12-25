@@ -36,6 +36,7 @@ mod budget;
 mod config;
 mod decide;
 mod event;
+mod files;
 mod fingerprint;
 mod lessons;
 mod merge;
@@ -77,12 +78,17 @@ pub use event::{
     WAIT_BACKOFF, WAIT_CHECKS, WAIT_DAILY_BUDGET, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT,
     WAIT_REVIEW, WAIT_STOP, waits_for_a_person,
 };
+pub use files::{
+    EXECUTABLE_RULE, FileSeen, LARGE_BINARY_RULE, SYMLINK_RULE, is_binary, is_executable,
+    leaves_the_repository, refused_file,
+};
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
 pub use lessons::{DEFAULT_LEARNINGS_MAX_BYTES, Lessons, MAX_LEARNINGS_MAX_BYTES};
 pub use merge::{
-    ChangedPath, Concern, DEFAULT_DEPENDENCY_PATHS, DEFAULT_PROTECTED_PATHS, DependencyPolicy,
-    MAX_LISTED_PATHS, MAX_PATTERN_LEN, MergeConfig, MergeDecision, MergeInput, MergeMode,
-    PathChange, ProtectedHit, evaluate, looks_like_test, pattern_matches, pattern_problem,
+    ChangedPath, Concern, DEFAULT_DEPENDENCY_PATHS, DEFAULT_MAX_BINARY_BYTES,
+    DEFAULT_PROTECTED_PATHS, DependencyPolicy, MAX_LISTED_PATHS, MAX_PATTERN_LEN, MergeConfig,
+    MergeDecision, MergeInput, MergeMode, PathChange, ProtectedHit, evaluate, looks_like_test,
+    pattern_matches, pattern_problem,
 };
 pub use metrics::{
     Aggregate, Direction, ExperimentConfig, MAX_EXPERIMENTS, MAX_METRIC_KEY_LEN, MAX_METRICS,
@@ -101,8 +107,9 @@ pub use progress::{
     Attempt, FailedGate, NoProgressPolicy, Stall, Tracker, detect_stall, failure_fingerprint,
 };
 pub use secrets::{
-    KNOWN_SECRET_RULE, MAX_FINDINGS, MIN_KNOWN_SECRET_LEN, REMOVED_SECRET, SecretFinding,
-    address_holds_credential, scan_secrets, scrub_secrets,
+    KNOWN_SECRET_RULE, MASKED_LINE, MASKED_REST, MAX_FINDINGS, MIN_KNOWN_SECRET_LEN,
+    REMOVED_SECRET, SecretFinding, address_holds_credential, mask_secrets, scan_secrets,
+    scrub_secrets,
 };
 pub use select::{
     Candidates, DEFAULT_ITEM_MAX_ATTEMPTS, DEFAULT_KIND_MAX_STREAK, DEFAULT_STREAK_KINDS,

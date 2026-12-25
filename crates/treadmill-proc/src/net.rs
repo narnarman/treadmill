@@ -35,7 +35,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where a confined child finds the socket of its proxy.
 pub const SOCKET_INSIDE: &str = "/run/treadmill-net/proxy.sock";
@@ -58,6 +58,8 @@ const MOST_HEAD: usize = 16 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long connecting to one address of an allowed host may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a client that was answered is waited for to close its side.
+const LINGER: Duration = Duration::from_secs(5);
 /// How often a listener looks whether it was told to stop.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -402,6 +404,18 @@ fn serve(mut client: UnixStream, allow: &Allowlist) {
             &format!("{host}:{port} is not on the allowlist of this confinement"),
         );
     }
+    let plain = if tunnel {
+        None
+    } else {
+        let Some(request) = one_request(&head) else {
+            return refuse(
+                &mut client,
+                "400 Bad Request",
+                "the length of the request cannot be told",
+            );
+        };
+        Some(request)
+    };
     let mut server = match connect(host, port) {
         Ok(server) => server,
         Err(error) => {
@@ -412,24 +426,163 @@ fn serve(mut client: UnixStream, allow: &Allowlist) {
             );
         }
     };
-    // A tunnel carries what follows the head. A plain request is passed on
-    // with its first line as a server expects it.
-    let passed_on = if tunnel {
-        client
+    let Some((head, body)) = plain else {
+        // A tunnel carries what follows the head, both ways, to its end.
+        let passed_on = client
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            .and_then(|()| server.write_all(&seen[head_end..]))
-    } else {
-        let line_end = seen.iter().position(|byte| *byte == b'\n').unwrap_or(0);
-        let line = String::from_utf8_lossy(&seen[..line_end]);
-        server
-            .write_all(to_the_server(&line).as_bytes())
-            .and_then(|()| server.write_all(&seen[line_end..]))
+            .and_then(|()| server.write_all(&seen[head_end..]));
+        if passed_on.is_err() {
+            return;
+        }
+        let _ = client.set_read_timeout(None);
+        return splice(client, server);
     };
-    if passed_on.is_err() {
+    if server.write_all(head.as_bytes()).is_err() {
         return;
     }
     let _ = client.set_read_timeout(None);
-    splice(client, server);
+    one_exchange(client, server, &seen[head_end..], body);
+}
+
+/// How much follows the head of a plain request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Body {
+    /// So many bytes.
+    Length(u64),
+    /// Pieces that say their own lengths. The proxy does not read them:
+    /// what the client sends goes to the server as long as the server
+    /// listens.
+    Pieces,
+}
+
+/// Fields of a request that are about the connection to the proxy and not
+/// for the server.
+const TO_THE_PROXY: [&str; 4] = [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authorization",
+];
+
+/// The head of a plain request as its server gets it, and how much follows
+/// it: the first line with the path alone, and the server told that this
+/// request is the only one of its connection.
+///
+/// One connection to the proxy carries one plain request. The host was
+/// checked for that one, and the connection goes to that host; a second
+/// request on it could name any other. A client that is told the
+/// connection closes opens a new one, and is checked again.
+///
+/// `None` when the head says its length in two ways that differ, or in a
+/// way that is no number.
+fn one_request(head: &str) -> Option<(String, Body)> {
+    let mut lines = head.trim_end_matches("\r\n").split("\r\n");
+    let mut out = to_the_server(lines.next()?);
+    out.push_str("\r\n");
+    let mut length: Option<u64> = None;
+    let mut pieces = false;
+    for line in lines {
+        let name = line.split(':').next().unwrap_or_default().trim();
+        if TO_THE_PROXY
+            .iter()
+            .any(|field| name.eq_ignore_ascii_case(field))
+        {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            pieces = true;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let said = line.split_once(':')?.1.trim();
+            if said.is_empty() || !said.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let said: u64 = said.parse().ok()?;
+            if length.is_some_and(|before| before != said) {
+                return None;
+            }
+            length = Some(said);
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    // A server that is told both goes by the pieces, and one that is told
+    // both by two parties in turn can be told two different things.
+    if pieces && length.is_some() {
+        return None;
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    let body = if pieces {
+        Body::Pieces
+    } else {
+        Body::Length(length.unwrap_or(0))
+    };
+    Some((out, body))
+}
+
+/// Passes the body of one request to the server and the server's answer to
+/// the client, and ends both connections when the server has said all it
+/// had. `already` is what the client sent after the head so far.
+fn one_exchange(client: UnixStream, mut server: TcpStream, already: &[u8], body: Body) {
+    let first = match body {
+        Body::Length(length) => {
+            let most = usize::try_from(length).unwrap_or(usize::MAX);
+            &already[..already.len().min(most)]
+        }
+        Body::Pieces => already,
+    };
+    if server.write_all(first).is_err() {
+        return;
+    }
+    let left = match body {
+        Body::Length(length) => length.saturating_sub(first.len() as u64),
+        Body::Pieces => u64::MAX,
+    };
+    let (Ok(client_in), Ok(mut server_out)) = (client.try_clone(), server.try_clone()) else {
+        return;
+    };
+    // The end of the client's sending is not passed on: there are servers
+    // that take it for the client giving up.
+    let answered = Arc::new(AtomicBool::new(false));
+    let forth = thread::spawn({
+        let answered = Arc::clone(&answered);
+        move || {
+            let mut client_in = client_in;
+            let _ = io::copy(&mut (&mut client_in).take(left), &mut server_out);
+            // Whatever else the client sends is read and dropped: a
+            // connection that is closed with something unread in it is
+            // reset, and the client can lose the end of the answer with
+            // it. A client that was answered gets a while to close.
+            let _ = client_in.set_read_timeout(Some(POLL));
+            let mut dropped = [0_u8; 4096];
+            let mut since: Option<Instant> = None;
+            loop {
+                match client_in.read(&mut dropped) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => break,
+                }
+                if answered.load(Ordering::Relaxed)
+                    && since.get_or_insert_with(Instant::now).elapsed() > LINGER
+                {
+                    break;
+                }
+            }
+        }
+    });
+    let mut client = client;
+    let _ = io::copy(&mut server, &mut client);
+    let _ = server.shutdown(Shutdown::Both);
+    let _ = client.shutdown(Shutdown::Write);
+    answered.store(true, Ordering::Relaxed);
+    let _ = forth.join();
 }
 
 /// Listens on the loopback interface at `port` and passes every connection
@@ -809,29 +962,146 @@ mod tests {
         );
     }
 
+    /// A server on the loopback interface that reads one request, waits a
+    /// moment for more, and answers with all it was sent: the request, a
+    /// bar, and what came after the request.
+    fn answering() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    let mut length = 0_usize;
+                    loop {
+                        let text = line(&mut reader);
+                        if let Some(said) = text.strip_prefix("Content-Length: ") {
+                            length = said.trim().parse().unwrap();
+                        }
+                        let last = text == "\r\n" || text.is_empty();
+                        request.push_str(&text);
+                        if last {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0_u8; length];
+                    reader.read_exact(&mut body).unwrap();
+                    request.push_str(&String::from_utf8_lossy(&body));
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(300)))
+                        .unwrap();
+                    let mut more = Vec::new();
+                    let _ = reader.read_to_end(&mut more);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{request}|{}",
+                        String::from_utf8_lossy(&more)
+                    );
+                });
+            }
+        });
+        port
+    }
+
     #[test]
-    fn a_plain_request_goes_whole_to_an_allowed_host() {
+    fn a_plain_request_goes_alone_to_an_allowed_host() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("proxy.sock");
-        let allowed = echo("");
+        let allowed = answering();
         let _proxy = Proxy::start(&socket, list(&[&format!("127.0.0.1:{allowed}")])).unwrap();
+        let answered = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
 
-        let request =
-            format!("GET http://127.0.0.1:{allowed}/a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        // The server is asked for the path, as servers expect, and is told
+        // that the connection carries this request alone. What the client
+        // said about its connection to the proxy stays with the proxy.
+        let request = format!(
+            "GET http://127.0.0.1:{allowed}/a HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Proxy-Connection: keep-alive\r\nconnection: keep-alive\r\n\
+             Proxy-Authorization: Basic eA==\r\n\r\n"
+        );
         let mut client = UnixStream::connect(&socket).unwrap();
         client.write_all(request.as_bytes()).unwrap();
-        client.shutdown(Shutdown::Write).unwrap();
         let mut answer = String::new();
         client.read_to_string(&mut answer).unwrap();
-        // The server is asked for the path, as servers expect.
-        assert_eq!(answer, "GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert_eq!(
+            answer,
+            format!("{answered}GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n|")
+        );
+
+        // A second request on the connection is not passed on, whichever
+        // host it names: the first one's host was the one that was
+        // checked. The body of the first goes as far as it says it is
+        // long, in however many pieces it arrives.
+        let mut client = UnixStream::connect(&socket).unwrap();
+        write!(
+            client,
+            "POST http://127.0.0.1:{allowed}/b HTTP/1.1\r\nContent-Length: 5\r\n\r\nab"
+        )
+        .unwrap();
+        client.flush().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        write!(
+            client,
+            "cdeGET http://elsewhere.test/second HTTP/1.1\r\nHost: elsewhere.test\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert_eq!(
+            answer,
+            format!(
+                "{answered}POST /b HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabcde|"
+            )
+        );
+        let mut client = UnixStream::connect(&socket).unwrap();
+        write!(
+            client,
+            "GET http://127.0.0.1:{allowed}/c HTTP/1.1\r\n\r\nGET http://elsewhere.test/ HTTP/1.1\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert_eq!(
+            answer,
+            format!("{answered}GET /c HTTP/1.1\r\nConnection: close\r\n\r\n|")
+        );
+
+        // A request whose length cannot be told is not passed on at all.
+        for lengths in [
+            "Content-Length: 1\r\nContent-Length: 2\r\n",
+            "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n",
+            "Content-Length: +1\r\n",
+            "Content-Length: 1\nX: y\r\n",
+        ] {
+            let mut client = UnixStream::connect(&socket).unwrap();
+            write!(
+                client,
+                "POST http://127.0.0.1:{allowed}/d HTTP/1.1\r\n{lengths}\r\nx"
+            )
+            .unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            assert!(
+                answer.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{lengths:?}: {answer}"
+            );
+        }
+        assert_eq!(
+            one_request("PUT http://a.test/e HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n"),
+            Some((
+                "PUT /e HTTP/1.1\r\ntransfer-encoding: chunked\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+                Body::Pieces
+            ))
+        );
         for (line, expected) in [
-            ("GET http://a.test HTTP/1.1\r", "GET / HTTP/1.1\r"),
-            ("GET http://a.test:8080/ HTTP/1.1\r", "GET / HTTP/1.1\r"),
-            ("GET http://a.test?q=1 HTTP/1.0\r", "GET /?q=1 HTTP/1.0\r"),
+            ("GET http://a.test HTTP/1.1", "GET / HTTP/1.1"),
+            ("GET http://a.test:8080/ HTTP/1.1", "GET / HTTP/1.1"),
+            ("GET http://a.test?q=1 HTTP/1.0", "GET /?q=1 HTTP/1.0"),
             (
-                "POST HTTP://u@a.test/b/c?d#e HTTP/1.1\r",
-                "POST /b/c?d#e HTTP/1.1\r",
+                "POST HTTP://u@a.test/b/c?d#e HTTP/1.1",
+                "POST /b/c?d#e HTTP/1.1",
             ),
         ] {
             assert_eq!(to_the_server(line), expected);

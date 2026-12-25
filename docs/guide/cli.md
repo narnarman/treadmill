@@ -683,6 +683,28 @@ base를 고친 뒤 `treadmill resume`으로 다시 돌린다. 여기서도 엔�
 - 어떤 게이트가 어떻게 실패했는지는 `<상태 디렉터리>/runs/i000001/report.md`의 `feedback.verify` 절과 원장의 같은 이름의 스텝에 있다.
 - 이 틈을 처음부터 닫는 것은 포지 쪽 규칙이다. GitHub에서는 base 브랜치 보호의 "병합 전에 브랜치를 최신으로 요구"가 그 일을 한다. 켜 두면 여기 적힌 일은 일어나지 않는다([GitHub에서 돌리기](#github에서-돌리기)의 준비 2번).
 
+## 푸시되지 않는 변경
+
+엔진은 커밋을 원격에 보내기 전에 그 변경을 훑어본다. 걸리면 아무것도 푸시하지 않고 이터레이션은 실패로 끝난다([계획서 08](../plan/08-security.md) 6절).
+
+| 실패 이유 | 걸린 것 |
+|---|---|
+| `secret_found` | 토큰 형식, 개인 키의 머리말, 엔진이 맡은 값 |
+| `file_refused` | 기계가 바로 돌리는 프로그램(ELF, Mach-O, PE), 텍스트가 아니면서 `merge.max_binary_bytes`(기본 1MiB)보다 큰 파일, 레포 밖을 가리키는 심볼릭 링크 |
+
+```
+$ treadmill history
+…  build failed, file_refused: a kind of file that is not pushed: target/app (executable-binary); nothing was pushed
+```
+
+- **빌드 산출물이 걸리면 `.gitignore`를 본다.** 엔진은 워크트리에 생긴 것 가운데 git이 무시하지 않는 것을 모두 커밋에 넣는다. 빌드가 만든 프로그램이 무시 목록에 없으면 여기서 걸린다.
+- **실행 비트가 선 스크립트는 걸리지 않는다.** 보는 것은 파일의 내용이다.
+- **레포에 원래 있던 것은 세지 않는다.** 이미 들어 있는 바이너리를 고치는 변경은 지나간다. 새로 넣는 것만 걸린다.
+- **큰 이미지나 데이터를 넣어야 하는 레포**는 `[merge] max_binary_bytes`를 올린다. 프로그램과 밖을 가리키는 링크는 끌 수 없다. 그런 파일은 사람이 직접 커밋한다.
+- `file_refused`로 끝난 이터레이션의 브랜치는 로컬(엔진 레포)에 남는다. `secret_found`의 브랜치는 지운다.
+
+포지로 나가는 글(변경의 제목과 설명, 코멘트, 닫는 이유, 병합 메시지)도 같은 검사를 거친다. 자격 증명 모양의 글이 든 줄은 `[removed: this line held something shaped like a credential]`로 바뀌어 올라간다.
+
 ## 교훈 파일
 
 에이전트는 호출마다 처음부터 시작한다. 이 레포에서 배운 것(빌드 요령, 통하지 않는 방법, 건드리지 말 것)은 `.treadmill/LEARNINGS.md`에 쌓인다.

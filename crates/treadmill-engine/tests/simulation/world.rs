@@ -739,12 +739,16 @@ fn compare(from: &Files, to: &Files) -> Vec<Changed> {
                 change: PathChange::Deleted,
                 lines: Some((0, lines(old))),
                 nested_repository: false,
+                symlink: false,
+                was_symlink: false,
             }),
             Some(new) if new != old => changed.push(Changed {
                 path: path.to_string(),
                 change: PathChange::Modified,
                 lines: Some((lines(new), lines(old))),
                 nested_repository: false,
+                symlink: false,
+                was_symlink: false,
             }),
             Some(_) => {}
         }
@@ -756,6 +760,8 @@ fn compare(from: &Files, to: &Files) -> Vec<Changed> {
                 change: PathChange::Added,
                 lines: Some((lines(new), 0)),
                 nested_repository: false,
+                symlink: false,
+                was_symlink: false,
             });
         }
     }

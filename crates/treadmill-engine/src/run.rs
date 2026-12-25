@@ -29,7 +29,7 @@ use treadmill_core::{
     PhaseOutcome, SandboxConfig, StepState, Timestamp, Usage, WAIT_ERROR, WAIT_RATE_LIMIT,
 };
 use treadmill_failpoint::failpoint;
-use treadmill_forge::{Forge, ForgeError};
+use treadmill_forge::ForgeError;
 use treadmill_git::Oid;
 use treadmill_proc::Sandbox;
 
@@ -37,6 +37,7 @@ use crate::error::EngineError;
 use crate::experiments::{ExperimentReport, ExperimentRun};
 use crate::gates::{GateError, GateReport, GateRun};
 use crate::names;
+use crate::outgoing::Masked;
 use crate::ports::{PortError, RecordError};
 use crate::prompts::Prompts;
 use crate::steering::Steering;
@@ -232,12 +233,17 @@ pub(crate) struct MirrorProgress {
 
 impl<'a> Run<'a> {
     /// The forge the configuration of this iteration asks for.
-    pub(crate) fn forge(&self) -> Result<&'a dyn Forge, Flow> {
-        let config = &self.loaded()?.config.forge;
-        self.world
+    ///
+    /// What the engine writes there goes through [`Masked`] and has no
+    /// credential in it that the engine can tell.
+    pub(crate) fn forge(&self) -> Result<Masked<'a>, Flow> {
+        let loaded = self.loaded()?;
+        let forge = self
+            .world
             .forges
-            .select(config)
-            .map_err(|error| Flow::Fatal(EngineError::Port(error)))
+            .select(&loaded.config.forge)
+            .map_err(|error| Flow::Fatal(EngineError::Port(error)))?;
+        Ok(Masked::new(forge, &loaded.secrets))
     }
 }
 

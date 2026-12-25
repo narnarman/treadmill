@@ -319,6 +319,59 @@ pub fn scrub_secrets(value: &mut Value, known: &[&[u8]]) -> usize {
     }
 }
 
+/// What a line of a text that goes to the forge is replaced with when it
+/// held a credential.
+pub const MASKED_LINE: &str = "[removed: this line held something shaped like a credential]";
+
+/// What the end of such a text is replaced with, from the line on where a
+/// credential of several lines begins.
+pub const MASKED_REST: &str =
+    "[removed: from here on this text held something shaped like a credential]";
+
+/// A text as it may be sent to a forge: every line in which
+/// [`scan_secrets`] finds something is replaced with [`MASKED_LINE`], and
+/// from a private key on, which has lines of its own, all that follows is
+/// replaced with [`MASKED_REST`]. `None` when nothing was found, and the
+/// text can go as it is.
+///
+/// A description or a comment is long and written for people; the engine
+/// replaces whole texts in its journal ([`scrub_secrets`]) and lines
+/// here. A line is as much as a finding stands for: none of the shapes
+/// goes across the end of a line, and a value the engine was trusted with
+/// that does is treated like a private key.
+#[must_use]
+pub fn mask_secrets(text: &str, known: &[&[u8]]) -> Option<String> {
+    let across_lines = known
+        .iter()
+        .any(|value| value.len() >= MIN_KNOWN_SECRET_LEN && value.contains(&b'\n'));
+    let mut masked: Option<String> = None;
+    loop {
+        let current = masked.as_deref().unwrap_or(text);
+        let findings = scan_secrets(current.as_bytes(), known);
+        if findings.is_empty() {
+            return masked;
+        }
+        let mut lines: Vec<&str> = current.split('\n').collect();
+        for finding in &findings {
+            let at = usize::try_from(finding.line.saturating_sub(1)).unwrap_or(usize::MAX);
+            if at >= lines.len() {
+                continue;
+            }
+            let to_the_end = finding.rule == "private-key"
+                || (finding.rule == KNOWN_SECRET_RULE && across_lines);
+            if to_the_end {
+                lines.truncate(at);
+                lines.push(MASKED_REST);
+                break;
+            }
+            lines[at] = MASKED_LINE;
+        }
+        // The scan lists so many findings and no more: what is left is
+        // found the next time round.
+        masked = Some(lines.join("\n"));
+    }
+}
+
 /// Whether the address of a remote carries a credential of its own: a user
 /// name in an `http` or `https` address, where a token is given that way
 /// as often as a name, or a password in any address with a scheme.
@@ -533,6 +586,71 @@ mod tests {
         // What it is replaced with is not itself a finding.
         assert_eq!(scrub_secrets(&mut value, &[known.as_bytes()]), 0);
         assert!(!value.to_string().contains(&secret));
+    }
+
+    #[test]
+    fn a_text_for_the_forge_loses_the_lines_with_a_credential_and_keeps_the_rest() {
+        let github = token("ghp_", 'a', 36);
+        let entrusted = "an-entrusted-value-of-some-length";
+        let known: [&[u8]; 1] = [entrusted.as_bytes()];
+
+        // Nothing to mask: the text goes as it is.
+        assert_eq!(
+            mask_secrets("## Report\n\nAll gates passed.\n", &known),
+            None
+        );
+        assert_eq!(mask_secrets("", &known), None);
+
+        // A line with a credential goes, whichever kind it is, and the
+        // lines around it stay as they were, the ends of lines included.
+        let text = format!(
+            "## Gates\r\n\n- build: error: bad token {github}\n- test: ok\n\
+             - deploy: denied for {entrusted}!\n"
+        );
+        assert_eq!(
+            mask_secrets(&text, &known).unwrap(),
+            format!("## Gates\r\n\n{MASKED_LINE}\n- test: ok\n{MASKED_LINE}\n")
+        );
+        // A text of one line, such as a title.
+        assert_eq!(
+            mask_secrets(&format!("Use {github}"), &[]).as_deref(),
+            Some(MASKED_LINE)
+        );
+
+        // A private key has lines of its own: all that follows goes.
+        let key = format!(
+            "before\n{} PRIVATE KEY-----\nMIIEvQIBADANBg\nkqhkiG9w0BAQEF\n-----END\nafter\n",
+            ["-----BEGIN", " RSA"].concat()
+        );
+        let masked = mask_secrets(&key, &[]).unwrap();
+        assert_eq!(masked, format!("before\n{MASKED_REST}"));
+        // So does a value the engine was trusted with when it has lines.
+        let two_lines = "first-half-of-a-value\nsecond-half-of-it";
+        let known_lines: [&[u8]; 1] = [two_lines.as_bytes()];
+        assert_eq!(
+            mask_secrets(&format!("a\nb {two_lines} c\nd\n"), &known_lines).unwrap(),
+            format!("a\n{MASKED_REST}")
+        );
+
+        // More lines with a credential than one scan lists.
+        let many: String = (0..MAX_FINDINGS * 2 + 3)
+            .map(|line| format!("{line}: {}\n", token("ghp_", 'b', 36)))
+            .collect();
+        let masked = mask_secrets(&format!("top\n{many}bottom\n"), &[]).unwrap();
+        assert_eq!(masked.lines().count(), MAX_FINDINGS * 2 + 5);
+        assert_eq!(
+            masked.lines().filter(|line| *line == MASKED_LINE).count(),
+            MAX_FINDINGS * 2 + 3
+        );
+        assert!(masked.starts_with("top\n") && masked.ends_with("\nbottom\n"));
+
+        // What is put in place of a line is no finding itself, and what
+        // comes out has none.
+        for text in [text, key, many] {
+            let masked = mask_secrets(&text, &known).unwrap();
+            assert!(scan_secrets(masked.as_bytes(), &known).is_empty());
+            assert_eq!(mask_secrets(&masked, &known), None);
+        }
     }
 
     #[test]

@@ -79,6 +79,7 @@
 | `merge.mode` | `auto` 또는 `review` | `"review"` | `review`는 변경을 준비해 두고 사람을 기다린다. `auto`는 게이트와 정책을 통과한 변경을 병합한다. 필수 게이트가 하나도 없으면 `auto`는 오류다. `dry-run`은 아직 받지 않는다 |
 | `merge.max_changed_lines` | 정수 | `800` | base와 견주어 더하고 뺀 줄의 합이 이를 넘으면 사람에게 넘긴다. 계획과 보고서도 센다. 줄을 셀 수 없는 바이너리는 파일 수로만 잡힌다 |
 | `merge.max_changed_files` | 정수 | `40` | 바뀐 파일 수가 이를 넘으면 사람에게 넘긴다 |
+| `merge.max_binary_bytes` | 정수 | `1048576` | 텍스트가 아닌 파일 하나의 최대 바이트 수. 이를 넘는 파일이 든 변경은 푸시하지 않고 이터레이션이 `file_refused`로 실패한다([08](08-security.md) 6.3절). `0`이면 텍스트가 아닌 파일은 크기와 상관없이 막는다. base에 이미 그렇게 있던 파일은 세지 않는다 |
 | `merge.test_removal_limit` | 정수 | `0` | 지운 테스트 파일(경로로 판단) 수가 이를 넘으면 사람에게 넘긴다. `0`이면 하나만 지워도 넘긴다 |
 | `merge.protected_paths` | 문자열 목록 | `[]` | 기본 보호 경로([05](05-git-forge-merge.md) 5.3절)에 **더할** 패턴. 기본 목록에서 빼는 방법은 없다. 100개 이하 |
 | `merge.dependencies` | `allow`, `review`, `deny` | `"review"` | 의존성 파일(매니페스트, 잠금 파일, 패키지 저장소 설정, `vendor/` 같은 디렉터리)을 건드린 변경을 어떻게 할지. `review`는 사람에게 넘기고, `deny`는 닫고, `allow`는 다른 변경과 똑같이 판정한다. `deny`는 `review` 모드에서도 닫는다([05](05-git-forge-merge.md) 5.2절) |
@@ -241,6 +242,7 @@ ci_timeout = "1h"                    # M3 1부
 max_open_changes = 1
 max_changed_lines = 800
 max_changed_files = 40
+max_binary_bytes = 1048576           # M6 5부. 텍스트가 아닌 파일 하나의 최대 크기
 dependencies = "review"              # M3 3부. allow | review | deny
 dependency_paths = []                # M3 3부. 기본 의존성 파일 목록에 더할 것
 auto_revert = true                   # M3 2부. 깨진 병합의 되돌리기를 엔진이 병합할지

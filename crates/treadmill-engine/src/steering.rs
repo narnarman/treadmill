@@ -58,7 +58,7 @@
 //! when they are over.
 
 use treadmill_core::{Event, Timestamp, WAIT_RATE_LIMIT, WAIT_STOP, waits_for_a_person};
-use treadmill_forge::{ControlPlace, ControlSignals};
+use treadmill_forge::{ControlPlace, ControlSignals, Forge as _};
 
 use crate::error::EngineError;
 use crate::names;

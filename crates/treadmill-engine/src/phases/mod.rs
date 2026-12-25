@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use treadmill_agent::Rendered;
 use treadmill_core::{
-    Check, FailureKind, Lessons, MAX_FINDINGS, MAX_LEARNINGS_MAX_BYTES, Measured, PathChange,
-    Phase, Plan, judge_metric, measurement_fingerprint, scan_secrets, show_number, summarize,
+    Check, FailureKind, FileSeen, Lessons, MAX_FINDINGS, MAX_LEARNINGS_MAX_BYTES, Measured,
+    PathChange, Phase, Plan, judge_metric, measurement_fingerprint, refused_file, scan_secrets,
+    show_number, summarize,
 };
 use treadmill_git::Oid;
 
@@ -209,18 +210,26 @@ impl Run<'_> {
         }
     }
 
-    /// Looks for credentials in what `commit` adds to `base`. This is the
-    /// action of a scan step; the result lists what was found, without the
-    /// text that was found.
+    /// Looks for credentials, and for kinds of file that are not pushed, in
+    /// what `commit` adds to `base`. This is the action of a scan step; the
+    /// result lists what was found, without the text that was found.
     ///
     /// A file is looked at as a whole, and a finding counts when the file
     /// has more of that kind than it had in `base`: what was in the
-    /// repository before is not this change's doing.
+    /// repository before is not this change's doing. In the same way a
+    /// file of a kind that is not pushed counts when it was not of that
+    /// kind in `base`.
     pub(crate) fn scan(&self, base: &Oid, commit: &Oid) -> Result<Value, Flow> {
         let workspace = self.world.workspace;
         let known: Vec<&[u8]> = self.loaded()?.secrets.iter().map(Vec::as_slice).collect();
-        let cut = |content: &mut Vec<u8>| content.truncate(MAX_SCAN_BYTES);
+        let max_binary_bytes = self.loaded()?.config.merge.max_binary_bytes;
+        let cut = |content: &mut Vec<u8>| -> u64 {
+            let size = content.len() as u64;
+            content.truncate(MAX_SCAN_BYTES);
+            size
+        };
         let mut findings = Vec::new();
+        let mut files = Vec::new();
         'files: for changed in workspace.diff(base, commit)? {
             if changed.change == PathChange::Deleted || changed.nested_repository {
                 continue;
@@ -228,19 +237,48 @@ impl Run<'_> {
             let Some(mut content) = workspace.file_at(commit, &changed.path)? else {
                 continue;
             };
-            cut(&mut content);
+            let size = cut(&mut content);
             let found = scan_secrets(&content, &known);
-            if found.is_empty() {
+            let refused = refused_file(
+                &FileSeen {
+                    path: &changed.path,
+                    content: &content,
+                    size,
+                    symlink: changed.symlink,
+                },
+                max_binary_bytes,
+            );
+            if found.is_empty() && refused.is_none() {
                 continue;
             }
-            let mut before = match changed.change {
+            let old = match changed.change {
                 PathChange::Modified => {
                     let mut old = workspace.file_at(base, &changed.path)?.unwrap_or_default();
-                    cut(&mut old);
-                    scan_secrets(&old, &known)
+                    let size = cut(&mut old);
+                    Some((old, size))
                 }
-                _ => Vec::new(),
+                _ => None,
             };
+            if let Some(rule) = refused {
+                let was = old.as_ref().and_then(|(old, size)| {
+                    refused_file(
+                        &FileSeen {
+                            path: &changed.path,
+                            content: old,
+                            size: *size,
+                            symlink: changed.was_symlink,
+                        },
+                        max_binary_bytes,
+                    )
+                });
+                if was != Some(rule) && files.len() < MAX_FINDINGS {
+                    files.push(json!({"path": clip(&changed.path, 200), "rule": rule}));
+                }
+            }
+            let mut before = old
+                .as_ref()
+                .map(|(old, _)| scan_secrets(old, &known))
+                .unwrap_or_default();
             for finding in found {
                 // One finding of the same rule in the old file pays for one
                 // in the new file.
@@ -258,7 +296,7 @@ impl Run<'_> {
                 }
             }
         }
-        Ok(json!({"commit": commit.as_str(), "findings": findings}))
+        Ok(json!({"commit": commit.as_str(), "findings": findings, "files": files}))
     }
 
     /// The measurement of `commit` on record, when it was taken the way
@@ -520,6 +558,36 @@ pub(crate) fn findings_text(scan: &Value) -> Option<String> {
         listed.join(", "),
         if more > 0 {
             format!(" and {more} more places")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+/// The files a scan step found that are of a kind that is not pushed, as a
+/// sentence. `None` when it found none.
+pub(crate) fn refused_text(scan: &Value) -> Option<String> {
+    let files = scan.get("files")?.as_array()?;
+    if files.is_empty() {
+        return None;
+    }
+    let listed: Vec<String> = files
+        .iter()
+        .take(5)
+        .map(|file| {
+            format!(
+                "{} ({})",
+                file["path"].as_str().unwrap_or("?"),
+                file["rule"].as_str().unwrap_or("?"),
+            )
+        })
+        .collect();
+    let more = files.len().saturating_sub(listed.len());
+    Some(format!(
+        "a kind of file that is not pushed: {}{}",
+        listed.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
         } else {
             String::new()
         }

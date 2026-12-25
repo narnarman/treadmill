@@ -186,6 +186,11 @@ pub struct Changed {
     pub lines: Option<(u64, u64)>,
     /// True when the path is another repository recorded as a pointer.
     pub nested_repository: bool,
+    /// True when the path is a symbolic link now. Its content is then the
+    /// link's target.
+    pub symlink: bool,
+    /// True when the path was a symbolic link before.
+    pub was_symlink: bool,
 }
 
 impl Changed {
