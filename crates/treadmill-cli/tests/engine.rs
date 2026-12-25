@@ -1336,7 +1336,10 @@ fn work_of_a_call_that_was_cut_off_is_merged_and_said_to_be_that() {
     );
     let report = bench.run_file(1, "report.md");
     assert!(
-        report.contains("The builder's last call did not run to its end (timed_out)."),
+        report.contains(
+            "- build: passed (attempt 1)\n  The builder's last call did not run to its end \
+             (timed_out)."
+        ),
         "{report}"
     );
 }
