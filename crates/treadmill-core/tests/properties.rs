@@ -198,12 +198,27 @@ fn check_actions(
             _ => None,
         })
         .collect();
-    // An iteration that waits for itself is left alone.
+    // An iteration that waits for itself is left alone, and so is one that
+    // would plan on or merge into a base branch known to be broken.
+    let needs_the_base = |phase: Phase| matches!(phase, Phase::Plan | Phase::Feedback);
+    let sound = state.base_is_sound();
+    prop_assert!(sound || !start, "{:?}", actions);
+    for action in of_iterations {
+        if let Action::StartPhase { phase, .. } | Action::ResumePhase { phase, .. } = action {
+            prop_assert!(sound || !needs_the_base(*phase), "{:?}", actions);
+        }
+    }
     let open: Vec<u64> = state
         .open
-        .keys()
-        .copied()
-        .filter(|iter| !state.waits.contains_key(iter))
+        .values()
+        .filter(|open| !state.waits.contains_key(&open.iter))
+        .filter(|open| {
+            let next = Phase::ALL
+                .into_iter()
+                .find(|phase| !open.phase(*phase).is_settled());
+            sound || numbers.contains(&open.iter) || !next.is_some_and(needs_the_base)
+        })
+        .map(|open| open.iter)
         .collect();
     prop_assert_eq!(&numbers, &open, "{:?}", actions);
     prop_assert_eq!(numbers.len(), of_iterations.len(), "{:?}", actions);
@@ -280,7 +295,9 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
             } => now = *deadline,
             Action::Wait { until: None, .. } => {
                 // The external condition is met.
-                let (iter, wait) = state.nearest_wait().unwrap();
+                let (iter, wait) = state
+                    .nearest_wait()
+                    .expect("a campaign that waits has a wait");
                 prop_assert_eq!(wait.until, None);
                 record(&mut state, now, Event::WaitCleared { iter })?;
             }

@@ -34,7 +34,7 @@
 //!
 //! With `loop.lanes` above one, every phase runs in a thread of its own, and
 //! the tick itself only gives out the work: it asks
-//! [`decide_all`](treadmill_core::decide_all) what each open iteration
+//! [`decide_all`] what each open iteration
 //! needs, starts what can be started, and waits for the lanes to come back.
 //! How the lanes share the ledger and the repository is in `floor.rs`. A
 //! wait is then the affair of the iteration that waits: the tick ends only
