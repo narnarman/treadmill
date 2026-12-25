@@ -14,7 +14,7 @@
 
 use serde_json::json;
 use treadmill_core::{FailureKind, Phase, PhaseOutcome};
-use treadmill_forge::ChangeId;
+use treadmill_forge::{ChangeId, Forge as _};
 
 use super::{Judging, judgement_text, metric_problems, unmet_criteria};
 use crate::names;

@@ -1401,6 +1401,7 @@ mod tests {
             FailureKind::InvalidOutput,
             FailureKind::PolicyRejected,
             FailureKind::SecretFound,
+            FailureKind::FileRefused,
         ] {
             let mut state = created();
             apply_all(

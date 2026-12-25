@@ -50,6 +50,7 @@ use treadmill_proc::Cancel;
 
 use crate::error::EngineError;
 use crate::names::{self, CONFIG_FILE};
+use crate::outgoing::Masked;
 use crate::ports::{
     Forges, Host, JournalMirror, Ledger, MirrorState, Runner, StopRequest, Workspace,
 };
@@ -715,11 +716,12 @@ impl Run<'_> {
 impl<'a> Run<'a> {
     /// The forge of the configuration that is loaded, for what the tick
     /// does between two phases.
-    pub(crate) fn forge_between(&self) -> Result<&'a dyn Forge, EngineError> {
+    pub(crate) fn forge_between(&self) -> Result<Masked<'a>, EngineError> {
         let loaded = self.loaded.as_ref().ok_or_else(|| {
             EngineError::Config("the configuration was not loaded before the forge".to_owned())
         })?;
-        Ok(self.world.forges.select(&loaded.config.forge)?)
+        let forge = self.world.forges.select(&loaded.config.forge)?;
+        Ok(Masked::new(forge, &loaded.secrets))
     }
 }
 

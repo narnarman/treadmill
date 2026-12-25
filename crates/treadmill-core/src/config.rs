@@ -746,6 +746,7 @@ struct RawMerge {
     mode: Option<String>,
     max_changed_lines: Option<i64>,
     max_changed_files: Option<i64>,
+    max_binary_bytes: Option<i64>,
     protected_paths: Option<Vec<String>>,
     test_removal_limit: Option<i64>,
     require_ci: Option<bool>,
@@ -2131,6 +2132,11 @@ impl RawMerge {
             self.max_changed_files,
             defaults.max_changed_files,
         );
+        let max_binary_bytes = count(
+            "merge.max_binary_bytes",
+            self.max_binary_bytes,
+            defaults.max_binary_bytes,
+        );
         let test_removal_limit = count(
             "merge.test_removal_limit",
             self.test_removal_limit,
@@ -2198,6 +2204,7 @@ impl RawMerge {
             mode,
             max_changed_lines,
             max_changed_files,
+            max_binary_bytes,
             protected_paths,
             test_removal_limit,
             require_ci,
@@ -3842,7 +3849,7 @@ mod tests {
             "{MINIMAL}[loop]\nmax_agent_attempts = 2\n\
              [[gate]]\nname = \"test\"\nrun = \"true\"\n\
              [merge]\nmode = \"auto\"\nmax_changed_lines = 0\nmax_changed_files = 7\n\
-             test_removal_limit = 2\nauto_revert = false\n\
+             max_binary_bytes = 4096\ntest_removal_limit = 2\nauto_revert = false\n\
              dependencies = \"deny\"\ndependency_paths = [\"deps/**\", \"deps/**\"]\n\
              protected_paths = [\"db/migrations/**\", \"*.lock\", \"*.lock\"]\n"
         ));
@@ -3853,6 +3860,7 @@ mod tests {
                 mode: MergeMode::Auto,
                 max_changed_lines: 0,
                 max_changed_files: 7,
+                max_binary_bytes: 4096,
                 protected_paths: vec!["db/migrations/**".into(), "*.lock".into()],
                 test_removal_limit: 2,
                 require_ci: false,
@@ -3865,6 +3873,9 @@ mod tests {
         // A merge that broke the base branch is undone unless the file
         // says otherwise.
         assert!(parse(MINIMAL).merge.auto_revert);
+        // A file that is not text may weigh a mebibyte unless the file
+        // says otherwise.
+        assert_eq!(parse(MINIMAL).merge.max_binary_bytes, 1024 * 1024);
     }
 
     #[test]
@@ -3893,6 +3904,11 @@ mod tests {
         assert_problem(
             "[merge]\nmax_changed_lines = -1\n",
             "merge.max_changed_lines",
+            "whole number",
+        );
+        assert_problem(
+            "[merge]\nmax_binary_bytes = -1\n",
+            "merge.max_binary_bytes",
             "whole number",
         );
         assert_problem(

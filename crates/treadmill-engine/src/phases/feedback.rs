@@ -113,13 +113,14 @@ use treadmill_core::{
     set_status,
 };
 use treadmill_forge::{
-    ChangeId, ChangeSpec, ChangeState, CheckState, ForgeError, MergeRequest, MergeResult,
+    ChangeId, ChangeSpec, ChangeState, CheckState, Forge as _, ForgeError, MergeRequest,
+    MergeResult,
 };
 use treadmill_git::Oid;
 
 use super::{
     Accepted, Judging, MAX_DOC_BYTES, findings_text, judgement_text, let_through, metric_problems,
-    unmet_criteria,
+    refused_text, unmet_criteria,
 };
 use crate::names::{self, BACKLOG_DIR};
 use crate::ports::TakeIn;
@@ -529,7 +530,7 @@ impl Run<'_> {
             json!({"commit": head.as_str()}),
             |run| run.scan(&base, &head),
         )?;
-        if let Some(found) = findings_text(&scan) {
+        if let Some(found) = findings_text(&scan).or_else(|| refused_text(&scan)) {
             return self.close(iter, &id, &format!("{found}; the commit was not pushed"));
         }
         self.step(

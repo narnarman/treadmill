@@ -289,6 +289,8 @@ impl Workspace for GitWorkspace {
                 lines: file.lines,
                 nested_repository: file.before == EntryKind::Gitlink
                     || file.after == EntryKind::Gitlink,
+                symlink: file.after == EntryKind::Symlink,
+                was_symlink: file.before == EntryKind::Symlink,
                 path: file.path,
             })
             .collect())

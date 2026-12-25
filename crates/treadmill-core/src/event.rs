@@ -344,6 +344,10 @@ pub enum FailureKind {
     /// The change holds something shaped like a credential. It was not
     /// pushed.
     SecretFound,
+    /// The change holds a kind of file that is not pushed: a program in a
+    /// form a machine runs, a large file that is not text, or a symbolic
+    /// link that points out of the repository. It was not pushed.
+    FileRefused,
     /// An unexpected error inside the engine.
     Internal,
 }

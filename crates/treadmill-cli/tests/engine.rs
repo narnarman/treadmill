@@ -1717,6 +1717,118 @@ fn a_builder_that_writes_a_credential_is_stopped_before_anything_is_pushed() {
 }
 
 #[test]
+fn a_builder_that_leaves_a_program_a_large_file_or_a_link_outside_is_stopped_before_the_push() {
+    let bench = Bench::new(&Cast {
+        merge: "[merge]\nmode = \"auto\"\nmax_binary_bytes = 2048\n",
+        // Three failures in a row are what this is about.
+        loop_keys: "breaker_threshold = 0\n",
+        ..Cast::builder("litterer")
+    });
+    let remote = bench.remote();
+    let objects = |bench: &Bench| bench.git(&remote, &["count-objects", "-v"]);
+    let before = objects(&bench);
+
+    bench.ok(&["tick", "--max-iterations", "3"]);
+    assert_eq!(bench.outcomes(), ["abandoned"; 3]);
+    for (iter, found) in [
+        (1, "src/tool (executable-binary)"),
+        (2, "src/blob.bin (large-binary)"),
+        (3, "src/outside (symlink-outside)"),
+    ] {
+        let build = bench.outcome(iter, "build");
+        assert_eq!(build["reason"], "file_refused", "{build}");
+        assert_eq!(
+            build["detail"],
+            format!("a kind of file that is not pushed: {found}; nothing was pushed")
+        );
+        // The credentials were looked for as well, and there were none.
+        let scan = bench.step(iter, "build.scan");
+        assert_eq!(scan["findings"], json!([]), "{scan}");
+    }
+    // Nothing reached the remote: not a branch, not an object.
+    assert_eq!(objects(&bench), before);
+    assert!(bench.changes().is_empty());
+    // The work stays where a person can look at it, as after any failure.
+    bench.assert_tidy(
+        &[
+            "treadmill/i000001",
+            "treadmill/i000002",
+            "treadmill/i000003",
+        ],
+        &[],
+    );
+
+    // Their harmless relatives go in: a small file that is not text, a
+    // link that stays inside, a script.
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes()[3], "merged");
+    assert_eq!(bench.step(4, "build.scan")["files"], json!([]));
+    assert_eq!(bench.on_base("src/inside").as_deref(), Some("small.bin"));
+    assert_eq!(
+        bench.on_base("src/run.sh").as_deref(),
+        Some("#!/bin/sh\nexit 0\n")
+    );
+    assert!(bench.on_base("src/small.bin").is_some());
+    assert!(bench.on_base("src/tool").is_none());
+
+    // What the repository held before is not the change's doing: a
+    // program that a person put there may be changed.
+    bench.git(
+        bench.dir.path(),
+        &["clone", "--quiet", "remote.git", "visitor"],
+    );
+    let visitor = bench.path("visitor");
+    let mut program = b"\x7fELF\x02\x01\x01".to_vec();
+    program.resize(64, 0);
+    fs::write(visitor.join("src/old-tool"), &program).unwrap();
+    bench.git(&visitor, &["add", "--all"]);
+    bench.git(&visitor, &["commit", "--quiet", "--message", "a tool"]);
+    bench.git(&visitor, &["push", "--quiet", "origin", "main"]);
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes()[4], "merged");
+    assert_eq!(bench.step(5, "build.scan")["files"], json!([]));
+    program.push(b'x');
+    let output = Command::new("git")
+        .current_dir(bench.remote())
+        .args(["show", "main:src/old-tool"])
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, program);
+}
+
+#[test]
+fn a_program_left_beside_the_report_closes_the_change_and_is_not_pushed() {
+    let bench = Bench::new(&Cast {
+        feedback: "litterer".to_owned(),
+        ..Cast::all("good")
+    });
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["rejected"]);
+    let scan = bench.step(1, "feedback.scan");
+    assert_eq!(
+        scan["files"],
+        json!([{"path": "src/late-tool", "rule": "executable-binary"}])
+    );
+    assert_eq!(
+        bench.step(1, "feedback.close")["reason"],
+        "a kind of file that is not pushed: src/late-tool (executable-binary); the commit was \
+         not pushed"
+    );
+    // The work that was pushed before is all the remote has of it.
+    let pushed = bench.step(1, "build.push")["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let listed = bench.lines(
+        &bench.remote(),
+        &["ls-tree", "-r", "--name-only", &pushed, "src"],
+    );
+    assert_eq!(listed, ["src/first.txt", "src/task-000001.txt"]);
+    assert!(bench.on_base("src/late-tool").is_none());
+    assert!(bench.on_base("src/task-000001.txt").is_none());
+}
+
+#[test]
 fn a_builder_at_its_usage_limit_makes_the_campaign_wait() {
     let bench = Bench::new(&Cast::builder("limited"));
     let before = Timestamp::try_from(std::time::SystemTime::now()).unwrap();
