@@ -50,7 +50,7 @@ RPM은 두 경로로 낸다. 릴리즈 페이지의 파일과 COPR 저장소(`dn
 
 상태는 `/var/lib/treadmill/<캠페인>/`에 둔다(systemd `StateDirectory=`).
 
-유닛 파일 열 개는 레포의 `packaging/systemd/system/`과 `packaging/systemd/user/`에 있다(M4 1부와 2부). RPM이 나오기 전에는 손으로 복사해 쓴다([CLI 안내](../guide/cli.md#타이머로-굴리기)). `treadmill` 사용자와 `/etc/treadmill/`, `/var/lib/treadmill/`을 만드는 파일은 `packaging/sysusers/`와 `packaging/tmpfiles/`에 있다(M8 1부).
+유닛 파일 열 개는 레포의 `packaging/systemd/system/`과 `packaging/systemd/user/`에 있다(M4 1부와 2부). RPM과 DEB는 `packaging/packages.sh`가 묶음에서 만들고(M8 2부), 패키지 없이 쓰려면 손으로 복사한다([CLI 안내](../guide/cli.md#타이머로-굴리기)). `treadmill` 사용자와 `/etc/treadmill/`, `/var/lib/treadmill/`을 만드는 파일은 `packaging/sysusers/`와 `packaging/tmpfiles/`에 있다(M8 1부).
 
 ### systemd 유닛의 강화 옵션
 

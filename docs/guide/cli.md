@@ -44,6 +44,23 @@ packaging/smoke.sh <푼 묶음>/treadmill      # 가짜 에이전트로 한 바�
 
 같은 커밋과 같은 툴체인이면 어느 디렉터리에서 만들어도 같은 파일이 나온다. 아직 내려받을 수 있는 릴리즈는 없다.
 
+### RPM과 DEB
+
+`packaging/packages.sh`가 `dist/`의 묶음마다 RPM과 DEB를 하나씩 만든다(`rpmbuild`와 `dpkg-deb`가 필요하다). 바이너리가 정적이라 RPM 하나를 RHEL 8~10과 호환 배포판, Fedora에서 같이 쓴다.
+
+```
+packaging/packages.sh
+sudo dnf install ./dist/treadmill-<버전>-1.x86_64.rpm      # RHEL 계열, Fedora
+sudo apt install ./dist/treadmill_<버전>-1_amd64.deb       # Debian, Ubuntu
+```
+
+- 설치하면 사용자 `treadmill`, `/var/lib/treadmill`, `/etc/treadmill`이 생긴다. 서비스는 켜지 않는다([서버에서](#서버에서-시스템-서비스)의 캠페인 만들기부터 하면 된다).
+- 업그레이드는 돌고 있는 엔진을 다시 띄우지 않는다. 에이전트가 하던 일을 버리지 않으려는 것이다. 타이머로 돌리면 다음 틱부터 새 버전이고, 상주시켰으면 편한 때에 `systemctl restart treadmill-run@<이름>`을 한다.
+- 제거하면 유닛을 멈추고 끈다. `/var/lib/treadmill`의 캠페인은 남는다.
+- 패키지에는 아직 서명이 없다.
+
+### 손으로 설치하기
+
 묶음을 푼 디렉터리에서 손으로 설치하려면 이렇게 한다.
 
 ```
@@ -1295,7 +1312,7 @@ loginctl enable-linger "$USER"     # 로그아웃해도 계속 돌게
 
 ### 서버에서 (시스템 서비스)
 
-전용 사용자 `treadmill`로 돌린다. 상태는 `/var/lib/treadmill/<이름>`이다(systemd의 `StateDirectory=`). RPM이 나오기 전이라 파일은 손으로 복사하고, 사용자와 디렉터리는 systemd가 그 파일을 보고 만든다.
+전용 사용자 `treadmill`로 돌린다. 상태는 `/var/lib/treadmill/<이름>`이다(systemd의 `StateDirectory=`). [RPM이나 DEB](#rpm과-deb)로 설치했다면 아래의 처음 네 줄은 이미 돼 있다. 손으로 할 때는 파일을 복사하고, 사용자와 디렉터리는 systemd가 그 파일을 보고 만든다.
 
 ```
 cp packaging/sysusers/treadmill.conf /etc/sysusers.d/ && systemd-sysusers treadmill.conf

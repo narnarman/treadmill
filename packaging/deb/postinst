@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    # Without systemd (in a container, say) there is no service to prepare for.
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers treadmill.conf || :
+        systemd-tmpfiles --create treadmill.conf || :
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || :
+    fi
+fi
