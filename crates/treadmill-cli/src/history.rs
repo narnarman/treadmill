@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::Serialize;
 use treadmill_core::{
     Disposition, Event, FailureKind, HaltReason, IterationOutcome, Phase, PhaseOutcome, Timestamp,
-    Usage, parse_duration,
+    Usage, WAIT_REVERT, WAIT_REVIEW, parse_duration,
 };
 
 use crate::campaign::{Layout, read_anchor, replay_into};
@@ -171,6 +171,11 @@ impl Chronicle {
             .find(|run| run.phase == phase && run.finished_at.is_none())
     }
 
+    /// The iteration that was started last.
+    fn last_iter(&self) -> Option<u64> {
+        self.rows.last().map(|row| row.iter)
+    }
+
     /// The wait of the iteration `iter`, or of the campaign, that has not
     /// ended.
     fn open_wait(&mut self, iter: Option<u64>) -> Option<&mut Wait> {
@@ -319,14 +324,23 @@ impl Chronicle {
                 }
             }
             Event::WaitSet { reason, iter, .. } => {
+                // Engines that worked on one thing at a time did not say
+                // whose wait for a person it was. The state takes it for
+                // the last iteration's, and so the record that ends it may
+                // have a number.
+                let iter = iter.or_else(|| {
+                    (reason == WAIT_REVIEW || reason == WAIT_REVERT)
+                        .then(|| self.last_iter())
+                        .flatten()
+                });
                 // A wait that is set again for the same thing goes on.
-                let open = self.open_wait(*iter);
+                let open = self.open_wait(iter);
                 if open.as_ref().is_none_or(|wait| wait.reason != *reason) {
                     if let Some(wait) = open {
                         wait.ended_at = Some(at);
                     }
                     self.waits.push(Wait {
-                        iter: *iter,
+                        iter,
                         reason: reason.clone(),
                         since: at,
                         ended_at: None,
@@ -334,7 +348,11 @@ impl Chronicle {
                 }
             }
             Event::WaitCleared { iter } => {
-                if let Some(wait) = self.open_wait(*iter) {
+                let iter = match iter {
+                    None if self.open_wait(None).is_none() => self.last_iter(),
+                    iter => *iter,
+                };
+                if let Some(wait) = self.open_wait(iter) {
                     wait.ended_at = Some(at);
                 }
             }
@@ -1204,6 +1222,28 @@ mod tests {
             },
         );
         told
+    }
+
+    #[test]
+    fn a_wait_for_a_person_without_a_number_ends_with_and_without_one() {
+        // An engine that knew one lane wrote its beginning. Its end is that
+        // engine's or, after an upgrade, that of one that says whose it is.
+        for cleared in [None, Some(3)] {
+            let mut told = Chronicle::default();
+            told.take(at(0), &Event::IterationStarted { iter: 3 });
+            told.take(
+                at(5),
+                &Event::WaitSet {
+                    until: None,
+                    reason: WAIT_REVIEW.to_owned(),
+                    iter: None,
+                },
+            );
+            told.take(at(9), &Event::WaitCleared { iter: cleared });
+            assert_eq!(told.waits.len(), 1);
+            assert_eq!(told.waits[0].iter, Some(3));
+            assert_eq!(told.waits[0].ended_at, Some(at(9)), "{cleared:?}");
+        }
     }
 
     #[test]
