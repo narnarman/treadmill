@@ -1298,14 +1298,22 @@ fn check_sandbox(
                 findings.add(
                     "sandbox",
                     Level::Fail,
-                    format!(
-                        "{why}. The bounds are kept by a control group that \
+                    // A group that came up and does not hold a bound says
+                    // itself what is missing.
+                    if why.contains("is not kept") {
+                        why
+                    } else {
+                        format!(
+                            "{why}. The bounds are kept by a control group that \
                              `systemd-run --user --scope` makes: that takes the service \
                              manager of this user (`systemctl --user status`; for a user \
                              that is not logged in, `loginctl enable-linger`), \
                              XDG_RUNTIME_DIR in the environment of this process, and \
-                             control groups of the second version"
-                    ),
+                             control groups of the second version. A bound on memory takes \
+                             a systemd that knows OOMPolicy= for a scope: 253, or the 252 \
+                             of RHEL 9 with its updates"
+                        )
+                    },
                 );
                 return;
             }

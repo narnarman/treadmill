@@ -5178,7 +5178,7 @@ fn scope_that_holds(cpu: &str) -> String {
     format!(
         "while [ \"$1\" != -- ]; do shift; done\nshift\n\
          if [ \"$1\" != bwrap ]; then\n\
-         printf 'memory.max 2147483648\\nmemory.swap.max 0\\npids.max 300\\ncpu.max {cpu}\\n'\n\
+         printf 'memory.max 2147483648\\nmemory.swap.max 0\\nmemory.oom.group 1\\npids.max 300\\ncpu.max {cpu}\\n'\n\
          exit 0\nfi\nexec \"$@\""
     )
 }
@@ -5245,8 +5245,8 @@ fn a_bounded_campaign_runs_every_agent_gate_and_experiment_in_a_group_with_the_b
     // among it the agents, the gate and the experiment.
     let asked = fs::read_to_string(&asked).unwrap();
     let bounds = "--user --scope --quiet --collect --property MemoryMax=2147483648 \
-                  --property MemorySwapMax=0 --property CPUQuota=150% --property TasksMax=300 \
-                  -- ";
+                  --property MemorySwapMax=0 --property OOMPolicy=kill --property CPUQuota=150% \
+                  --property TasksMax=300 -- ";
     for line in asked.lines() {
         assert!(line.starts_with(bounds), "{line}");
     }
