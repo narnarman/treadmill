@@ -341,43 +341,90 @@ pub const MASKED_REST: &str =
 /// that does is treated like a private key.
 #[must_use]
 pub fn mask_secrets(text: &str, known: &[&[u8]]) -> Option<String> {
-    let across_lines = known
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // From which line on everything goes.
+    let mut rest: Option<usize> = None;
+
+    // A value the engine was trusted with that has lines of its own is
+    // looked for in the text as it came, before any line is replaced:
+    // with its first line gone the rest of it would not be found again.
+    let across_lines: Vec<&[u8]> = known
         .iter()
-        .any(|value| value.len() >= MIN_KNOWN_SECRET_LEN && value.contains(&b'\n'));
-    let mut masked: Option<String> = None;
-    loop {
-        let current = masked.as_deref().unwrap_or(text);
-        let findings = scan_secrets(current.as_bytes(), known);
-        if findings.is_empty() {
-            return masked;
+        .copied()
+        .filter(|value| value.len() >= MIN_KNOWN_SECRET_LEN && value.contains(&b'\n'))
+        .collect();
+    let bytes = text.as_bytes();
+    for value in &across_lines {
+        if let Some(at) = bytes
+            .windows(value.len())
+            .position(|window| window == *value)
+        {
+            let line = bytes[..at].iter().filter(|byte| **byte == b'\n').count();
+            rest = Some(rest.map_or(line, |earlier| earlier.min(line)));
         }
-        let mut lines: Vec<&str> = current.split('\n').collect();
+    }
+    if let Some(from) = rest {
+        lines.truncate(from);
+    }
+
+    let mut replaced = vec![false; lines.len()];
+    loop {
+        // A line that was replaced is left out of the next look: what it
+        // is replaced with is the engine's own wording, and a value the
+        // engine was trusted with may happen to be part of that wording.
+        // Every round replaces a line that was not replaced before, or it
+        // is the last one.
+        let current: Vec<&str> = lines
+            .iter()
+            .zip(&replaced)
+            .map(|(line, replaced)| if *replaced { "" } else { *line })
+            .collect();
+        let findings = scan_secrets(current.join("\n").as_bytes(), known);
+        let mut progress = false;
         for finding in &findings {
             let at = usize::try_from(finding.line.saturating_sub(1)).unwrap_or(usize::MAX);
-            if at >= lines.len() {
+            if at >= lines.len() || replaced[at] {
                 continue;
             }
+            progress = true;
             // The scan stops at so many findings, and the one it stopped
-            // at can share its line with the beginning of something that
-            // has lines of its own. The line is looked at by itself: a
-            // line has fewer kinds of finding than the scan lists.
-            let goes_on =
-                |rule: &str| rule == "private-key" || (rule == KNOWN_SECRET_RULE && across_lines);
+            // at can share its line with the beginning of a private key.
+            // The line is looked at by itself: a line has fewer kinds of
+            // finding than the scan lists.
+            let goes_on = |rule: &str| {
+                rule == "private-key" || (rule == KNOWN_SECRET_RULE && !across_lines.is_empty())
+            };
             let to_the_end = goes_on(finding.rule)
                 || scan_secrets(lines[at].as_bytes(), known)
                     .iter()
                     .any(|found| goes_on(found.rule));
             if to_the_end {
                 lines.truncate(at);
-                lines.push(MASKED_REST);
+                replaced.truncate(at);
+                rest = Some(at);
                 break;
             }
-            lines[at] = MASKED_LINE;
+            replaced[at] = true;
         }
         // The scan lists so many findings and no more: what is left is
         // found the next time round.
-        masked = Some(lines.join("\n"));
+        if !progress {
+            break;
+        }
     }
+
+    if rest.is_none() && !replaced.contains(&true) {
+        return None;
+    }
+    let mut masked: Vec<&str> = lines
+        .iter()
+        .zip(&replaced)
+        .map(|(line, replaced)| if *replaced { MASKED_LINE } else { *line })
+        .collect();
+    if rest.is_some() {
+        masked.push(MASKED_REST);
+    }
+    Some(masked.join("\n"))
 }
 
 /// Whether the address of a remote carries a credential of its own: a user
@@ -677,6 +724,55 @@ mod tests {
         assert!(!masked.contains("MIIEvQIBADANBg"), "{masked}");
         assert!(masked.ends_with(&format!("\n{MASKED_REST}")), "{masked}");
         assert_eq!(masked.lines().count(), MAX_FINDINGS);
+
+        // The same with a value of two lines the engine was trusted with:
+        // its first line stands where the scan stops listing, and its
+        // second line goes all the same.
+        let capped_known = format!(
+            "{crowded}last: {} b {two_lines} c\nd\n",
+            token("ghp_", 'd', 36)
+        );
+        let found = scan_secrets(capped_known.as_bytes(), &known_lines);
+        assert_eq!(found.len(), MAX_FINDINGS);
+        assert!(
+            found
+                .iter()
+                .all(|finding| finding.rule != KNOWN_SECRET_RULE)
+        );
+        let masked = mask_secrets(&capped_known, &known_lines).unwrap();
+        assert!(!masked.contains("second-half-of-it"), "{masked}");
+        assert!(masked.ends_with(&format!("\n{MASKED_REST}")), "{masked}");
+        assert_eq!(masked.lines().count(), MAX_FINDINGS);
+        // Of two such values the one that begins first decides.
+        let other = "another-value-with\ntwo-lines-of-its-own";
+        let both: [&[u8]; 2] = [other.as_bytes(), two_lines.as_bytes()];
+        assert_eq!(
+            mask_secrets(&format!("a\nb {two_lines}\nc {other}\nd\n"), &both).unwrap(),
+            format!("a\n{MASKED_REST}")
+        );
+
+        // A value the engine was trusted with can be part of the very
+        // words a line is replaced with. The line is replaced once, and
+        // that is the end of it.
+        let wording = &MASKED_LINE[20..];
+        assert!(wording.len() >= MIN_KNOWN_SECRET_LEN);
+        let unlucky: [&[u8]; 1] = [wording.as_bytes()];
+        assert_eq!(
+            mask_secrets(&format!("failure: {wording}\nfine\n"), &unlucky).unwrap(),
+            format!("{MASKED_LINE}\nfine\n")
+        );
+        // More such lines than one scan lists, and a real one after them.
+        let unlucky_many: String = (0..MAX_FINDINGS + 2)
+            .map(|line| format!("{line}: {wording}\n"))
+            .collect();
+        let masked =
+            mask_secrets(&format!("{unlucky_many}then {github}\nend\n"), &unlucky).unwrap();
+        assert!(!masked.contains(&github), "{masked}");
+        assert_eq!(
+            masked.lines().filter(|line| *line == MASKED_LINE).count(),
+            MAX_FINDINGS + 3
+        );
+        assert!(masked.ends_with("\nend\n"));
 
         // What is put in place of a line is no finding itself, and what
         // comes out has none.
