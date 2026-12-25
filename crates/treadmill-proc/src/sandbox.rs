@@ -15,7 +15,9 @@
 //! - process ids of its own, so that it sees no process of the machine and
 //!   nothing it starts outlives it, whatever session or group that moved
 //!   itself to;
-//! - no network but a loopback of its own, unless the network is left to it;
+//! - no network but a loopback of its own, unless the network is left to
+//!   it, or a list of hosts is, which it reaches through a proxy
+//!   ([`crate::net`]);
 //! - no terminal: it is in a session of its own.
 //!
 //! A confinement can also carry [`Bounds`]: most memory, processor time and
@@ -33,14 +35,34 @@ use std::path::{Path, PathBuf};
 use crate::supervise::Spec;
 
 /// What a confined child may reach over the network.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Network {
     /// Nothing but a loopback interface of its own.
     #[default]
     Deny,
     /// Whatever the machine reaches.
     Host,
+    /// The hosts on a list, through a proxy; see [`crate::net`].
+    Allow(Allow),
 }
+
+/// The hosts a confined child may reach, and the program that lets it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Allow {
+    /// A program that does [`crate::net::outside`] when its first words
+    /// are [`HELPER_OUTSIDE`] and [`crate::net::inside`] when they are
+    /// [`HELPER_INSIDE`]: the engine's own. An absolute path.
+    pub helper: PathBuf,
+    /// The rules; see [`crate::net::Rule::parse`].
+    pub hosts: Vec<String>,
+}
+
+/// The first words of the helper outside the confinement. After them: the
+/// rules, one after each `--allow`, then `--` and the command.
+pub const HELPER_OUTSIDE: [&str; 2] = ["sandbox-net", "outside"];
+/// The first words of the helper inside the confinement. After them: `--`
+/// and the command.
+pub const HELPER_INSIDE: [&str; 2] = ["sandbox-net", "inside"];
 
 /// Directories replaced by empty ones in every confinement, before anything
 /// the caller names: what is left lying there by other programs, and the
@@ -260,6 +282,10 @@ impl Default for Bwrap {
 }
 
 /// How children are confined.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "there is one of these for a run, not a collection of them"
+)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Sandbox {
     /// Not at all.
@@ -350,7 +376,9 @@ impl Bwrap {
         ] {
             flag(name);
         }
-        if self.network == Network::Deny {
+        // A child with a list has no network either: what it reaches, it
+        // reaches through the socket it is shown below.
+        if self.network != Network::Host {
             flag("--unshare-net");
         }
         // The child dies with the supervisor, cannot reach a terminal, and
@@ -415,22 +443,62 @@ impl Bwrap {
             let path = absolute(path);
             mount("--bind", &[&path, &path]);
         }
+        if let Network::Allow(allow) = &self.network {
+            // The socket of the proxy, wherever the helper will have made
+            // it, and the helper itself, which may be installed in a
+            // directory the child does not see.
+            mount(
+                "--ro-bind",
+                &[
+                    Path::new(crate::net::SOCKET_PLACEHOLDER),
+                    Path::new(crate::net::SOCKET_INSIDE),
+                ],
+            );
+            mount("--ro-bind", &[&allow.helper, &allow.helper]);
+        }
         if let Some(cwd) = &spec.cwd {
             mount("--chdir", &[&absolute(cwd)]);
         }
 
         args.push("--".into());
+        if let Network::Allow(allow) = &self.network {
+            args.push(allow.helper.clone().into());
+            args.extend(HELPER_INSIDE.map(OsString::from));
+            args.push("--".into());
+        }
         args.push(spec.program);
         args.extend(spec.args);
 
         let mut env = spec.env;
+        if matches!(self.network, Network::Allow(_)) {
+            let set = crate::net::proxy_environment();
+            env.set
+                .retain(|(name, _)| !set.iter().any(|(known, _)| known == name));
+            env.set.extend(set);
+        }
         // The temporary directory the supervisor was told to use is not
         // there for the child.
         env.set.retain(|(name, _)| name != "TMPDIR");
         env.set.push(("TMPDIR".into(), "/tmp".into()));
 
+        // With a list, the helper starts the proxy and then the
+        // confinement.
+        let (program, args) = match &self.network {
+            Network::Allow(allow) => {
+                let mut outer: Vec<OsString> = HELPER_OUTSIDE.map(OsString::from).into();
+                for host in &allow.hosts {
+                    outer.push("--allow".into());
+                    outer.push(host.into());
+                }
+                outer.push("--".into());
+                outer.push(self.program.clone());
+                outer.extend(args);
+                (allow.helper.clone().into_os_string(), outer)
+            }
+            Network::Deny | Network::Host => (self.program.clone(), args),
+        };
         self.bounds.wrap(Spec {
-            program: self.program.clone(),
+            program,
             args,
             env,
             ..spec
@@ -872,5 +940,108 @@ mod tests {
         assert_eq!(sandbox.bounds(), Some(&bounds));
         assert_eq!(Sandbox::Bwrap(Bwrap::default()).bounds(), None);
         assert_eq!(Sandbox::None.bounds(), None);
+    }
+
+    #[test]
+    fn a_list_of_hosts_puts_the_helper_around_and_inside_the_confinement() {
+        let tree = tempfile::tempdir().unwrap();
+        let helper = PathBuf::from("/opt/treadmill/bin/treadmill");
+        let listed = Sandbox::Bwrap(Bwrap {
+            network: Network::Allow(Allow {
+                helper: helper.clone(),
+                hosts: vec!["crates.io".to_owned(), "*.crates.io:443".to_owned()],
+            }),
+            ..Bwrap::default()
+        });
+        let mut given = spec(tree.path());
+        given
+            .env
+            .set
+            .push(("HTTPS_PROXY".into(), "http://elsewhere:1".into()));
+        let wrapped = listed.wrap(given, &[tree.path()]);
+        assert_eq!(wrapped.program, helper);
+        let words = words(&wrapped);
+        let helper = helper.to_string_lossy().into_owned();
+
+        // Outside: the helper with the rules, then the confinement.
+        let first = words.iter().position(|word| word == "--").unwrap();
+        assert_eq!(
+            words[..first],
+            [
+                "sandbox-net",
+                "outside",
+                "--allow",
+                "crates.io",
+                "--allow",
+                "*.crates.io:443"
+            ]
+        );
+        assert_eq!(words[first + 1], "bwrap");
+        let confinement = &words[first + 2..];
+        let second = confinement.iter().position(|word| word == "--").unwrap();
+        // The child has no network of its own, and is shown the socket,
+        // wherever that will be, and the helper.
+        assert!(confinement[..second].contains(&"--unshare-net".to_owned()));
+        assert!(
+            position(
+                &confinement[..second],
+                &[
+                    "--ro-bind",
+                    crate::net::SOCKET_PLACEHOLDER,
+                    crate::net::SOCKET_INSIDE
+                ]
+            )
+            .is_some()
+        );
+        assert!(position(&confinement[..second], &["--ro-bind", &helper, &helper]).is_some());
+        assert!(
+            position(
+                &confinement[..second],
+                &["--ro-bind-try", RESOLVER_DIRECTORY]
+            )
+            .is_none()
+        );
+        // Inside: the helper again, then the program as it was.
+        assert_eq!(
+            confinement[second + 1..],
+            [
+                helper.as_str(),
+                "sandbox-net",
+                "inside",
+                "--",
+                "/bin/sh",
+                "-c",
+                "make test"
+            ]
+        );
+        // The child is told where its proxy is, whatever it was told before.
+        let told: Vec<_> = wrapped
+            .env
+            .set
+            .iter()
+            .filter(|(name, _)| name == "HTTPS_PROXY")
+            .collect();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].1, "http://127.0.0.1:3128");
+
+        // Without a list there is no helper and no word about a proxy.
+        let plain = Sandbox::Bwrap(Bwrap::default()).wrap(spec(tree.path()), &[tree.path()]);
+        assert_eq!(plain.program, "bwrap");
+        assert!(!plain.env.set.iter().any(|(name, _)| name == "HTTPS_PROXY"));
+        assert!(!self::words(&plain).contains(&"sandbox-net".to_owned()));
+
+        // Bounds go around the helper as around everything else.
+        let Sandbox::Bwrap(mut bwrap) = listed else {
+            unreachable!()
+        };
+        bwrap.bounds.tasks_max = Some(64);
+        let bounded = Sandbox::Bwrap(bwrap).wrap(spec(tree.path()), &[tree.path()]);
+        assert_eq!(bounded.program, "systemd-run");
+        let words = self::words(&bounded);
+        let first = words.iter().position(|word| word == "--").unwrap();
+        assert_eq!(
+            words[first + 1..first + 4],
+            [helper.as_str(), "sandbox-net", "outside"]
+        );
     }
 }

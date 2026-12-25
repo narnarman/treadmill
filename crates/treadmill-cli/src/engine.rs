@@ -1279,7 +1279,7 @@ fn check_sandbox(
         format!(
             "bwrap: agents, gates and experiments are confined; gates and experiments \
              with network {}",
-            config.sandbox.network.as_str()
+            crate::checks::network_in_words(&config.sandbox)
         ),
     );
     match crate::checks::bounds_in_words(&config.sandbox) {
@@ -1325,9 +1325,12 @@ fn check_sandbox(
         } else {
             "the agent program"
         };
-        let network = match own.network {
-            treadmill_proc::Network::Deny => "has no network",
-            treadmill_proc::Network::Host => "reaches the network",
+        let network = match &own.network {
+            treadmill_proc::Network::Deny => "has no network".to_owned(),
+            treadmill_proc::Network::Host => "reaches the network".to_owned(),
+            treadmill_proc::Network::Allow(allow) => {
+                format!("reaches only {}", allow.hosts.join(", "))
+            }
         };
         let also = if executor.sandbox.writable.is_empty() {
             String::new()

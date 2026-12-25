@@ -345,7 +345,7 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
             SandboxKind::None => "none: commands run as the engine's user".to_owned(),
             SandboxKind::Bwrap => format!(
                 "bwrap for agents, gates and experiments; gates and experiments with network {}{}{}",
-                config.sandbox.network.as_str(),
+                network_in_words(&config.sandbox),
                 if config.sandbox.read_only.is_empty() {
                     String::new()
                 } else {
@@ -1043,6 +1043,16 @@ fn tail_of(file: &Path) -> String {
         tail = format!("...{}", &tail[cut..]);
     }
     tail
+}
+
+/// What the `[sandbox]` table leaves of the network, in words.
+pub(crate) fn network_in_words(sandbox: &treadmill_core::SandboxConfig) -> String {
+    match sandbox.network {
+        treadmill_core::SandboxNetwork::Allowlist => {
+            format!("allowlist ({})", sandbox.allow.join(", "))
+        }
+        other => other.as_str().to_owned(),
+    }
 }
 
 /// What the configuration bounds for a confined command, in words. `None`

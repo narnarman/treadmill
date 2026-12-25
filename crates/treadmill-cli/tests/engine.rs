@@ -4764,6 +4764,156 @@ fn burglar(marker: &'static str, sandbox: &'static str) -> (Bench, String) {
     (bench, found)
 }
 
+/// A server on the loopback interface of this machine that answers every
+/// request with `a package`. Returns its port and the count of the
+/// connections it has taken.
+fn package_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let taken = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&taken);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => seen.extend_from_slice(&chunk[..count]),
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\na package",
+                );
+            });
+        }
+    });
+    (port, taken)
+}
+
+/// A campaign whose builder calls out (`caller`): to `service`, to
+/// `registry`, and to `service` again without a proxy. With `listed`, the
+/// builder is left `service` alone and the gates `registry` alone, and a
+/// gate looks at what it reaches. Returns what the builder found.
+fn caller(listed: bool, service: u16, registry: u16, other: u16) -> (Bench, String) {
+    let keys = "env_allow = [\"CALLER_ALLOWED\", \"CALLER_OTHER\"]\n";
+    let (builder_keys, measures) = if listed {
+        (
+            format!("{keys}network = \"allowlist\"\nallow = [\"127.0.0.1:{service}\"]"),
+            format!(
+                r#"
+[sandbox]
+kind = "bwrap"
+network = "allowlist"
+allow = ["127.0.0.1:{registry}"]
+
+[[gate]]
+name = "listed"
+run = """
+test "$(curl -sS -m 20 http://127.0.0.1:{registry}/pkg)" = "a package" || {{ echo "the registry"; exit 1; }}
+test "$(curl -sS -m 20 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{other}/)" = 403 || {{ echo "another host"; exit 1; }}
+test "$(curl -sS -m 20 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{service}/)" = 403 || {{ echo "the agent's host"; exit 1; }}
+! curl -sS -m 5 --noproxy '*' -o /dev/null http://127.0.0.1:{registry}/ 2>/dev/null || {{ echo "around the proxy"; exit 1; }}
+test "$(sed -n '3,$s/:.*//p' /proc/net/dev | tr -d ' ')" = lo || {{ echo "a network"; exit 1; }}
+echo "only the list"
+"""
+"#
+            ),
+        )
+    } else {
+        (keys.to_owned(), String::new())
+    };
+    let cast = Cast {
+        builder_keys: builder_keys.leak(),
+        measures: measures.leak(),
+        ..Cast::builder("caller")
+    };
+    let bench = Bench::outside_tmp(&cast);
+    if listed {
+        let doctor = bench.ok(&["doctor"]).stdout;
+        for line in [
+            format!("gates and experiments with network allowlist (127.0.0.1:{registry})"),
+            format!("builder: the agent program reaches only 127.0.0.1:{service}"),
+            "planner: the agent program reaches the network".to_owned(),
+        ] {
+            assert!(doctor.contains(&line), "{line:?} is missing:\n{doctor}");
+        }
+    }
+    let tick = bench.run_with(
+        &[
+            ("CALLER_ALLOWED", &format!("http://127.0.0.1:{service}/v1")),
+            ("CALLER_OTHER", &format!("http://127.0.0.1:{registry}/pkg")),
+        ],
+        &["tick", "--max-iterations", "1", "--json"],
+    );
+    let tick_json: Value = serde_json::from_str(&tick.stdout).unwrap();
+    assert_eq!(tick_json["trouble"], Value::Null, "{tick_json}");
+    assert_eq!(tick_json["totals"]["merged"], 1, "{tick_json}");
+    let called = bench.on_base("src/called.txt").unwrap();
+    (bench, called)
+}
+
+#[test]
+fn a_campaign_with_lists_of_hosts_reaches_those_and_nothing_else() {
+    use std::sync::atomic::Ordering;
+
+    if !bwrap_runs() {
+        return;
+    }
+    let (service, service_taken) = package_server();
+    let (registry, registry_taken) = package_server();
+    let (other, other_taken) = package_server();
+    let (bench, called) = caller(true, service, registry, other);
+
+    // The builder reached its service, through the proxy and no other way,
+    // and was refused the host that only the gates are left.
+    assert_eq!(
+        called,
+        "allowed: a package\nother: 403\naround the proxy: no\n"
+    );
+    // The gate reached the registry and was refused everything else.
+    assert_eq!(
+        bench.run_file(1, "build/check.1/listed.1.stdout"),
+        "only the list\n"
+    );
+    // What was refused was never connected to: the builder's one call is
+    // all the service saw, and the registry saw only the gate, each time
+    // the gate ran.
+    assert_eq!(service_taken.load(Ordering::SeqCst), 1);
+    assert!(registry_taken.load(Ordering::SeqCst) >= 1);
+    assert_eq!(other_taken.load(Ordering::SeqCst), 0);
+    // Nothing of the proxies is left on this machine.
+    let left: Vec<_> = fs::read_dir("/tmp")
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("treadmill-net-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    bench.assert_ledger_is_sound();
+}
+
+#[test]
+fn the_same_campaign_without_lists_reaches_everything() {
+    use std::sync::atomic::Ordering;
+
+    // What the test above is measured against.
+    let (service, service_taken) = package_server();
+    let (registry, registry_taken) = package_server();
+    let (_bench, called) = caller(false, service, registry, 0);
+    assert_eq!(
+        called,
+        "allowed: a package\nother: 200\naround the proxy: yes\n"
+    );
+    assert_eq!(service_taken.load(Ordering::SeqCst), 2);
+    assert_eq!(registry_taken.load(Ordering::SeqCst), 1);
+}
+
 /// A program named as the one that asks the service manager for a control
 /// group, in a directory to put first on the `PATH`. `body` is what it does
 /// once it has noted, in the file returned, what it was asked.

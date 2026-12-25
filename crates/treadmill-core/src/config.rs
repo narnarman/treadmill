@@ -312,6 +312,9 @@ pub struct SandboxConfig {
     /// What a confined command reaches over the network. Without a
     /// confinement there is nothing to enforce this and it is not read.
     pub network: SandboxNetwork,
+    /// The hosts a confined command reaches when `network` is the
+    /// allowlist: `name`, `*.name`, either with `:port`.
+    pub allow: Vec<String>,
     /// Paths a confined command may read although they are in the home
     /// directory, which it otherwise finds empty. Each is absolute or
     /// starts with `~/`.
@@ -371,6 +374,8 @@ pub enum SandboxNetwork {
     Deny,
     /// Whatever the machine reaches.
     Host,
+    /// The hosts on a list, through a proxy of the engine.
+    Allowlist,
 }
 
 impl SandboxNetwork {
@@ -380,6 +385,7 @@ impl SandboxNetwork {
         match self {
             Self::Deny => "deny",
             Self::Host => "host",
+            Self::Allowlist => "allowlist",
         }
     }
 }
@@ -815,6 +821,7 @@ struct RawMetric {
 struct RawSandbox {
     kind: Option<String>,
     network: Option<String>,
+    allow: Option<Vec<String>>,
     read_only: Option<Vec<String>>,
     writable: Option<Vec<String>>,
     memory_max: Option<String>,
@@ -983,6 +990,7 @@ impl RawConfig {
             for executor in &executors {
                 let set = [
                     ("network", executor.sandbox.network.is_some()),
+                    ("allow", !executor.sandbox.allow.is_empty()),
                     ("read_only", !executor.sandbox.read_only.is_empty()),
                     ("writable", !executor.sandbox.writable.is_empty()),
                 ];
@@ -1644,6 +1652,84 @@ impl RawMetric {
 
 /// Whether `path` is one the confinement can be told about: absolute, or
 /// below the home directory, and without a part that leads back up.
+/// Whether `text` names a host a confined command may reach: `name` or
+/// `*.name`, an address in the place of the name (one of the sixth version
+/// in brackets), and a port after a colon. What the proxy reads; see
+/// `treadmill_proc::net::Rule`.
+fn is_allow_rule(text: &str) -> bool {
+    let (host, port) = match text.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((address, "")) => (address, None),
+            Some((address, after)) => match after.strip_prefix(':') {
+                Some(port) => (address, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match text.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host, Some(port)),
+            _ => (text, None),
+        },
+    };
+    if port.is_some_and(|port| !port.parse::<u16>().is_ok_and(|port| port > 0)) {
+        return false;
+    }
+    let host = host.strip_prefix("*.").unwrap_or(host);
+    !host.is_empty()
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && !host.contains("..")
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+}
+
+/// The `allow` list of the table `at`, whose `network` key says `network`
+/// (`None`: it has no such key). A list is for the allowlist and for
+/// nothing else, and the allowlist is nothing without one.
+fn check_allow(
+    at: &str,
+    network: Option<SandboxNetwork>,
+    given: Option<Vec<String>>,
+    problems: &mut Problems,
+) -> Vec<String> {
+    let listed = network == Some(SandboxNetwork::Allowlist);
+    let mut kept = Vec::new();
+    match (&given, listed) {
+        (Some(_), false) => problems.add(
+            format!("{at}.allow"),
+            "this list is read only with network = \"allowlist\" in the same table",
+        ),
+        (None, true) => problems.add(
+            format!("{at}.network"),
+            format!(
+                "\"allowlist\" needs the hosts: set {at}.allow, such as \
+                 [\"crates.io\", \"*.crates.io\"]"
+            ),
+        ),
+        (Some(given), true) if given.is_empty() => problems.add(
+            format!("{at}.allow"),
+            "an empty list reaches nothing; use network = \"deny\" for that",
+        ),
+        _ => {}
+    }
+    for (index, rule) in given.unwrap_or_default().into_iter().enumerate() {
+        if !is_allow_rule(&rule) {
+            problems.add(
+                format!("{at}.allow[{index}]"),
+                format!(
+                    "{rule:?} is not a host: write a name such as \"crates.io\", every name \
+                     below one as \"*.crates.io\", and a port after a colon. Without a port, \
+                     443 and 80 are meant"
+                ),
+            );
+        } else if !kept.contains(&rule) {
+            kept.push(rule);
+        }
+    }
+    kept
+}
+
 fn is_sandbox_path(path: &str) -> bool {
     let rest = match path.strip_prefix("~/") {
         Some(rest) => rest,
@@ -1696,24 +1782,29 @@ impl RawSandbox {
                 match name {
                     "deny" => SandboxNetwork::Deny,
                     "host" => SandboxNetwork::Host,
-                    "allowlist" => {
-                        problems.add(
-                            "sandbox.network",
-                            "\"allowlist\" is not supported by this version yet; \
-                             use \"deny\" or \"host\"",
-                        );
-                        SandboxNetwork::Deny
-                    }
+                    "allowlist" => SandboxNetwork::Allowlist,
                     other => {
                         problems.add(
                             "sandbox.network",
-                            format!("{other:?} is not a choice; use \"deny\" or \"host\""),
+                            format!(
+                                "{other:?} is not a choice; use \"deny\", \"allowlist\" or \
+                                 \"host\""
+                            ),
                         );
                         SandboxNetwork::Deny
                     }
                 }
             }
         };
+        if self.allow.is_some() {
+            unenforced("allow", problems);
+        }
+        let allow = check_allow(
+            "sandbox",
+            self.network.as_ref().map(|_| network),
+            self.allow,
+            problems,
+        );
         let mut paths = |key: &str, given: Option<Vec<String>>| {
             let mut kept = Vec::new();
             if given.is_some() {
@@ -1808,6 +1899,7 @@ impl RawSandbox {
         SandboxConfig {
             kind,
             network,
+            allow,
             read_only,
             writable,
             memory_max,
@@ -3151,6 +3243,136 @@ mod tests {
     }
 
     #[test]
+    fn a_confinement_can_leave_a_list_of_hosts_and_so_can_an_executor() {
+        let confined = |keys: &str| {
+            Config::from_toml_str(&format!("{MINIMAL}[sandbox]\nkind = \"bwrap\"\n{keys}"))
+        };
+        let config = confined(
+            "network = \"allowlist\"\n\
+             allow = [\"crates.io\", \"*.crates.io:443\", \"127.0.0.1:11434\", \"[::1]:8080\", \
+             \"crates.io\"]\n",
+        )
+        .unwrap();
+        assert_eq!(config.sandbox.network, SandboxNetwork::Allowlist);
+        assert_eq!(
+            config.sandbox.allow,
+            [
+                "crates.io",
+                "*.crates.io:443",
+                "127.0.0.1:11434",
+                "[::1]:8080"
+            ]
+        );
+        assert_eq!(SandboxNetwork::Allowlist.as_str(), "allowlist");
+        assert!(confined("").unwrap().sandbox.allow.is_empty());
+
+        for (keys, at, why) in [
+            (
+                "network = \"allowlist\"\n",
+                "sandbox.network",
+                "needs the hosts",
+            ),
+            (
+                "network = \"allowlist\"\nallow = []\n",
+                "sandbox.allow",
+                "reaches nothing",
+            ),
+            (
+                "allow = [\"crates.io\"]\n",
+                "sandbox.allow",
+                "only with network = \"allowlist\"",
+            ),
+            (
+                "network = \"host\"\nallow = [\"crates.io\"]\n",
+                "sandbox.allow",
+                "only with network = \"allowlist\"",
+            ),
+        ] {
+            let error = confined(keys).unwrap_err().to_string();
+            assert!(error.contains(at) && error.contains(why), "{keys}: {error}");
+        }
+        for rule in [
+            "",
+            "*",
+            "*.",
+            "a b",
+            "https://crates.io",
+            "crates.io/x",
+            "crates.io:0",
+            "crates.io:x",
+            "crates.io:70000",
+            "*.*.io",
+            "a*.io",
+            ".io",
+            "a..io",
+            "-a.io",
+            "u@crates.io",
+            "[::1",
+            "[::1]x",
+        ] {
+            let keys = format!("network = \"allowlist\"\nallow = [\"crates.io\", {rule:?}]\n");
+            let error = confined(&keys).unwrap_err().to_string();
+            assert!(
+                error.contains("sandbox.allow[1]") && error.contains("is not a host"),
+                "{rule:?}: {error}"
+            );
+        }
+        // Nothing keeps a list where nothing is confined.
+        let error = Config::from_toml_str(&format!(
+            "{MINIMAL}[sandbox]\nnetwork = \"allowlist\"\nallow = [\"crates.io\"]\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("takes a confinement to enforce"), "{error}");
+
+        // An executor has a list of its own, and the common one is not
+        // added to it.
+        let executor = "[executor.cloud]\nkind = \"command\"\nargv = [\"agent\"]\n";
+        let config = confined(&format!(
+            "network = \"allowlist\"\nallow = [\"crates.io\"]\n{executor}\
+             network = \"allowlist\"\nallow = [\"api.example.com\"]\n"
+        ))
+        .unwrap();
+        let own = &config.executors[0].sandbox;
+        assert_eq!(own.network, Some(SandboxNetwork::Allowlist));
+        assert_eq!(own.allow, ["api.example.com"]);
+        assert!(!own.is_default());
+        for (keys, at, why) in [
+            (
+                "network = \"allowlist\"\n",
+                "executor.cloud.network",
+                "needs the hosts",
+            ),
+            (
+                "allow = [\"a.test\"]\n",
+                "executor.cloud.allow",
+                "only with network",
+            ),
+            (
+                "network = \"allowlist\"\nallow = [\"a/b\"]\n",
+                "executor.cloud.allow[0]",
+                "is not a host",
+            ),
+            (
+                "network = \"lan\"\n",
+                "executor.cloud.network",
+                "\"allowlist\" or \"host\"",
+            ),
+        ] {
+            let error = confined(&format!("{executor}{keys}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(at) && error.contains(why), "{keys}: {error}");
+        }
+        let error = Config::from_toml_str(&format!(
+            "{MINIMAL}{executor}network = \"allowlist\"\nallow = [\"a.test\"]\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("executor.cloud.allow"), "{error}");
+    }
+
+    #[test]
     fn a_confinement_can_bound_what_a_command_uses() {
         let bounded = |keys: &str| {
             Config::from_toml_str(&format!("{MINIMAL}[sandbox]\nkind = \"bwrap\"\n{keys}"))
@@ -3283,7 +3505,7 @@ mod tests {
         assert_problem(
             "[sandbox]\nkind = \"bwrap\"\nnetwork = \"allowlist\"\n",
             "sandbox.network",
-            "not supported by this version yet",
+            "needs the hosts",
         );
         assert_problem(
             "[sandbox]\nkind = \"bwrap\"\nnetwork = \"lan\"\n",

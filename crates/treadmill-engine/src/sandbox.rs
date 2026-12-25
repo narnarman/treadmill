@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use treadmill_core::{ExecutorConfig, SandboxConfig, SandboxKind, SandboxNetwork};
 use treadmill_proc::{
-    BASE_ENVIRONMENT, Bounds, Bwrap, Cancel, Capture, End, Env, Limits, Network, Sandbox, Spec,
-    Stdin,
+    Allow, BASE_ENVIRONMENT, Bounds, Bwrap, Cancel, Capture, End, Env, Limits, Network, Sandbox,
+    Spec, Stdin,
 };
 
 /// How long the trial run of a confinement may take.
@@ -38,6 +38,27 @@ fn expand(path: &str, home: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// The program that lets a confined command through to the hosts on a
+/// list: this one. It has to answer to the first words
+/// [`treadmill_proc::HELPER_OUTSIDE`] and [`treadmill_proc::HELPER_INSIDE`],
+/// as the `treadmill` program does. Where the running program cannot be
+/// named, the name given is one that cannot be run, and the trial run of
+/// the confinement says so.
+fn helper() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("treadmill"))
+}
+
+fn network_of(network: SandboxNetwork, allow: &[String]) -> Network {
+    match network {
+        SandboxNetwork::Deny => Network::Deny,
+        SandboxNetwork::Host => Network::Host,
+        SandboxNetwork::Allowlist => Network::Allow(Allow {
+            helper: helper(),
+            hosts: allow.to_vec(),
+        }),
+    }
+}
+
 /// The confinement the table asks for. `home` is hidden from every
 /// command, and so is each of `private`; what the table lists is given
 /// back.
@@ -50,10 +71,7 @@ pub fn sandbox_of(config: &SandboxConfig, home: Option<&Path>, private: &[&Path]
                 list.iter().filter_map(|path| expand(path, home)).collect()
             };
             Sandbox::Bwrap(Bwrap {
-                network: match config.network {
-                    SandboxNetwork::Deny => Network::Deny,
-                    SandboxNetwork::Host => Network::Host,
-                },
+                network: network_of(config.network, &config.allow),
                 hidden: home
                     .into_iter()
                     .chain(private.iter().copied())
@@ -85,8 +103,7 @@ pub fn sandbox_of_executor(
     private: &[&Path],
 ) -> Sandbox {
     let network = match executor.sandbox.network {
-        Some(SandboxNetwork::Deny) => Some(Network::Deny),
-        Some(SandboxNetwork::Host) => Some(Network::Host),
+        Some(network) => Some(network_of(network, &executor.sandbox.allow)),
         None if executor.api.is_none() => Some(Network::Host),
         None => None,
     };
@@ -228,6 +245,100 @@ mod tests {
             panic!("expected a confinement");
         };
         assert_eq!(bwrap.network, Network::Deny);
+    }
+
+    #[test]
+    fn a_list_of_hosts_is_kept_by_this_program_as_the_helper() {
+        let home = Path::new("/home/someone");
+        let mut listed = config(SandboxKind::Bwrap);
+        listed.network = SandboxNetwork::Allowlist;
+        listed.allow = vec!["crates.io".to_owned(), "*.crates.io".to_owned()];
+        let Sandbox::Bwrap(bwrap) = sandbox_of(&listed, Some(home), &[]) else {
+            panic!("expected a confinement");
+        };
+        let Network::Allow(allow) = bwrap.network else {
+            panic!("expected a list");
+        };
+        assert_eq!(allow.hosts, ["crates.io", "*.crates.io"]);
+        assert_eq!(allow.helper, std::env::current_exe().unwrap());
+        assert!(allow.helper.is_absolute());
+
+        // An executor's list is its own; without one, an agent program is
+        // left the network and what a model runs gets the common list.
+        let own = executor(
+            "[executor.a]\nkind = \"command\"\nargv = [\"agent\"]\n\
+             network = \"allowlist\"\nallow = [\"api.example.com\"]\n",
+        );
+        let hosts = |executor: &ExecutorConfig| match sandbox_of_executor(
+            &listed,
+            executor,
+            Some(home),
+            &[],
+        ) {
+            Sandbox::Bwrap(bwrap) => match bwrap.network {
+                Network::Allow(allow) => Some(allow.hosts),
+                Network::Deny | Network::Host => None,
+            },
+            Sandbox::None => panic!("expected a confinement"),
+        };
+        assert_eq!(hosts(&own), Some(vec!["api.example.com".to_owned()]));
+        let program = executor("[executor.a]\nkind = \"command\"\nargv = [\"agent\"]\n");
+        assert_eq!(hosts(&program), None);
+        let model = executor(
+            "[executor.a]\nkind = \"openai-compat\"\n\
+             base_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n",
+        );
+        assert_eq!(
+            hosts(&model),
+            Some(vec!["crates.io".to_owned(), "*.crates.io".to_owned()])
+        );
+    }
+
+    #[test]
+    fn what_the_configuration_takes_for_a_host_is_what_the_proxy_reads() {
+        for rule in [
+            "crates.io",
+            "*.crates.io",
+            "crates.io:443",
+            "*.a.b:1",
+            "127.0.0.1:11434",
+            "[::1]:8080",
+            "[::1]",
+            "::1",
+            "A.Test",
+            "a-b.test",
+            "",
+            "*",
+            "*.",
+            "a b",
+            "https://crates.io",
+            "crates.io/x",
+            "crates.io:0",
+            "crates.io:x",
+            "crates.io:70000",
+            "*.*.io",
+            "a*.io",
+            ".io",
+            "a..io",
+            "-a.io",
+            "a-.io",
+            "u@crates.io",
+            "[::1",
+            "[::1]x",
+            "[::1]:",
+            "a:b:c",
+            " a.test",
+        ] {
+            let text = format!(
+                "version = 1\n[campaign]\nname = \"t\"\n[sandbox]\nkind = \"bwrap\"\n\
+                 network = \"allowlist\"\nallow = [{rule:?}]\n"
+            );
+            assert_eq!(
+                treadmill_core::Config::from_toml_str(&text).is_ok(),
+                treadmill_proc::net::Rule::parse(rule).is_ok(),
+                "{rule:?}"
+            );
+        }
     }
 
     #[test]

@@ -31,7 +31,54 @@ use treadmill_core::Timestamp;
 
 use crate::error::CliError;
 
+/// What this program does when a confinement names it as the helper of a
+/// network with a list of hosts: `None` when it was not started as one.
+///
+/// Read before the command line proper, and not part of it: these words
+/// are what the engine says to itself, and what follows `--` belongs to
+/// another program.
+fn as_network_helper() -> Option<ExitCode> {
+    let words: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let starts =
+        |first: [&str; 2]| words.len() >= 2 && words[0] == first[0] && words[1] == first[1];
+    let outside = starts(treadmill_proc::HELPER_OUTSIDE);
+    if !outside && !starts(treadmill_proc::HELPER_INSIDE) {
+        return None;
+    }
+    let split = words.iter().position(|word| word == "--");
+    let ended = match split {
+        None => Err("the command has to follow `--`".to_owned()),
+        Some(split) if outside => {
+            // Between the first words and `--`: `--allow <host>`, repeated.
+            let said = &words[2..split];
+            let hosts: Option<Vec<String>> = said
+                .chunks(2)
+                .map(|pair| match pair {
+                    [flag, host] if flag == "--allow" => host.to_str().map(str::to_owned),
+                    _ => None,
+                })
+                .collect();
+            match hosts {
+                Some(hosts) => treadmill_proc::net::outside(&hosts, &words[split + 1..]),
+                None => Err("only `--allow <host>` can stand before `--`".to_owned()),
+            }
+        }
+        Some(split) => treadmill_proc::net::inside(&words[split + 1..]),
+    };
+    Some(match ended {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(why) => {
+            let _ = writeln!(std::io::stderr(), "treadmill: {why}");
+            // What a shell says of a command it could not run.
+            ExitCode::from(126)
+        }
+    })
+}
+
 fn main() -> ExitCode {
+    if let Some(ended) = as_network_helper() {
+        return ended;
+    }
     let cli = cli::Cli::parse();
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();

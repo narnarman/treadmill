@@ -124,6 +124,9 @@ pub struct ExecutorSandbox {
     /// because it has to call its own service; what the engine's own agent
     /// runs gets what `sandbox.network` says.
     pub network: Option<SandboxNetwork>,
+    /// The hosts the programs reach when `network` is the allowlist. The
+    /// list of the `[sandbox]` table is not added to it.
+    pub allow: Vec<String>,
     /// Paths the programs may read although they are in the home
     /// directory. Each is absolute or starts with `~/`.
     pub read_only: Vec<String>,
@@ -136,7 +139,10 @@ impl ExecutorSandbox {
     /// Whether the table of the executor says anything about confinement.
     #[must_use]
     pub fn is_default(&self) -> bool {
-        self.network.is_none() && self.read_only.is_empty() && self.writable.is_empty()
+        self.network.is_none()
+            && self.allow.is_empty()
+            && self.read_only.is_empty()
+            && self.writable.is_empty()
     }
 }
 
@@ -369,6 +375,7 @@ pub(super) struct RawExecutor {
     max_output: Option<String>,
     limit_patterns: Option<Vec<String>>,
     network: Option<String>,
+    allow: Option<Vec<String>>,
     read_only: Option<Vec<String>>,
     writable: Option<Vec<String>>,
     base_url: Option<String>,
@@ -412,6 +419,7 @@ impl RawExecutor {
             usage_parser: self.usage_parser.or(base.usage_parser),
             env_allow: self.env_allow.or(base.env_allow),
             network: self.network.or(base.network),
+            allow: self.allow.or(base.allow),
             read_only: self.read_only.or(base.read_only),
             writable: self.writable.or(base.writable),
             timeout: self.timeout.or(base.timeout),
@@ -841,14 +849,21 @@ impl RawExecutor {
             None => None,
             Some("deny") => Some(SandboxNetwork::Deny),
             Some("host") => Some(SandboxNetwork::Host),
+            Some("allowlist") => Some(SandboxNetwork::Allowlist),
             Some(other) => {
                 problems.add(
                     key("network"),
-                    format!("{other:?} is not a choice; use \"deny\" or \"host\""),
+                    format!("{other:?} is not a choice; use \"deny\", \"allowlist\" or \"host\""),
                 );
                 None
             }
         };
+        let allow = super::check_allow(
+            &format!("executor.{name}"),
+            network,
+            raw.allow.take(),
+            problems,
+        );
         let mut paths = |field: &str, given: Option<Vec<String>>| {
             let mut kept = Vec::new();
             for (index, path) in given.unwrap_or_default().into_iter().enumerate() {
@@ -868,6 +883,7 @@ impl RawExecutor {
         };
         let sandbox = ExecutorSandbox {
             network,
+            allow,
             read_only: paths("read_only", raw.read_only.take()),
             writable: paths("writable", raw.writable.take()),
         };
