@@ -37,6 +37,9 @@ pub(crate) enum Act {
     PlanTouchesCode,
     /// The plan promises a file nobody writes.
     PlanWantsTheImpossible,
+    /// The first plan promises a file that is there already; the second
+    /// promises the work.
+    PlanPromisesWhatIsThere,
     /// The builder changes nothing.
     BuildNothing,
     /// The builder goes back and forth between two broken states.
@@ -186,7 +189,7 @@ impl Act {
 
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 47] = [
+    pub(crate) const ORDINARY: [Self; 48] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -195,6 +198,7 @@ impl Act {
         Self::PlanClearsTheWay,
         Self::PlanTouchesCode,
         Self::PlanWantsTheImpossible,
+        Self::PlanPromisesWhatIsThere,
         Self::BuildNothing,
         Self::BuildFlipFlop,
         Self::BuildAlwaysBroken,
@@ -373,6 +377,13 @@ fn plan(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, 
         json!({"text": "the fast gate passes", "gate": "build"}),
         json!({"text": "the work is there", "file": work_file(&id)}),
     ];
+    if act == Act::PlanPromisesWhatIsThere && request.attempt == 1 {
+        let there = files
+            .keys()
+            .find(|path| !path.starts_with(".treadmill/"))
+            .map(|path| path.to_string());
+        acceptance[1] = json!({"text": "the work is there", "file": there});
+    }
     if act == Act::PlanWantsTheImpossible {
         acceptance.push(json!({"text": "a manual exists", "file": "docs/never-written.md"}));
     }

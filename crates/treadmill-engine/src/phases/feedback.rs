@@ -1669,6 +1669,21 @@ impl Run<'_> {
                 } => format!("failed: {} ({detail})", snake(reason)),
             };
             report.push_str(&format!("- {phase}: {state}\n"));
+            if phase == Phase::Build
+                && matches!(
+                    iteration.phase(phase),
+                    PhaseState::Finished {
+                        outcome: PhaseOutcome::Passed,
+                        ..
+                    }
+                )
+                && let Some(status) = self.last_call_cut_short()
+            {
+                report.push_str(&format!(
+                    "  The builder's last call did not run to its end ({status}). What it had \
+                     left by then is what was judged.\n"
+                ));
+            }
         }
         let mut told = |key: &str| {
             if let Some(judged) = self.done(key)

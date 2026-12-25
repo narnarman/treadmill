@@ -1316,6 +1316,32 @@ fn a_time_limit_is_named_where_the_builder_is_given_up_early_too() {
 }
 
 #[test]
+fn work_of_a_call_that_was_cut_off_is_merged_and_said_to_be_that() {
+    let bench = Bench::new(&Cast {
+        builder_timeout: "3s",
+        ..Cast::builder("dawdler")
+    });
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.step(1, "build.agent.1")["status"], "timed_out");
+    assert_eq!(bench.outcomes(), ["merged"]);
+    let list = bench.ok(&["history"]).stdout;
+    assert!(
+        list.contains("the builder's last call ended as timed_out"),
+        "{list}"
+    );
+    let one = bench.ok(&["history", "--iter", "1"]).stdout;
+    assert!(
+        one.contains("cut off:  the builder's last call ended as timed_out"),
+        "{one}"
+    );
+    let report = bench.run_file(1, "report.md");
+    assert!(
+        report.contains("The builder's last call did not run to its end (timed_out)."),
+        "{report}"
+    );
+}
+
+#[test]
 fn a_tick_that_may_start_no_more_still_writes_down_what_its_last_iteration_led_to() {
     // The change is left to a person: the campaign waits, and says so.
     let bench = Bench::new(&Cast::builder("cheater"));
@@ -1963,8 +1989,9 @@ fn build_output_that_nothing_ignores_is_kept_out_once_the_builder_is_told() {
     for output in ["out/program", "out/notes"] {
         assert!(bench.on_base(output).is_none(), "{output}");
     }
-    // That it took two is told to whoever asks.
+    // That it took two is told to whoever asks, and that is all.
     let history = bench.ok(&["history", "--iter", "1"]).stdout;
+    assert!(!history.contains("cut off"), "{history}");
     assert!(
         history.contains("again:    1 build was sent back to the builder"),
         "{history}"

@@ -267,8 +267,9 @@ the last 3 of 14 iterations (--last 0 shows all), times in UTC
 - 끝은 `merged`, `rejected`(검증에서 떨어져 닫음), `abandoned`(변경을 열기 전에 그만둠), `escalated`(사람에게 넘김), `reverted`, `broken`, 그리고 아직 열려 있으면 `open`이다.
 - 실패한 이유는 마지막으로 실패한 단계와 그 종류, 설명의 첫 줄이다. 단계는 다 지났는데 병합 앞에서 닫혔거나 사람에게 넘어갔으면 엔진이 적은 그 이유가 나온다. 단계가 실패했다가 다시 해서 병합된 이터레이션에는 적지 않는다.
 - `--iter N`은 이터레이션 하나를 단계별로 보여 준다. 단계마다 몇 번째 시도인지, 걸린 시간, 끊겼다가 이어받은 횟수, 쓴 것이 나오고, 실패의 설명 전체와 변경의 주소가 나온다. `attempt`는 단계를 맡은 엔진의 수이고(엔진이 죽어 이어받으면 는다), 게이트에 걸려 에이전트를 다시 부른 횟수는 `again:` 줄에 나온다.
+- 빌더의 마지막 호출이 시간 초과처럼 끝까지 가지 못했는데 남긴 것이 게이트를 통과하면 그대로 판정받고 병합될 수 있다. 그때 목록과 `cut off:` 줄, 이터레이션의 `report.md`가 그 사실을 말한다.
 - **기록이 유실된 저널.** 상태 사본이 아는 마지막 기록이 저널에 없으면 `status`와 같은 경고가 표준 오류에 나오고(`--json`에서는 `warnings`), 남은 기록으로 만든 것을 보여 준다. 그때 보이는 것은 캠페인이 한 일의 전부가 아니다. `report`도 같다.
-- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `decided`(병합하지 않은 이유), `sent_back`(돌려보낸 빌드 수), `spent`, `estimated`, `phases[]`.
+- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `decided`(병합하지 않은 이유), `sent_back`(돌려보낸 빌드 수), `cut_short`(빌더의 마지막 호출이 끝까지 가지 못했으면 그 끝), `spent`, `estimated`, `phases[]`.
 
 ### report
 

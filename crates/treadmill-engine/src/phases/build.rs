@@ -310,6 +310,14 @@ impl Run<'_> {
             .filter(|status| *status != "completed")
     }
 
+    /// The same for the last call of the builder there was.
+    pub(crate) fn last_call_cut_short(&self) -> Option<&str> {
+        let last = (1u32..)
+            .take_while(|attempt| self.done(&format!("build.agent.{attempt}")).is_some())
+            .last()?;
+        self.cut_short(last)
+    }
+
     /// Judges what one call of the builder left. The action of a check
     /// step.
     fn check_build(

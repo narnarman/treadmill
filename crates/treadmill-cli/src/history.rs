@@ -46,6 +46,9 @@ const DECIDING_STEPS: [&str; 4] = [
 /// What the steps are called that judge one build each.
 const CHECK_STEPS: &str = "build.check.";
 
+/// What the steps are called that hold one call of the builder each.
+const BUILDER_STEPS: &str = "build.agent.";
+
 /// One run of a phase within an iteration.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct PhaseRow {
@@ -106,6 +109,10 @@ pub(crate) struct Row {
     pub(crate) decided: Option<String>,
     /// How many builds were sent back to the builder.
     pub(crate) sent_back: u32,
+    /// How the builder's last call ended, when it did not run to its end.
+    /// What such a call left is judged like any other work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cut_short: Option<String>,
     pub(crate) spent: Usage,
     /// True when part of the spending is an estimate.
     pub(crate) estimated: bool,
@@ -191,6 +198,7 @@ impl Chronicle {
                 failure: None,
                 decided: None,
                 sent_back: 0,
+                cut_short: None,
                 spent: Usage::ZERO,
                 estimated: false,
                 phases: Vec::new(),
@@ -265,6 +273,8 @@ impl Chronicle {
                         && text("verdict").is_some_and(|verdict| verdict != "pass")
                     {
                         row.sent_back = row.sent_back.saturating_add(1);
+                    } else if key.starts_with(BUILDER_STEPS) {
+                        row.cut_short = text("status").filter(|status| status != "completed");
                     }
                 }
             }
@@ -532,6 +542,15 @@ pub(crate) fn history(
         if let Some(why) = why(row) {
             second.push(why);
         }
+        // Where the build failed, the reason says it already.
+        if let Some(status) = &row.cut_short
+            && row
+                .failure
+                .as_ref()
+                .is_none_or(|it| it.phase != Phase::Build)
+        {
+            second.push(format!("the builder's last call ended as {status}"));
+        }
         if !row.spent.is_zero() {
             second.push(format!("spent {}", spent(&row.spent, row.estimated)));
         }
@@ -587,6 +606,11 @@ fn render_one(row: &Row, io: &mut Io<'_>) -> Result<(), CliError> {
         io.say(format_args!(
             "  again:    {} sent back to the builder",
             plural(u64::from(row.sent_back), "build was", "builds were")
+        ))?;
+    }
+    if let Some(status) = &row.cut_short {
+        io.say(format_args!(
+            "  cut off:  the builder's last call ended as {status}; what it left was judged"
         ))?;
     }
     io.say(format_args!(

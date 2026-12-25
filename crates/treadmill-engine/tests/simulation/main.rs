@@ -738,6 +738,19 @@ fn a_criterion_that_is_not_met_rejects_the_change() {
 }
 
 #[test]
+fn a_criterion_that_is_met_before_the_work_is_sent_back_to_the_planner() {
+    let run = around(Act::PlanPromisesWhatIsThere);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(run.calls(2, Phase::Plan), 2);
+    let inner = run.sim.inner.borrow();
+    let told = &inner.audit.prompts[&(2, "plan")];
+    assert!(
+        told.contains("which exists already; name a gate, or a file that the work will add"),
+        "{told}"
+    );
+}
+
+#[test]
 fn a_builder_that_changes_nothing_is_stopped_early() {
     let run = around(Act::BuildNothing);
     assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
@@ -2147,6 +2160,7 @@ die_everywhere! {
     dying_anywhere_while_a_plan_is_sent_back_changes_nothing: PlanFixedOnSecondTry,
     dying_anywhere_while_planning_fails_changes_nothing: PlanHopeless,
     dying_anywhere_while_a_criterion_is_unmet_changes_nothing: PlanWantsTheImpossible,
+    dying_anywhere_while_a_criterion_is_met_already_changes_nothing: PlanPromisesWhatIsThere,
     dying_anywhere_while_nothing_is_built_changes_nothing: BuildNothing,
     dying_anywhere_while_the_builder_goes_back_and_forth_changes_nothing: BuildFlipFlop,
     dying_anywhere_in_a_second_build_attempt_changes_nothing: BuildFixedOnSecondTry,
