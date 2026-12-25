@@ -288,6 +288,14 @@ fn failure(outcome: &AgentOutcome) -> &str {
     }
 }
 
+/// Why the server was no use, and whether it had answered before.
+fn unavailable(outcome: &AgentOutcome) -> (&str, bool) {
+    match &outcome.status {
+        AgentStatus::Unavailable { reason, answered } => (reason, *answered),
+        other => panic!("expected no server, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_model_that_works_changes_the_tree_and_the_call_is_on_record() {
     let server = Server::start(vec![
@@ -432,7 +440,7 @@ fn a_key_that_the_server_repeats_is_not_written_down() {
     )
     .run(&desk.request(&tree, &out), &Cancel::new())
     .unwrap();
-    let reason = failure(&outcome);
+    let reason = unavailable(&outcome).0;
     assert!(
         reason.contains("the key <the key> is not known"),
         "{reason}"
@@ -733,7 +741,8 @@ fn a_server_that_refuses_for_good_is_not_asked_twice() {
 
         let outcome = desk.call(Desk::executor(&server.base_url, ""), &Cancel::new());
 
-        let reason = failure(&outcome);
+        let (reason, answered) = unavailable(&outcome);
+        assert!(!answered);
         assert!(reason.starts_with("the server refused"), "{reason}");
         assert!(reason.contains(needle), "{reason}");
         assert_eq!(server.bodies().len(), 1);
@@ -756,11 +765,30 @@ fn a_server_that_is_not_there_is_tried_a_few_times_and_then_given_up() {
         &Cancel::new(),
     );
 
-    let reason = failure(&outcome);
+    let (reason, answered) = unavailable(&outcome);
+    assert!(!answered);
     assert!(reason.starts_with("the server gave no answer"), "{reason}");
     let log = desk.record("stderr");
     assert!(log.contains("question 6:"), "{log}");
     assert!(!log.contains("question 7:"), "{log}");
+}
+
+#[test]
+fn a_server_that_goes_away_in_the_middle_is_told_apart() {
+    // It answers once and then does not have the model any more.
+    let server = Server::start(vec![
+        calls("read_file", &json!({"path": "notes.txt"})),
+        refuses(
+            "404 Not Found",
+            &[],
+            &json!({"message": "model 'stand-in' not found", "type": "not_found_error"}),
+        ),
+    ]);
+    let desk = Desk::new();
+    let outcome = desk.call(Desk::executor(&server.base_url, ""), &Cancel::new());
+    let (reason, answered) = unavailable(&outcome);
+    assert!(answered, "{reason}");
+    assert!(reason.contains("not found"), "{reason}");
 }
 
 #[test]

@@ -37,7 +37,7 @@ pub use error::EngineError;
 pub use phases::MAX_MERGE_ROUNDS;
 pub use run::{
     DEFAULT_FORGE_LIMIT_WAIT, DEFAULT_RATE_LIMIT_WAIT, MAX_RATE_LIMIT_WAIT, MAX_STEP_FAILURES,
-    STEP_EFFECT_FAILPOINT,
+    STEP_EFFECT_FAILPOINT, UNAVAILABLE_WAIT,
 };
 pub use tick::{
     MAX_MISSION_BYTES, TickEnd, TickOptions, TickReport, World, read_configuration, tick,

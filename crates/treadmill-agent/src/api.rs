@@ -25,9 +25,11 @@
 //! little about the work as an exit code of 0. The time of the call running
 //! out is [`AgentStatus::TimedOut`]. A server that keeps answering "too
 //! many requests" is [`AgentStatus::RateLimited`], with the time it named.
-//! Everything else (the turns or tokens used up, a model going in circles,
-//! a conversation that outgrew the context, a server that is not there or
-//! refuses) is [`AgentStatus::Failed`] with the reason in one line.
+//! A server that is not there, keeps failing, or knows neither the key nor
+//! the model is [`AgentStatus::Unavailable`]. Everything else (the turns or
+//! tokens used up, a model going in circles, a conversation that outgrew
+//! the context or that the server rejects) is [`AgentStatus::Failed`]. Both
+//! carry the reason in one line.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -322,11 +324,25 @@ impl<'a> ApiExecutor<'a> {
 }
 
 /// How a session's end reads as the end of a call.
-fn status_of(stop: &Stop, api: &ApiConfig, invalid: Option<&str>) -> (AgentStatus, End) {
+fn status_of(
+    stop: &Stop,
+    turns: u32,
+    api: &ApiConfig,
+    invalid: Option<&str>,
+) -> (AgentStatus, End) {
     let failed = |reason: String| {
         (
             AgentStatus::Failed {
                 reason: one_line(&reason, 300),
+            },
+            End::Exited { code: 1 },
+        )
+    };
+    let unavailable = |reason: String| {
+        (
+            AgentStatus::Unavailable {
+                reason: one_line(&reason, 300),
+                answered: turns > 0,
             },
             End::Exited { code: 1 },
         )
@@ -371,7 +387,15 @@ fn status_of(stop: &Stop, api: &ApiConfig, invalid: Option<&str>) -> (AgentStatu
              context_window on the server, or a smaller task, is needed"
                 .to_owned(),
         ),
-        Stop::Unreachable(reason) => failed(format!("the server gave no answer: {reason}")),
+        Stop::Unreachable(reason) => unavailable(format!("the server gave no answer: {reason}")),
+        Stop::Refused(error)
+            if matches!(
+                error.kind,
+                ApiErrorKind::Unauthorized | ApiErrorKind::NotFound
+            ) =>
+        {
+            unavailable(format!("the server refused: {error}"))
+        }
         Stop::Refused(error) => failed(format!("the server refused: {error}")),
     }
 }
@@ -480,7 +504,7 @@ impl Executor for ApiExecutor<'_> {
 
         // From here on the call has happened and has to be accounted for:
         // nothing below returns an error.
-        let (status, end) = status_of(&session.stop, api, model.invalid.as_deref());
+        let (status, end) = status_of(&session.stop, session.turns, api, model.invalid.as_deref());
         model.log.line(&format!(
             "ended as {} after {} turns, {} calls and {} questions, with room made {} times: {}",
             session.stop.name(),

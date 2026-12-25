@@ -71,6 +71,11 @@ pub(crate) enum Act {
     BuildLimitedOnce,
     /// The builder cannot be started the first time.
     BuildCannotStartOnce,
+    /// The model server of the builder is away for the first eight calls,
+    /// which is longer than a step may fail.
+    BuildServerAway,
+    /// The model server breaks off in the middle of every call.
+    BuildServerBreaksOff,
     /// The builder's call kills the engine, every time.
     BuildKillsEngine,
     /// An operator asks for a pause while the builder is at work.
@@ -464,6 +469,23 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
         Act::BuildLimitedOnce if first_time("limited") => {
             return Ok(AgentStatus::RateLimited {
                 until: sim.now().checked_add(Duration::from_secs(600)),
+            });
+        }
+        Act::BuildServerAway => {
+            let calls = sim.inner.borrow().audit.agent_calls[&(iter, "build")];
+            if calls <= 8 {
+                return Ok(AgentStatus::Unavailable {
+                    reason: "the server gave no answer: connection refused".to_owned(),
+                    answered: false,
+                });
+            }
+            write(&path, &good)?;
+        }
+        Act::BuildServerBreaksOff => {
+            write(&path, "half a line")?;
+            return Ok(AgentStatus::Unavailable {
+                reason: "the server gave no answer: the connection was reset".to_owned(),
+                answered: true,
             });
         }
         Act::BuildCannotStartOnce if first_time("could not start") => {

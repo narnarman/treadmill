@@ -933,6 +933,39 @@ fn a_usage_limit_is_waited_out_and_the_same_call_made_again() {
 }
 
 #[test]
+fn a_model_server_that_is_away_is_waited_for_and_costs_nothing_but_time() {
+    let run = around(Act::BuildServerAway);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    // Eight calls found nobody and the ninth did the work, as the first
+    // attempt at it.
+    assert_eq!(run.calls(2, Phase::Build), 9);
+    assert!(run.step_result(2, "build.agent.2").is_none());
+    assert_eq!(run.ledger.checker().highest_attempt, 1);
+    let events = run.ledger.events.as_ref().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::StepFailed { .. }))
+    );
+    let waits = events
+        .iter()
+        .filter(|event| matches!(event, Event::WaitSet { reason, .. } if reason == WAIT_ERROR))
+        .count();
+    assert_eq!(waits, 8);
+}
+
+#[test]
+fn a_model_server_that_keeps_breaking_off_is_given_up_after_a_while() {
+    let run = around(Act::BuildServerBreaksOff);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
+    assert_eq!(
+        run.failure(2, Phase::Build),
+        Some(FailureKind::ExecutorError)
+    );
+    assert_eq!(run.calls(2, Phase::Build), 5);
+}
+
+#[test]
 fn an_agent_that_cannot_be_started_is_tried_again_later() {
     let run = around(Act::BuildCannotStartOnce);
     assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
@@ -2117,6 +2150,7 @@ die_everywhere! {
     dying_anywhere_while_nothing_is_built_changes_nothing: BuildNothing,
     dying_anywhere_while_the_builder_goes_back_and_forth_changes_nothing: BuildFlipFlop,
     dying_anywhere_in_a_second_build_attempt_changes_nothing: BuildFixedOnSecondTry,
+    dying_anywhere_while_the_model_server_breaks_off_changes_nothing: BuildServerBreaksOff,
     dying_anywhere_while_the_slow_gate_fails_changes_nothing: BuildFailsExperiment,
     dying_anywhere_while_a_change_is_left_to_a_person_changes_nothing: BuildTouchesProtected,
     dying_anywhere_while_a_person_merges_changes_nothing: BuildDeletesTest,
