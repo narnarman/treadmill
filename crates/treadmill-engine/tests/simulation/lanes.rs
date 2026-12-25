@@ -16,7 +16,7 @@ use treadmill_engine::TickEnd;
 use treadmill_engine::ports::{Host, Ledger};
 
 use crate::agents::{self, Act};
-use crate::{Dice, End, Run, config, drawn, steered, with_metrics, with_mirror};
+use crate::{Dice, End, Run, config, drawn, long_run_of, steered, with_metrics, with_mirror};
 
 /// `config` with `lanes` lanes.
 fn with_lanes(config: &str, lanes: u32) -> String {
@@ -760,4 +760,26 @@ fn a_panic_in_a_lane_reaches_whoever_ticks() {
     // What the others did is on record, and they let go on purpose.
     let state = run.ledger.state();
     assert!(!state.open.is_empty());
+}
+
+/// [`long_run_of`] with four lanes. The checker looks at every record: no
+/// more iterations are open than there are lanes, and no two have the same
+/// item.
+fn long_run_with_four_lanes(iterations: u64) {
+    let mut run = Run::build(&plain(4), drawn(4242), false);
+    run.options.turns = Some(4242);
+    let run = long_run_of(run, iterations);
+    assert_eq!(run.ledger.checker().most_open, 4);
+}
+
+#[test]
+fn two_thousand_iterations_in_four_lanes_stay_in_bounds() {
+    long_run_with_four_lanes(2_000);
+}
+
+/// The long version, for a release build.
+#[test]
+#[ignore = "takes minutes without optimisation"]
+fn a_hundred_thousand_iterations_in_four_lanes_stay_in_bounds() {
+    long_run_with_four_lanes(100_000);
 }

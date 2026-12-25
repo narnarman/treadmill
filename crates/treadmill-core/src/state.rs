@@ -30,7 +30,13 @@ pub const MAX_STEP_KEY_LEN: usize = 128;
 /// same state. **Raise this number with every change to `apply` or to the
 /// state's fields that makes it fold old records differently**, so that
 /// states written before the change are replayed and not trusted.
-pub const STATE_VERSION: u32 = 4;
+pub const STATE_VERSION: u32 = 5;
+
+/// For how many backlog items the state remembers that they failed. Most
+/// items that fail once are never heard of again, because the iteration
+/// that wrote them was turned down with them, and a campaign goes on for as
+/// long as it is left alone.
+pub const MAX_FAILED_ITEMS: usize = 256;
 
 /// Everything the engine knows about a campaign.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -128,7 +134,9 @@ pub struct WorkHistory {
     /// An item that is not here has not failed.
     ///
     /// Only failures that say something about the item count: see
-    /// [`CampaignState::apply`] on `iteration.finished`.
+    /// [`CampaignState::apply`] on `iteration.finished`. There are never
+    /// more than [`MAX_FAILED_ITEMS`]: whichever failed least often is
+    /// forgotten for one that failed now.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub item_failures: BTreeMap<String, u32>,
     /// The kind of work of the last merged iteration, and how many merged
@@ -327,8 +335,25 @@ impl WorkHistory {
                 if blamed {
                     let count = self.item_failures.entry(item.to_owned()).or_insert(0);
                     *count = count.saturating_add(1);
+                    self.forget_what_failed_least(item);
                 }
             }
+        }
+    }
+
+    /// Keeps the number of failed items in bounds. `item` stays.
+    fn forget_what_failed_least(&mut self, item: &str) {
+        while self.item_failures.len() > MAX_FAILED_ITEMS {
+            let least = self
+                .item_failures
+                .iter()
+                .filter(|(other, _)| other.as_str() != item)
+                .min_by_key(|(_, failures)| **failures)
+                .map(|(other, _)| other.clone());
+            let Some(least) = least else {
+                return;
+            };
+            self.item_failures.remove(&least);
         }
     }
 }
@@ -1737,6 +1762,30 @@ mod tests {
             &worked_on(1, "item", "feature", IterationOutcome::Escalated, None),
         );
         assert_eq!(state.work.failures_of("item"), 0);
+    }
+
+    #[test]
+    fn of_many_items_that_failed_those_that_failed_most_are_remembered() {
+        let mut state = created();
+        let gates = Some((Phase::Experiment, FailureKind::GateFailed));
+        let last = u64::try_from(MAX_FAILED_ITEMS).unwrap() + 40;
+        for iter in 1..=last {
+            // The first two iterations are about the same item, whose name
+            // is the first of all.
+            let item = if iter <= 2 {
+                "a-stubborn-one".to_owned()
+            } else {
+                format!("task-{iter:06}")
+            };
+            apply_all(
+                &mut state,
+                &worked_on(iter, &item, "bug", IterationOutcome::Abandoned, gates),
+            );
+        }
+        assert_eq!(state.work.item_failures.len(), MAX_FAILED_ITEMS);
+        assert_eq!(state.work.failures_of("a-stubborn-one"), 2);
+        assert_eq!(state.work.failures_of(&format!("task-{last:06}")), 1);
+        assert_eq!(state.work.failures_of("task-000003"), 0);
     }
 
     #[test]
