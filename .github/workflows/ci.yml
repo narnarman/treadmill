@@ -171,6 +171,8 @@ jobs:
       - run: cargo "+$LINT_TOOLCHAIN" doc --workspace --no-deps --document-private-items --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      # What the documents tell people to type still works.
+      - run: scripts/check-docs.sh
 
   deny:
     name: dependencies

@@ -1,0 +1,14 @@
+name: 제안 / Idea
+description: 있으면 좋겠는 것, 바꾸고 싶은 결정
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 어떤 문제를 풀려고 하나요
+      description: 하려던 일과 지금 막히는 곳. English is fine.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 생각해 둔 방법이 있으면
