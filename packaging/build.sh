@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds what is handed out: one archive for each target, with a binary
 # that needs no library of the system, its manual pages, the completion
-# scripts, the systemd units and the licenses of what is linked in.
+# scripts, the systemd units and the licenses of what is linked in. Beside
+# it goes a list of what the binary is made of (an SBOM, CycloneDX).
 #
 #   packaging/build.sh [--target TRIPLE]... [--out DIR]
 #
@@ -23,7 +24,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --target) targets+=("$2"); shift 2 ;;
         --out) out=$2; shift 2 ;;
-        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "build: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -70,6 +71,7 @@ for target in "${targets[@]}"; do
     cp -r packaging/systemd packaging/sysusers packaging/tmpfiles "$tree/"
     cp README.md docs/guide/cli.md "$tree/"
     python3 packaging/third-party.py "$target" > "$tree/THIRD-PARTY.txt"
+    python3 packaging/sbom.py "$target" > "$out/$name.cdx.json"
     # The standard library and its notices come from the same toolchain.
     cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \
         "$tree/THIRD-PARTY-rust-library.html"
@@ -80,4 +82,4 @@ for target in "${targets[@]}"; do
         --format=ustar -C "$work" -cf - "$name" | gzip -9n > "$out/$name.tar.gz"
 done
 
-(cd "$out" && sha256sum -- treadmill-"$version"-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+(cd "$out" && sha256sum -- treadmill-"$version"-*.tar.gz treadmill-"$version"-*.cdx.json > SHA256SUMS && cat SHA256SUMS)

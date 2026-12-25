@@ -84,17 +84,19 @@ LoadCredential=forge-token:/etc/treadmill/credentials/%i.token
 2. 대상별 빌드, 패키지 생성
 3. 설치 테스트: 깨끗한 컨테이너에 RPM을 설치하고 `treadmill doctor`와 `local` 포지 캠페인 한 바퀴
 4. 체크섬 파일, 서명, SBOM, 출처 증명 생성
-5. 릴리즈 페이지 게시, COPR 빌드 요청, 컨테이너 이미지 게시, crates.io 게시
+5. 릴리즈 페이지 초안 만들기. 공개는 소유자가 초안을 읽고 누른다
 6. 변경 기록에서 릴리즈 노트 생성
+
+1~6은 `.github/workflows/release.yml`이 한다(M8 3부). COPR, crates.io, 컨테이너 이미지의 게시는 아직 넣지 않았다. 워크플로를 손으로 띄우면(`Run workflow`) 릴리즈를 만들지 않는 예행이 된다.
 
 | 항목 | 수단 |
 |---|---|
 | 체크섬 | `SHA256SUMS` |
 | 서명 | 키 없는 서명(sigstore) 또는 오프라인 키. RPM은 GPG 서명. [13](13-open-decisions.md) 참고 |
 | SBOM | CycloneDX 형식 |
-| 출처 증명 | 빌드 워크플로가 생성하는 증명(SLSA 수준은 M8에서 정함) |
+| 출처 증명 | GitHub의 산출물 증명(`gh attestation verify`). SLSA 빌드 수준 2에 해당한다. 수준 3은 빌드를 재사용 워크플로로 떼어 내야 한다 |
 
-사람이 하는 일은 태그를 만드는 것과 릴리즈 노트를 확인하는 것뿐이다.
+사람이 하는 일은 넷이다. `Cargo.toml`의 버전과 `CHANGELOG.md`의 그 버전 절을 고친 PR을 병합하고, 태그를 밀고, 초안을 읽고, 공개를 누른다. 태그와 `Cargo.toml`의 버전이 다르거나 변경 기록에 그 버전이 없으면 워크플로가 처음에 멈춘다.
 
 ## 5. 버전 정책
 
