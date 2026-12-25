@@ -67,6 +67,7 @@ fn reply() -> impl Strategy<Value = Reply> {
                     completion,
                     cached: None,
                 }),
+                thinking_bytes: 0,
             }
         })
 }

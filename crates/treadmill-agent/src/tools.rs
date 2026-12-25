@@ -435,6 +435,11 @@ impl Toolbox {
         if meta.is_dir() {
             return Err(format!("`{raw}` is a directory; use list_dir"));
         }
+        // To open a named pipe is to wait for somebody to write into it,
+        // and nothing would end the wait.
+        if !meta.is_file() {
+            return Err(format!("`{raw}` is not a regular file"));
+        }
         if meta.len() > self.limits.max_file_bytes {
             return Err(format!(
                 "`{raw}` has {} bytes, and files over {} bytes are not opened here; it is \
@@ -444,7 +449,7 @@ impl Toolbox {
             ));
         }
         // The size is asked again while reading: a file can grow, and some
-        // files (in /proc, or a pipe behind a link) report no size at all.
+        // files (in /proc) report no size at all.
         let mut bytes = Vec::new();
         fs::File::open(path)
             .and_then(|file| {
@@ -964,12 +969,13 @@ impl Toolbox {
             }
         }
         let answer = self.capped(answer);
-        if outcome.end.success() {
-            ToolOutcome::Done(answer)
-        } else {
-            // The program ran and failed: that is what the model asked to
-            // learn, and still not what it hoped for.
-            ToolOutcome::Failed(answer)
+        // A program that ran to its end did what was asked, whatever it
+        // found: a test that fails is an answer, and `grep` ends with 1
+        // when there is nothing to find. The call failed only when the
+        // program did not get to its end.
+        match outcome.end {
+            End::Exited { .. } => ToolOutcome::Done(answer),
+            _ => ToolOutcome::Failed(answer),
         }
     }
 }

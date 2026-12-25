@@ -153,6 +153,7 @@ fn reply(content: &str, calls: &[(&str, &str)], tokens: Option<(u64, u64)>) -> A
             completion,
             cached: None,
         }),
+        thinking_bytes: 0,
     })
 }
 
@@ -981,6 +982,57 @@ fn a_conversation_that_gets_full_loses_its_old_results_before_the_next_question(
     );
     assert_eq!(played.session.compactions, 0);
     assert_eq!(results(&played.seen[3]), [false, false, false]);
+}
+
+#[test]
+fn a_result_the_model_has_not_seen_is_taken_out_only_when_nothing_else_helps() {
+    let limits = Limits {
+        context_window: Some(1000),
+        compact_percent: 70,
+        keep_results: 1,
+        ..Limits::default()
+    };
+    let argument = json!({"x": LONG}).to_string();
+    let calls = |count: usize, tokens| {
+        reply(
+            "",
+            &vec![("ok", argument.as_str()); count],
+            Some((tokens, 10)),
+        )
+    };
+    let results = |request: &ChatRequest| -> Vec<bool> {
+        request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool { content, .. } => Some(content.starts_with("[removed")),
+                _ => None,
+            })
+            .collect()
+    };
+    // The answer that filled the conversation made three calls at once.
+    let played = play(
+        vec![calls(1, 100), calls(3, 700), call("finish", "Done.")],
+        &limits,
+    );
+    assert_eq!(results(&played.seen[2]), [true, false, false, false]);
+
+    // The server will not take it: what was read goes first, and what was
+    // not only when the server still says no.
+    let too_long = || refused(ApiErrorKind::ContextOverflow, None);
+    let played = play(
+        vec![
+            calls(1, 100),
+            calls(3, 200),
+            too_long(),
+            too_long(),
+            call("finish", "Done."),
+        ],
+        &limits,
+    );
+    assert_eq!(played.session.stop, Stop::Finished("Done.".to_owned()));
+    assert_eq!(results(&played.seen[3]), [true, false, false, false]);
+    assert_eq!(results(&played.seen[4]), [true, true, true, false]);
 }
 
 #[test]

@@ -527,7 +527,9 @@ fn a_program_on_the_list_is_run_without_a_shell_and_its_output_comes_back() {
         "echo out; echo err >&2; pwd; exit 3\n",
     )
     .unwrap();
-    let reason = bench.failed("run", json!({"command": "sh say.sh"}));
+    // It ran to its end, so the call did what was asked: that it ended
+    // with 3 is the answer.
+    let reason = bench.done("run", json!({"command": "sh say.sh"}));
     let tree = fs::canonicalize(bench.tree()).unwrap();
     assert_eq!(
         reason,
@@ -704,6 +706,35 @@ proptest! {
             .collect();
         prop_assert_eq!(record, ["config"]);
     }
+}
+
+#[test]
+fn a_pipe_in_the_tree_is_refused_and_not_waited_for() {
+    let bench = Bench::new();
+    let made = std::process::Command::new("mkfifo")
+        .arg(bench.tree().join("pipe"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    symlink("pipe", bench.tree().join("way")).unwrap();
+    for path in ["pipe", "way"] {
+        for (name, arguments) in [
+            ("read_file", json!({"path": path})),
+            (
+                "edit_file",
+                json!({"path": path, "old_text": "a", "new_text": "b"}),
+            ),
+        ] {
+            let reason = bench.failed(name, arguments);
+            assert_eq!(reason, format!("`{path}` is not a regular file"), "{name}");
+        }
+    }
+    // A search goes past it.
+    assert!(
+        bench
+            .done("search", json!({"text": "Demo"}))
+            .contains("README.md")
+    );
 }
 
 #[test]

@@ -55,7 +55,7 @@
 | `executor.<이름>.usage_parser` | `none`, `claude-json`, `codex-jsonl` | `none` | 출력에서 사용량을 읽는 방식 |
 | `executor.<이름>.env_allow` | 문자열 목록 | `[]` | 에이전트에 추가로 넘길 환경 변수 **이름**. `openai-compat`에서는 모델이 `run`으로 띄운 프로그램에 넘긴다. 이때 `api_key_env`의 변수는 적을 수 없다. 값을 적으면 오류이고, 오류 문구는 그 값을 다시 찍지 않는다 |
 | `executor.<이름>.timeout` | 시간 | `"45m"` | 호출 하나의 최대 실행 시간. 예산에 남은 시간이 더 짧으면 그쪽이 적용된다 |
-| `executor.<이름>.idle_timeout` | 시간 | 없음. `openai-compat`은 `"10m"` | 출력이 이만큼 없으면 멈춘 것으로 보고 끝낸다. 프리셋은 `"15m"`. `openai-compat`에서는 서버가 이만큼 한 바이트도 보내지 않으면 그 질문을 끝내고 다시 묻는다 |
+| `executor.<이름>.idle_timeout` | 시간 | 없음. `openai-compat`은 `"10m"` | 출력이 이만큼 없으면 멈춘 것으로 보고 끝낸다. 프리셋은 `"15m"`. `openai-compat`에서는 서버가 이만큼 한 바이트도 보내지 않으면 그 질문을 끝내고 다시 묻는다. `stream = false`면 답이 다 될 때까지 조용한 것이 정상이라 적용하지 않는다 |
 | `executor.<이름>.max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
 | `executor.<이름>.limit_patterns` | 문자열 목록 | `[]` | 실패한 호출의 끝에 이 문구가 있으면 실패가 아니라 한도로 본다. 20개 이하, 각 200바이트 이하. 빈 문구는 오류 |
 | `executor.<이름>.base_url` | 문자열 | `openai-compat`에서 필수 | 서버 주소. `/chat/completions` 앞까지다. 예: `http://127.0.0.1:11434/v1`. `https://`이거나 이 기계(`127.0.0.1`, `localhost`, `[::1]`)의 `http://`여야 한다. 사용자나 비밀번호가 든 주소는 오류다 |

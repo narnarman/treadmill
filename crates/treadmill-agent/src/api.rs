@@ -251,15 +251,23 @@ impl Model for WireModel<'_> {
                         usage.prompt, usage.completion
                     )
                 });
-                let cut = if reply.finish == Finish::Length {
-                    ", cut off at the limit on one answer"
+                // What it thought is not kept. That it did explains where
+                // the time and the tokens went.
+                let thought = if reply.thinking_bytes == 0 {
+                    String::new()
                 } else {
-                    ""
+                    format!(", {} bytes of thinking", reply.thinking_bytes)
+                };
+                let ended = match &reply.finish {
+                    Finish::Length => ", cut off at the limit on one answer".to_owned(),
+                    Finish::Other(reason) => format!(", ended as {reason:?}"),
+                    Finish::Missing => ", ended without a reason".to_owned(),
+                    Finish::Stop | Finish::ToolCalls => String::new(),
                 };
                 if calls.is_empty() {
-                    format!("an answer without a call{tokens}{cut}")
+                    format!("an answer without a call{tokens}{thought}{ended}")
                 } else {
-                    format!("calls {}{tokens}{cut}", calls.join(", "))
+                    format!("calls {}{tokens}{thought}{ended}", calls.join(", "))
                 }
             }
             Asked::Cut => "the answer stopped before it was finished".to_owned(),
@@ -462,7 +470,8 @@ impl Executor for ApiExecutor<'_> {
             wire: self.wire,
             url: api.chat_url(),
             key: self.key.as_deref(),
-            stall: config.idle_timeout,
+            // An answer in one piece is silent until it is whole.
+            stall: config.idle_timeout.filter(|_| api.stream),
             plain_http: api.allow_plain_http,
             scratch: &wire_scratch,
             log: Log(log),

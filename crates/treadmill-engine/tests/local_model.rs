@@ -453,8 +453,8 @@ fn a_key_that_the_server_repeats_is_not_written_down() {
 #[test]
 fn an_answer_cut_off_at_its_limit_is_on_record_as_that() {
     let body = json!({
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""},
-                     "finish_reason": "length"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "",
+                     "reasoning_content": "Hmm, let me see."}, "finish_reason": "length"}],
         "usage": {"prompt_tokens": 400, "completion_tokens": 64, "total_tokens": 464,
                   "prompt_tokens_details": {"cached_tokens": 300}}
     });
@@ -476,8 +476,8 @@ fn an_answer_cut_off_at_its_limit_is_on_record_as_that() {
     let log = desk.record("stderr");
     assert!(
         log.contains(
-            "an answer without a call, 400 tokens in (300 cached) and 64 out, cut off at the \
-             limit on one answer"
+            "an answer without a call, 400 tokens in (300 cached) and 64 out, 16 bytes of \
+             thinking, cut off at the limit on one answer"
         ),
         "{log}"
     );
@@ -615,6 +615,34 @@ fn a_server_that_falls_silent_is_given_up_and_asked_again() {
         "{}",
         desk.record("stderr")
     );
+}
+
+#[test]
+fn an_answer_in_one_piece_may_take_longer_than_a_silence() {
+    // Nothing comes before the answer is whole, so the silence says
+    // nothing about the server.
+    let whole = json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": null,
+        "tool_calls": [{"id": "call_1", "type": "function",
+            "function": {"name": "finish", "arguments": "{\"summary\": \"Done.\"}"}}]}}]});
+    let server = Server::start(vec![Play::Late(
+        Duration::from_secs(4),
+        http(
+            "200 OK",
+            &["Content-Type: application/json"],
+            &whole.to_string(),
+        ),
+    )]);
+    let desk = Desk::new();
+    let outcome = desk.call(
+        Desk::executor(
+            &server.base_url,
+            "stream = false\nidle_timeout = \"1s\"\ntimeout = \"40s\"\n",
+        ),
+        &Cancel::new(),
+    );
+    assert_eq!(outcome.status, AgentStatus::Completed);
+    assert_eq!(server.bodies().len(), 1);
 }
 
 #[test]
