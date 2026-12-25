@@ -45,7 +45,7 @@ pub struct CampaignState {
     /// The iterations in progress, by number. A campaign that works on one
     /// thing at a time has at most one; one with several lanes has at most
     /// one for each lane. The state does not know how many lanes there
-    /// are: whoever starts iterations does ([`crate::decide`]).
+    /// are: whoever starts iterations does ([`crate::decide()`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub open: BTreeMap<u64, IterationState>,
     /// What the campaign is waiting for, if anything.

@@ -357,8 +357,16 @@ pub fn mask_secrets(text: &str, known: &[&[u8]]) -> Option<String> {
             if at >= lines.len() {
                 continue;
             }
-            let to_the_end = finding.rule == "private-key"
-                || (finding.rule == KNOWN_SECRET_RULE && across_lines);
+            // The scan stops at so many findings, and the one it stopped
+            // at can share its line with the beginning of something that
+            // has lines of its own. The line is looked at by itself: a
+            // line has fewer kinds of finding than the scan lists.
+            let goes_on =
+                |rule: &str| rule == "private-key" || (rule == KNOWN_SECRET_RULE && across_lines);
+            let to_the_end = goes_on(finding.rule)
+                || scan_secrets(lines[at].as_bytes(), known)
+                    .iter()
+                    .any(|found| goes_on(found.rule));
             if to_the_end {
                 lines.truncate(at);
                 lines.push(MASKED_REST);
@@ -644,9 +652,35 @@ mod tests {
         );
         assert!(masked.starts_with("top\n") && masked.ends_with("\nbottom\n"));
 
+        // The scan lists so many findings and no more. When the last one
+        // it lists stands on the line where a private key begins, the key
+        // goes all the same.
+        let key_line = format!("{} PRIVATE KEY-----", ["-----BEGIN", " RSA"].concat());
+        let crowded: String = (0..MAX_FINDINGS - 1)
+            .map(|line| format!("{line}: {}\n", token("ghp_", 'c', 36)))
+            .collect();
+        let capped = format!(
+            "{crowded}last: {} {key_line}\nMIIEvQIBADANBg\nkqhkiG9w0BAQEF\n",
+            token("ghp_", 'd', 36)
+        );
+        assert_eq!(
+            scan_secrets(capped.as_bytes(), &[]).len(),
+            MAX_FINDINGS,
+            "the sample has to fill the list before the key"
+        );
+        assert!(
+            scan_secrets(capped.as_bytes(), &[])
+                .iter()
+                .all(|finding| finding.rule != "private-key")
+        );
+        let masked = mask_secrets(&capped, &[]).unwrap();
+        assert!(!masked.contains("MIIEvQIBADANBg"), "{masked}");
+        assert!(masked.ends_with(&format!("\n{MASKED_REST}")), "{masked}");
+        assert_eq!(masked.lines().count(), MAX_FINDINGS);
+
         // What is put in place of a line is no finding itself, and what
         // comes out has none.
-        for text in [text, key, many] {
+        for text in [text, key, many, capped] {
             let masked = mask_secrets(&text, &known).unwrap();
             assert!(scan_secrets(masked.as_bytes(), &known).is_empty());
             assert_eq!(mask_secrets(&masked, &known), None);
