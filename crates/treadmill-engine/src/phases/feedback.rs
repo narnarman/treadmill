@@ -9,6 +9,8 @@
 //! feedback.report      the report exists, the backlog item is marked done
 //! feedback.commit      report and backlog become one more commit
 //! feedback.scan        the change is searched for credentials once more
+//! feedback.sync.0      what has reached the base branch since the plan is
+//!                      taken into the branch
 //! feedback.push
 //! then, up to three rounds:
 //!   feedback.gates.<r>   all gates, when the head is not covered by a
@@ -24,7 +26,29 @@
 //!                        branch, and the next round judges the result
 //! ```
 //!
-//! After a phase that failed there is nothing to merge:
+//! # Several lanes
+//!
+//! With several lanes the base branch usually has moved by the time an
+//! iteration gets here, because another one was merged. So the base branch
+//! is taken in before the first look at the final commit, and not only
+//! after the forge has refused it: the gates and the forge's checks then
+//! run once, on what would be merged. A change that conflicts with the base
+//! branch is still put to the policy first, because a change that is a
+//! person's to decide is not the engine's to close.
+//!
+//! Only one iteration is in this phase at a time, but while one waits for
+//! the forge's checks another may be merged. That is allowed once: an
+//! iteration that was sent back because the base branch moved
+//! holds the line until it is done ([`holds_the_line`]). Otherwise the one
+//! with the slowest checks would be overtaken until its rounds are used up.
+//!
+//! A change that is closed because of what came in ahead of it says so in
+//! `feedback.close` (`outrun`). When it was the campaign's own work that
+//! came in, that is no failure: see [`IterationState::came_second`].
+//!
+//! # After a phase that failed
+//!
+//! There is nothing to merge:
 //!
 //! ```text
 //! feedback.close       an open change is closed
@@ -108,9 +132,9 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use treadmill_core::{
-    BacklogItem, Concern, Disposition, Event, FailureKind, ItemSource, ItemStatus, IterationState,
-    MAX_ITEM_BYTES, MergeDecision, MergeInput, PathChange, Phase, PhaseOutcome, PhaseState,
-    StepState, Timestamp, WAIT_CHECKS, evaluate, set_source, set_status,
+    BacklogItem, CLOSE_STEP, CampaignState, Concern, Disposition, Event, FailureKind, ItemSource,
+    ItemStatus, IterationState, MAX_ITEM_BYTES, MergeDecision, MergeInput, PathChange, Phase,
+    PhaseOutcome, PhaseState, StepState, Timestamp, WAIT_CHECKS, evaluate, set_source, set_status,
 };
 use treadmill_forge::{
     ChangeId, ChangeSpec, ChangeState, CheckState, Forge as _, ForgeError, MergeRequest,
@@ -155,6 +179,10 @@ fn check_names(names: &[String]) -> String {
 /// The step that notes that a step after the merge failed for good, and
 /// what the iteration ends as because of it.
 const GAVE_UP: &str = "feedback.gave_up";
+
+/// The step that takes in the base branch before the final commit is
+/// judged.
+const CATCH_UP_STEP: &str = "feedback.sync.0";
 
 /// The steps that follow a merge, in the order they are gone through.
 const AFTER_MERGE: [&str; 7] = [
@@ -252,6 +280,108 @@ fn deciding_merge(iteration: &IterationState) -> bool {
 /// branch, and that is not put off for a request to rest.
 pub(crate) fn merge_was_asked_for(iteration: &IterationState) -> bool {
     own_merge(iteration).is_some() || deciding_merge(iteration)
+}
+
+/// Whether the change of an open iteration was sent back once because the
+/// base branch had moved, and nothing has become of it yet.
+fn was_overtaken(iteration: &IterationState) -> bool {
+    iteration.disposition.is_none()
+        && merge_steps(iteration).any(|step| {
+            matches!(step, StepState::Done { result }
+                if result["result"].as_str() == Some("behind"))
+        })
+}
+
+/// The open iteration that has asked the forge to merge its change and has
+/// not said yet that the base branch is sound with it.
+pub(crate) fn landing(state: &CampaignState) -> Option<u64> {
+    state
+        .open
+        .values()
+        .find(|iteration| {
+            merge_was_asked_for(iteration)
+                && matches!(
+                    iteration.disposition,
+                    None | Some(Disposition::Escalated | Disposition::Broken)
+                )
+        })
+        .map(|iteration| iteration.iter)
+}
+
+/// The open iteration that no other may get ahead of on the way to the
+/// base branch, when there is one: the one whose merge is not over, or else
+/// the one that was sent back already because the base branch had moved.
+/// There is one answer, so two iterations never stand back for each other.
+#[must_use]
+pub fn holds_the_line(state: &CampaignState) -> Option<u64> {
+    landing(state).or_else(|| {
+        state
+            .open
+            .values()
+            .find(|iteration| was_overtaken(iteration))
+            .map(|iteration| iteration.iter)
+    })
+}
+
+/// A change on its way to the base branch.
+struct Candidate {
+    /// The commit of the base branch it is judged against.
+    base: Oid,
+    /// The commit that would be merged.
+    head: Oid,
+    /// Whether `head` took in work the experiment has not seen.
+    joined: bool,
+    /// Why the change cannot be merged onto `base`, when it cannot.
+    clash: Option<String>,
+}
+
+/// Merges the commit `base`, which the repository holds, into the branch of
+/// the iteration, whose last commit on record is `head`. The branch may be
+/// further than that already: an engine that died in this step had taken
+/// the base in.
+fn take_in(
+    run: &Run<'_, '_>,
+    iter: u64,
+    head: &Oid,
+    base: &Oid,
+    message: &str,
+) -> Result<Value, Flow> {
+    let workspace = run.world.workspace;
+    workspace.ensure_tree(iter, head)?;
+    let at = workspace.restore(iter)?;
+    let (result, now) = match workspace.take_in(iter, base, message)? {
+        TakeIn::Conflict { paths } => {
+            return Ok(json!({
+                "result": "conflict",
+                "paths": paths
+                    .iter()
+                    .take(20)
+                    .map(|path| clip(path, 200))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        TakeIn::UpToDate if at == *head => ("up_to_date", at),
+        TakeIn::UpToDate => ("merged", at),
+        TakeIn::Merged { commit } => ("merged", commit),
+    };
+    Ok(json!({"result": result, "head": now.as_str()}))
+}
+
+/// What the result of a step that took in the base branch says about a
+/// conflict.
+fn clash(synced: &Value) -> Option<String> {
+    (synced["result"].as_str() == Some("conflict")).then(|| {
+        let paths: Vec<&str> = synced["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        format!(
+            "the base branch moved, and the change conflicts with it in: {}",
+            paths.join(", ")
+        )
+    })
 }
 
 impl Run<'_, '_> {
@@ -398,11 +528,42 @@ impl Run<'_, '_> {
 
     fn close(&mut self, iter: u64, id: &ChangeId, reason: &str) -> Result<Disposition, Flow> {
         let reason = clip(reason, 500);
-        self.step(iter, "feedback.close", json!({"reason": reason}), |run| {
+        self.step(iter, CLOSE_STEP, json!({"reason": reason}), |run| {
             run.forge()?.close(id, &reason)?;
             Ok(json!({"reason": reason}))
         })?;
         Ok(Disposition::Closed)
+    }
+
+    /// Closes a change whose work had passed, because of what has reached
+    /// the base branch since, and says so in the result of the step.
+    fn close_outrun(
+        &mut self,
+        iter: u64,
+        id: &ChangeId,
+        reason: &str,
+    ) -> Result<Disposition, Flow> {
+        let reason = clip(reason, 500);
+        self.step(iter, CLOSE_STEP, json!({"reason": reason}), |run| {
+            run.forge()?.close(id, &reason)?;
+            Ok(json!({"reason": reason, "outrun": true}))
+        })?;
+        Ok(Disposition::Closed)
+    }
+
+    /// Closes a change that did not pass on its final commit.
+    fn turn_down(
+        &mut self,
+        iter: u64,
+        id: &ChangeId,
+        joined: bool,
+        reason: &str,
+    ) -> Result<Disposition, Flow> {
+        if joined {
+            self.close_outrun(iter, id, reason)
+        } else {
+            self.close(iter, id, reason)
+        }
     }
 
     /// Hands the change to a person: it stops being a draft, and a comment
@@ -553,6 +714,8 @@ impl Run<'_, '_> {
         if let Some(found) = findings_text(&scan).or_else(|| refused_text(&scan)) {
             return self.close(iter, &id, &format!("{found}; the commit was not pushed"));
         }
+        let candidate = self.catch_up(iter, base, head)?;
+        let head = candidate.head.clone();
         self.step(
             iter,
             "feedback.push",
@@ -563,7 +726,68 @@ impl Run<'_, '_> {
             },
         )?;
 
-        self.merge_rounds(iter, &accepted, &id, &branch, base, head)
+        self.merge_rounds(iter, &accepted, &id, &branch, candidate)
+    }
+
+    /// Takes what has reached the base branch since the plan into the
+    /// branch, before the final commit is judged. A conflict leaves the
+    /// branch as it is.
+    fn catch_up(&mut self, iter: u64, base: Oid, head: Oid) -> Result<Candidate, Flow> {
+        // An engine that did not know this step may have pushed the branch,
+        // and what follows is on record for that commit.
+        if self.step_state(CATCH_UP_STEP).is_none() && self.step_state("feedback.push").is_some() {
+            return Ok(Candidate {
+                base,
+                head,
+                joined: false,
+                clash: None,
+            });
+        }
+        let message = self.sync_message(iter)?;
+        let synced = self.step(iter, CATCH_UP_STEP, json!({"head": head.as_str()}), |run| {
+            let workspace = run.world.workspace;
+            let now = match workspace.fetch_base()? {
+                Some(now) if now != base => now,
+                _ => {
+                    return Ok(json!({
+                        "result": "up_to_date",
+                        "base": base.as_str(),
+                        "head": head.as_str(),
+                    }));
+                }
+            };
+            let mut synced = take_in(run, iter, &head, &now, &message)?;
+            synced["base"] = json!(now.as_str());
+            Ok(synced)
+        })?;
+        let clash = clash(&synced);
+        if clash.is_some() {
+            return Ok(Candidate {
+                base,
+                head,
+                joined: false,
+                clash,
+            });
+        }
+        let (Some(base), Some(head)) = (oid_of(&synced, "base"), oid_of(&synced, "head")) else {
+            return Err(Flow::failed(
+                FailureKind::Internal,
+                "taking in the base branch left no commit on record",
+            ));
+        };
+        Ok(Candidate {
+            base,
+            head,
+            joined: synced["result"].as_str() == Some("merged"),
+            clash: None,
+        })
+    }
+
+    fn sync_message(&self, iter: u64) -> Result<String, Flow> {
+        Ok(format!(
+            "Take in the base branch\n\nIteration: {iter}\nCampaign: {}\n",
+            self.loaded()?.campaign
+        ))
     }
 
     /// Makes sure the report exists and marks the backlog item as done.
@@ -796,9 +1020,14 @@ impl Run<'_, '_> {
         accepted: &Accepted,
         id: &ChangeId,
         branch: &str,
-        mut base: Oid,
-        mut head: Oid,
+        candidate: Candidate,
     ) -> Result<Disposition, Flow> {
+        let Candidate {
+            mut base,
+            mut head,
+            mut joined,
+            clash: at_odds,
+        } = candidate;
         let campaign = self.loaded()?.campaign.clone();
         let message = format!(
             "{}\n\n{}\n\nItem: {}\nCampaign: {campaign}\n",
@@ -830,13 +1059,14 @@ impl Run<'_, '_> {
                     run.judge(iter, at, &base, &head, accepted)
                 })?;
                 if judged["verdict"].as_str() != Some("pass") {
-                    return self.close(
+                    return self.turn_down(
                         iter,
                         id,
+                        joined,
                         &format!(
                             "the gates did not pass on the final commit{}: {}",
                             // Then the base branch may be what fails them.
-                            if round > 1 {
+                            if joined {
                                 ", which took in a base branch that had moved"
                             } else {
                                 ""
@@ -851,9 +1081,10 @@ impl Run<'_, '_> {
                 // found in place.
                 let unmet = unmet_criteria(&judged);
                 if !unmet.is_empty() {
-                    return self.close(
+                    return self.turn_down(
                         iter,
                         id,
+                        joined,
                         &format!(
                             "the plan's acceptance criteria are not met on the final commit: {}",
                             unmet.join(", ")
@@ -865,9 +1096,10 @@ impl Run<'_, '_> {
                 // merged onto.
                 let worse = metric_problems(&judged);
                 if !worse.is_empty() {
-                    return self.close(
+                    return self.turn_down(
                         iter,
                         id,
+                        joined,
                         &format!(
                             "the campaign's metrics turn the final commit down: {}",
                             worse.join("; ")
@@ -912,7 +1144,7 @@ impl Run<'_, '_> {
                     }))
                 },
             )?;
-            let concerns: Vec<String> = policy["concerns"]
+            let mut concerns: Vec<String> = policy["concerns"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -920,7 +1152,10 @@ impl Run<'_, '_> {
                 .collect();
             match policy["decision"].as_str() {
                 Some("merge") => {}
-                Some("escalate") => return self.escalate(iter, id, &concerns),
+                Some("escalate") => {
+                    concerns.extend(at_odds);
+                    return self.escalate(iter, id, &concerns);
+                }
                 // The campaign takes no change of this kind, whoever looks
                 // at it: there is nothing for a person to decide.
                 _ if concerns.is_empty() => {
@@ -938,6 +1173,13 @@ impl Run<'_, '_> {
                 }
             }
 
+            // Nobody but the engine has a say in this change, and it cannot
+            // be merged as it is. The forge's checks are not waited for:
+            // some forges run none on a change that conflicts.
+            if let Some(reason) = &at_odds {
+                return self.close_outrun(iter, id, reason);
+            }
+
             self.step(iter, "feedback.ready", json!({}), |run| {
                 run.forge()?.set_draft(id, false)?;
                 Ok(json!({}))
@@ -948,9 +1190,10 @@ impl Run<'_, '_> {
                 match checked["state"].as_str() {
                     Some("passed") => {}
                     Some("failed") => {
-                        return self.close(
+                        return self.turn_down(
                             iter,
                             id,
+                            joined,
                             &format!(
                                 "the forge's checks failed on the final commit: {}",
                                 checked["failed"].as_str().unwrap_or("")
@@ -1059,56 +1302,26 @@ impl Run<'_, '_> {
                     "the forge reported a base branch that moved, without saying where to",
                 ));
             };
-            let sync_message =
-                format!("Take in the base branch\n\nIteration: {iter}\nCampaign: {campaign}\n");
+            let message = self.sync_message(iter)?;
             let synced = self.step(
                 iter,
                 &format!("feedback.sync.{round}"),
                 json!({"base": moved.as_str()}),
                 |run| {
-                    let workspace = run.world.workspace;
                     // The forge names the commit the base branch is at. The
                     // repository holds that commit only once it was
                     // fetched, and a forge that is a service elsewhere
                     // fetches nothing for the engine.
-                    workspace.fetch_base()?;
-                    workspace.ensure_tree(iter, &head)?;
-                    // The branch may be further than `head` already: an
-                    // engine that died in this step had taken the base in.
-                    let at = workspace.restore(iter)?;
-                    let (result, now) = match workspace.take_in(iter, &moved, &sync_message)? {
-                        TakeIn::Conflict { paths } => {
-                            return Ok(json!({
-                                "result": "conflict",
-                                "paths": paths
-                                    .iter()
-                                    .take(20)
-                                    .map(|path| clip(path, 200))
-                                    .collect::<Vec<_>>(),
-                            }));
-                        }
-                        TakeIn::UpToDate => ("up_to_date", at),
-                        TakeIn::Merged { commit } => ("merged", commit),
-                    };
-                    workspace.push(iter, &now)?;
-                    Ok(json!({"result": result, "head": now.as_str()}))
+                    run.world.workspace.fetch_base()?;
+                    let synced = take_in(run, iter, &head, &moved, &message)?;
+                    if let Some(now) = oid_of(&synced, "head") {
+                        run.world.workspace.push(iter, &now)?;
+                    }
+                    Ok(synced)
                 },
             )?;
-            if synced["result"].as_str() == Some("conflict") {
-                let paths: Vec<&str> = synced["paths"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                return self.close(
-                    iter,
-                    id,
-                    &format!(
-                        "the base branch moved, and the change conflicts with it in: {}",
-                        paths.join(", ")
-                    ),
-                );
+            if let Some(reason) = clash(&synced) {
+                return self.close_outrun(iter, id, &reason);
             }
             let Some(new_head) = oid_of(&synced, "head") else {
                 return Err(Flow::failed(
@@ -1118,6 +1331,7 @@ impl Run<'_, '_> {
             };
             head = new_head;
             base = moved;
+            joined = true;
         }
         // The loop returns from its last round in every branch.
         self.escalate(
@@ -1710,6 +1924,20 @@ impl Run<'_, '_> {
             told(&format!("feedback.gates.{round}"));
         }
         told("feedback.verify");
+        if let Some((synced, base)) = self
+            .done(CATCH_UP_STEP)
+            .filter(|synced| synced["result"].as_str() != Some("up_to_date"))
+            .and_then(|synced| Some((synced, oid_of(synced, "base")?)))
+        {
+            report.push_str(&format!(
+                "\nThe base branch had moved since the plan: it is at {}. {}\n",
+                base.short(12),
+                clash(synced).map_or_else(
+                    || "The final commit has it taken in.".to_owned(),
+                    |reason| format!("It was not taken in: {reason}."),
+                )
+            ));
+        }
         for round in 1..=MAX_MERGE_ROUNDS {
             if let Some(base) = self
                 .done(&format!("feedback.merge.{round}"))

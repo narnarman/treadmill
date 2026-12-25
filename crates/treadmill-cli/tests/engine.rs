@@ -1414,8 +1414,9 @@ fn a_base_branch_that_somebody_broke_meanwhile_is_named_where_the_change_is_turn
     }
     let report = bench.run_file(1, "report.md");
     assert!(
-        report.contains("## feedback.gates.2")
-            && report.contains("The base branch had moved when the change was to be merged"),
+        report.contains("## feedback.gates.1")
+            && report.contains("The base branch had moved since the plan: it is at ")
+            && report.contains(". The final commit has it taken in."),
         "{report}"
     );
 }
@@ -2981,6 +2982,11 @@ fn an_engine_that_is_killed_is_taken_over_by_the_next_tick() {
 /// A bench with three lanes whose builders wait for each other: none does
 /// its work before `together` of them have been called.
 fn bench_of_builders_who_meet(together: u32) -> Bench {
+    bench_of_builders_who_meet_and(together, "", "lanes = 3")
+}
+
+/// The same with a line of shell that every builder runs after its work.
+fn bench_of_builders_who_meet_and(together: u32, then: &str, loop_keys: &'static str) -> Bench {
     bench_with(|bench| {
         let path = bench.path("sociable.sh");
         fs::write(
@@ -2989,13 +2995,13 @@ fn bench_of_builders_who_meet(together: u32) -> Bench {
                 "#!/bin/sh\n. {:?}\nwell_outside_build\nif [ \"$phase\" = build ]; then\n    \
                  : >\"$HOME/building-$number\"\n    \
                  while [ \"$(ls \"$HOME\" | grep -c building-)\" -lt {together} ]; do\n        \
-                 sleep 0.05\n    done\n    build_well\nfi\n",
+                 sleep 0.05\n    done\n    build_well\n    {then}\nfi\n",
                 script("lib").to_str().unwrap()
             ),
         )
         .unwrap();
         Cast {
-            loop_keys: "lanes = 3",
+            loop_keys,
             ..Cast::builder(path.to_str().unwrap())
         }
     })
@@ -3025,6 +3031,44 @@ fn three_lanes_build_at_the_same_time_and_merge_one_after_the_other() {
             format!("the work of task-{iter:06}, done in iteration {iter:06}\n")
         );
     }
+}
+
+#[test]
+fn of_three_changes_to_one_file_one_is_merged_and_the_campaign_goes_on() {
+    // The three are planned from the same base branch and write the same
+    // file. One failure in a row would stop the campaign.
+    let bench = bench_of_builders_who_meet_and(
+        3,
+        "[ \"$number\" -gt 3 ] || echo \"iteration $number was here\" >src/shared.txt",
+        "lanes = 3\nbreaker_threshold = 1",
+    );
+    let tick: Value = serde_json::from_str(
+        &bench
+            .ok(&["tick", "--max-iterations", "5", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(tick["end"]["end"], "iteration_limit", "{tick}");
+    let outcomes = bench.outcomes();
+    let count = |wanted: &str| outcomes.iter().filter(|end| *end == wanted).count();
+    assert_eq!((count("merged"), count("rejected")), (3, 2), "{outcomes:?}");
+    let shared = bench.on_base("src/shared.txt").unwrap();
+    let winner = (1..=3)
+        .find(|iter| shared == format!("iteration {iter:06} was here\n"))
+        .unwrap();
+    for iter in (1..=3).filter(|iter| *iter != winner) {
+        let closed = bench.step(iter, "feedback.close");
+        assert_eq!(closed["outrun"], true, "{closed}");
+        assert_eq!(
+            closed["reason"],
+            "the base branch moved, and the change conflicts with it in: src/shared.txt"
+        );
+        assert_eq!(bench.on_base(&format!("src/task-{iter:06}.txt")), None);
+    }
+    let state = bench.status()["state"].clone();
+    assert_eq!(state["breaker"]["consecutive_failures"], 0, "{state}");
+    assert!(state["work"]["item_failures"].is_null(), "{state}");
+    bench.assert_ledger_is_sound();
 }
 
 #[test]

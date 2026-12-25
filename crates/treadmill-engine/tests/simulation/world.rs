@@ -2155,7 +2155,10 @@ impl Forge for Sim {
             };
             let first = *inner
                 .checks_first_asked
-                .entry(head_branch.to_owned())
+                .entry(match act {
+                    Some(Act::ChecksStartOver) => format!("{head_branch} at {head}"),
+                    _ => head_branch.to_owned(),
+                })
                 .or_insert(now);
             let waited = Duration::from_micros(u64::try_from(now - first).unwrap());
             let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
@@ -2167,7 +2170,7 @@ impl Forge for Sim {
                     summary.pending = names(&["ci / test"]);
                 }
                 Some(Act::ChecksSlow) if waited.is_zero() => {}
-                Some(Act::ChecksSlow) if waited < SLOW_CHECKS => {
+                Some(Act::ChecksSlow | Act::ChecksStartOver) if waited < SLOW_CHECKS => {
                     summary.pending = names(&["ci / build", "ci / test"]);
                 }
                 Some(Act::ChecksFail) if waited.is_zero() => {

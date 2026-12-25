@@ -103,6 +103,9 @@ pub struct Taken {
     pub id: String,
     /// The iteration that has it.
     pub iter: u64,
+    /// What that iteration is doing about it, in the words of its plan,
+    /// while it is open.
+    pub title: Option<String>,
 }
 
 /// What an iteration may take up, worked out from the backlog on the base
@@ -335,8 +338,16 @@ impl Candidates {
         if !self.taken.is_empty() {
             text.push_str("\nWith other iterations, and not to be planned:\n\n");
             for taken in &self.taken {
-                text.push_str(&format!("- `{}`: iteration {}\n", taken.id, taken.iter));
+                text.push_str(&format!("- `{}`: iteration {}", taken.id, taken.iter));
+                if let Some(title) = &taken.title {
+                    text.push_str(&format!(", \"{title}\""));
+                }
+                text.push('\n');
             }
+            text.push_str(
+                "\nThe same work under another name is still the same work, and only one of the \
+                 two would be merged. Where there is a choice, plan work in other files.\n",
+            );
         }
         if !self.set_aside.is_empty() {
             text.push_str("\nSet aside, and not to be planned until a person releases them:\n\n");
@@ -454,6 +465,7 @@ mod tests {
                 .map(|(id, iter)| Taken {
                     id: (*id).to_owned(),
                     iter: *iter,
+                    title: (*iter == 4).then(|| "Mend the first".to_owned()),
                 })
                 .collect()
         };
@@ -483,7 +495,8 @@ mod tests {
         let told = beside.describe();
         assert!(
             told.contains(
-                "With other iterations, and not to be planned:\n\n- `first`: iteration 4"
+                "With other iterations, and not to be planned:\n\n- `first`: iteration 4, \
+                 \"Mend the first\"\n"
             ),
             "{told}"
         );

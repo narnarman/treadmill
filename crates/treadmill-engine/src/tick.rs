@@ -34,7 +34,7 @@
 //!
 //! With `loop.lanes` above one, every phase runs in a thread of its own, and
 //! the tick itself only gives out the work: it asks
-//! [`decide_all`] what each open iteration
+//! [`decide_each`] what each open iteration
 //! needs, starts what can be started, and waits for the lanes to come back.
 //! How the lanes share the ledger and the repository is in `floor.rs`. A
 //! wait is then the affair of the iteration that waits: the tick ends only
@@ -55,10 +55,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 use treadmill_core::{
-    Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Disposition, Event,
-    ForgeConfig, HaltReason, IdleReason, Phase, PhaseOutcome, Policy, StepState, Timestamp,
-    WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide_all, rest,
-    waits_for_a_person,
+    Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
+    HaltReason, IdleReason, Phase, PhaseOutcome, Policy, StepState, Timestamp, WAIT_ERROR,
+    WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide_each, rest, waits_for_a_person,
 };
 use treadmill_forge::{ChangeState, Forge, ForgeError};
 use treadmill_git::Oid;
@@ -68,7 +67,7 @@ use crate::error::EngineError;
 use crate::floor::{FOREMAN, Floor, Held, Left};
 use crate::names::{self, CONFIG_FILE};
 use crate::outgoing::Masked;
-use crate::phases::merge_was_asked_for;
+use crate::phases::{holds_the_line, landing, merge_was_asked_for};
 use crate::ports::{
     Forges, Host, JournalMirror, Ledger, MirrorState, Runner, StopRequest, Workspace,
 };
@@ -460,16 +459,23 @@ impl<'f, 'a> Run<'f, 'a> {
         if self.ready()? == Readied::Halted {
             return Ok(None);
         }
+        // What is an iteration's alone goes by the configuration it
+        // started with.
+        let open: Vec<u64> = self.state().open.keys().copied().collect();
+        let mut own = BTreeMap::new();
+        for iter in open {
+            own.insert(iter, self.config_of(iter)?.config.policy);
+        }
         let Some(loaded) = &self.loaded else {
             return Ok(None);
         };
         // The number of lanes is the one read last: it is the campaign's,
-        // while the limits are those of the oldest iteration at work.
+        // while its other limits are those of the oldest iteration at work.
         let policy = Policy {
             lanes: self.state().lanes,
             ..loaded.config.policy
         };
-        for action in decide_all(self.state(), self.now(), &policy) {
+        for action in decide_each(self.state(), self.now(), &policy, &own) {
             if self.may_be_done_now(&action) {
                 return self.carry_out(&action, scope);
             }
@@ -507,15 +513,22 @@ impl<'f, 'a> Run<'f, 'a> {
     /// waits. No other begins to plan either: a plan starts from the base
     /// branch, and work that starts from a broken one is turned down for
     /// what somebody else did.
+    ///
+    /// An iteration that was overtaken on its way to the base branch goes
+    /// next: see [`holds_the_line`].
     fn may_be_done_now(&self, action: &Action) -> bool {
         let running = |phase: Phase| self.floor.running.values().any(|other| *other == phase);
         match action {
             Action::StartPhase { iter, phase } | Action::ResumePhase { iter, phase, .. } => {
                 !self.floor.running.contains_key(iter)
                     && match phase {
-                        Phase::Plan | Phase::Feedback => {
+                        Phase::Plan => {
                             !running(*phase)
-                                && self.landing().is_none_or(|landing| landing == *iter)
+                                && landing(self.state()).is_none_or(|landing| landing == *iter)
+                        }
+                        Phase::Feedback => {
+                            !running(*phase)
+                                && holds_the_line(self.state()).is_none_or(|first| first == *iter)
                         }
                         Phase::Build | Phase::Experiment => true,
                     }
@@ -531,22 +544,6 @@ impl<'f, 'a> Run<'f, 'a> {
             Action::Wait { .. } => !self.is_busy(),
             _ => true,
         }
-    }
-
-    /// The open iteration that has asked the forge to merge its change and
-    /// has not said yet that the base branch is sound with it.
-    fn landing(&self) -> Option<u64> {
-        self.state()
-            .open
-            .values()
-            .find(|iteration| {
-                merge_was_asked_for(iteration)
-                    && matches!(
-                        iteration.disposition,
-                        None | Some(Disposition::Escalated | Disposition::Broken)
-                    )
-            })
-            .map(|iteration| iteration.iter)
     }
 
     /// Whether the lanes should come to an end together, so that the copy of

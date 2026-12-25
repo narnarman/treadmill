@@ -28,6 +28,13 @@ struct Open {
     /// on record with another answer than that it did.
     merge_asked: bool,
     disposition: Option<Disposition>,
+    /// The forge sent the change back because the base branch had moved.
+    sent_back: bool,
+    /// The change was closed, and what the engine says was wrong with it is
+    /// what came in ahead of it.
+    came_too_late: bool,
+    /// Another iteration was merged since this one began.
+    saw_a_merge: bool,
     /// The item of the plan the iteration accepted.
     planned: Option<String>,
     /// Why the first phase that failed did.
@@ -166,6 +173,14 @@ impl Checker {
                 !matches!(phase, Phase::Plan | Phase::Feedback) || !open.is_landing(),
                 "I20: {phase} of iteration {iter} is begun, and iteration {other} has asked for \
                  its merge and not said that the base branch is sound"
+            );
+            // I22: whoever was sent back once goes next.
+            assert!(
+                phase != Phase::Feedback
+                    || !open.sent_back
+                    || open.disposition.is_some()
+                    || self.open.get(&iter).is_some_and(Open::is_landing),
+                "I22: iteration {iter} gets ahead of iteration {other}, which was sent back"
             );
         }
     }
@@ -387,9 +402,13 @@ impl Checker {
                         Event::StepIntent { .. } => open.merge_asked = true,
                         Event::StepDone { result, .. } => {
                             open.merge_asked = result["result"] == "merged";
+                            open.sent_back |= result["result"] == "behind";
                         }
                         _ => {}
                     }
+                }
+                if let (Event::StepDone { result, .. }, "feedback.close") = (event, key.as_str()) {
+                    open.came_too_late = result["outrun"] == true;
                 }
                 // I19: no plan is accepted for an item that is set aside.
                 if let (Event::StepDone { result, .. }, "plan.accept") = (event, key.as_str()) {
@@ -432,20 +451,26 @@ impl Checker {
                     open.settled.iter().all(|settled| *settled),
                     "iteration {iter} ends with a phase that never ended"
                 );
+                if *outcome == IterationOutcome::Merged {
+                    for other in self.open.values_mut() {
+                        other.saw_a_merge = true;
+                    }
+                }
                 self.outcomes.push(*outcome);
                 self.ended.insert(*iter, *outcome);
                 // What an iteration says about its item: merged, the item
                 // starts again; left to a person, nothing; failed, one
                 // more, unless the failure was the engine's or the
-                // executor's own.
-                let excused = matches!(
-                    open.first_failure,
-                    Some(
-                        FailureKind::ExecutorError
-                            | FailureKind::ResumeLimit
-                            | FailureKind::Internal
-                    )
-                );
+                // executor's own, or another iteration came first.
+                let excused = (open.came_too_late && open.saw_a_merge)
+                    || matches!(
+                        open.first_failure,
+                        Some(
+                            FailureKind::ExecutorError
+                                | FailureKind::ResumeLimit
+                                | FailureKind::Internal
+                        )
+                    );
                 if let Some(item) = open.planned {
                     match outcome {
                         IterationOutcome::Merged => {

@@ -9,8 +9,8 @@ mod experiment;
 mod feedback;
 mod plan;
 
-pub use feedback::MAX_MERGE_ROUNDS;
-pub(crate) use feedback::merge_was_asked_for;
+pub use feedback::{MAX_MERGE_ROUNDS, holds_the_line};
+pub(crate) use feedback::{landing, merge_was_asked_for};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

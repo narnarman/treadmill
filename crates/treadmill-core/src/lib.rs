@@ -73,7 +73,7 @@ pub use config::{
     is_valid_gate_name, is_valid_mirror_branch, parse_duration, parse_size, preset_names,
     preset_text,
 };
-pub use decide::{Action, IdleReason, Policy, decide, decide_all, rest};
+pub use decide::{Action, IdleReason, Policy, decide, decide_all, decide_each, rest};
 pub use event::{
     Disposition, Event, EventCodecError, FailureKind, HaltReason, IterationOutcome, PhaseOutcome,
     WAIT_BACKOFF, WAIT_CHECKS, WAIT_DAILY_BUDGET, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT,
@@ -117,7 +117,7 @@ pub use select::{
     SelectionPolicy, SetAside, Taken,
 };
 pub use state::{
-    Breaker, CampaignInfo, CampaignState, CampaignStatus, IterationState, KindStreak,
+    Breaker, CLOSE_STEP, CampaignInfo, CampaignState, CampaignStatus, IterationState, KindStreak,
     MAX_STEP_KEY_LEN, PLAN_ACCEPT_STEP, PhaseState, STATE_VERSION, Source, StepState, Totals,
     TransitionError, Wait, WorkHistory,
 };
