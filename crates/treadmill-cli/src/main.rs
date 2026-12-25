@@ -18,6 +18,7 @@ mod history;
 mod journal;
 mod notify;
 mod paths;
+mod several;
 mod signals;
 mod watchdog;
 

@@ -2492,6 +2492,282 @@ fn an_engine_that_stays_ends_on_a_signal_and_not_on_a_request_to_stop() {
     assert_eq!(wrong.code, USAGE, "{}", wrong.stderr);
 }
 
+/// Several campaigns, each with a project of its own, whose states are
+/// found by their names. They share a home, where their builders leave
+/// notes for each other.
+struct Together {
+    benches: Vec<(&'static str, Bench)>,
+}
+
+impl Together {
+    /// `does` is the shell each builder runs before its work; `$campaign`
+    /// is the name of its campaign.
+    fn new(names: &[&'static str], does: &str) -> Self {
+        let mut together = Self {
+            benches: Vec::new(),
+        };
+        for name in names {
+            let bench = Bench::unattached(&Cast::all("good"));
+            let builder = bench.path("builder.sh");
+            fs::write(
+                &builder,
+                format!(
+                    "#!/bin/sh\n. {:?}\nwell_outside_build\nif [ \"$phase\" = build ]; then\n    \
+                     campaign={name}\n    {does}\n    build_well\nfi\n",
+                    script("lib").to_str().unwrap()
+                ),
+            )
+            .unwrap();
+            let seed = bench.path("seed");
+            let config = Cast::builder(builder.to_str().unwrap())
+                .config()
+                .replace("name = \"demo\"", &format!("name = {name:?}"));
+            fs::write(seed.join("treadmill.toml"), config).unwrap();
+            bench.git(&seed, &["commit", "--quiet", "--all", "--message", "cast"]);
+            bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
+            together.benches.push((name, bench));
+            let remote = together.benches.last().unwrap().1.remote();
+            together.ok(&[
+                "init",
+                "--campaign",
+                name,
+                "--mission",
+                MISSION,
+                "--repo",
+                remote.to_str().unwrap(),
+            ]);
+        }
+        together
+    }
+
+    fn home(&self) -> PathBuf {
+        self.benches[0].1.home()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let first = &self.benches[0].1;
+        let mut command = first.command(args);
+        command
+            .env_remove("TREADMILL_STATE_DIR")
+            .env("XDG_STATE_HOME", first.path("states"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        finish(self.command(args).spawn().unwrap())
+    }
+
+    fn ok(&self, args: &[&str]) -> Run {
+        let run = self.run(args);
+        assert_eq!(run.code, OK, "{args:?}: {}\n{}", run.stdout, run.stderr);
+        run
+    }
+
+    fn status(&self, name: &str) -> Value {
+        let status = self.ok(&["status", "--campaign", name, "--json"]);
+        serde_json::from_str(&status.stdout).unwrap()
+    }
+}
+
+#[test]
+fn one_engine_keeps_several_campaigns_going_at_the_same_time() {
+    // Each builder waits until the builder of the other campaign is at the
+    // same iteration: one after the other would never end.
+    let together = Together::new(
+        &["alpha", "beta"],
+        ": >\"$HOME/$campaign-$number\"\n    \
+         until [ -e \"$HOME/alpha-$number\" ] && [ -e \"$HOME/beta-$number\" ]; do\n        \
+         sleep 0.05\n    done",
+    );
+    // A third campaign that has no repository cannot go on.
+    together.ok(&["init", "--campaign", "gamma", "--mission", MISSION]);
+    let mut manager = Manager::at(&together.benches[0].1);
+    let mut child = together
+        .command(&["run", "--all", "--poll", "200ms", "--max-iterations", "2"])
+        .env("NOTIFY_SOCKET", &manager.path)
+        .spawn()
+        .unwrap();
+    manager.wait_for("READY=1");
+    manager.wait_for("STATUS=alpha: starting | beta: starting | gamma: starting");
+    wait_for("the engine to end", || {
+        manager.heard();
+        child.try_wait().unwrap().map(|_| ())
+    });
+    let run = finish(child);
+    // It could not keep all of them going, and says so by its exit code.
+    assert_eq!(run.code, NOT_ALLOWED, "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr
+            .contains("gamma: treadmill: this campaign is not kept going any more"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("treadmill: could not keep gamma going"),
+        "{}",
+        run.stderr
+    );
+    manager.wait_for("STOPPING=1");
+    assert!(
+        manager.heard().iter().any(|heard| {
+            heard.starts_with("STATUS=alpha: ") && heard.contains(" | gamma: given up: ")
+        }),
+        "{:?}",
+        manager.heard
+    );
+
+    for (name, bench) in &together.benches {
+        let totals = together.status(name)["state"]["totals"].clone();
+        assert_eq!(totals["merged"], 2, "{name}: {totals}");
+        assert!(
+            run.stdout.contains(&format!("{name}: tick: ")),
+            "{}",
+            run.stdout
+        );
+        // The work of each is in its own project.
+        let work = bench.on_base("src/task-000002.txt").unwrap();
+        assert_eq!(work, "the work of task-000002, done in iteration 000002\n");
+    }
+    // Nobody speaks without a name.
+    assert!(
+        run.stdout
+            .lines()
+            .all(|line| line.starts_with("alpha: ") || line.starts_with("beta: ")),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn campaigns_that_take_turns_are_never_at_work_together() {
+    let together = Together::new(
+        &["alpha", "beta"],
+        "mkdir \"$HOME/at-work\" || echo together >>\"$HOME/log\"\n    \
+         echo \"$campaign $number\" >>\"$HOME/log\"\n    sleep 0.3\n    rmdir \"$HOME/at-work\"",
+    );
+    // Whose turn is over does not rest: it stands in line again.
+    let mut child = together
+        .command(&[
+            "run",
+            "alpha",
+            "beta",
+            "--poll",
+            "1h",
+            "--max-iterations",
+            "2",
+            "--at-once",
+            "1",
+            "--turn",
+            "100ms",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for("both to be done", || child.try_wait().unwrap());
+    let run = finish(child);
+    assert_eq!(run.code, OK, "{}\n{}", run.stdout, run.stderr);
+    let log = fs::read_to_string(together.home().join("log")).unwrap();
+    let mut built: Vec<&str> = log.lines().collect();
+    // Neither waited until the other had finished everything.
+    assert_ne!(
+        built[0].split(' ').next(),
+        built[1].split(' ').next(),
+        "{log}"
+    );
+    built.sort_unstable();
+    assert_eq!(
+        built,
+        ["alpha 000001", "alpha 000002", "beta 000001", "beta 000002"]
+    );
+    assert!(
+        run.stdout.contains("time limit"),
+        "no turn was ever over: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_campaign_that_rests_leaves_its_turn_to_the_others() {
+    let together = Together::new(&["alpha", "beta"], "");
+    // There is nothing to do for this one, for as long as nobody resumes
+    // it, and it is the first in line.
+    together.ok(&["pause", "--campaign", "alpha"]);
+    let child = together
+        .command(&["run", "--all", "--poll", "1h", "--at-once", "1"])
+        .spawn()
+        .unwrap();
+    wait_for("the other one to get its work done", || {
+        let merged = together.status("beta")["state"]["totals"]["merged"].as_u64();
+        (merged >= Some(1)).then_some(())
+    });
+    signal("TERM", child.id());
+    let run = finish(child);
+    assert_eq!(run.code, OK, "{}\n{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_signal_ends_the_engine_of_several_campaigns_and_a_stop_ends_one_step() {
+    let together = Together::new(
+        &["alpha", "beta"],
+        ": >\"$HOME/$campaign-builds\"\n    \
+         while [ ! -e \"$HOME/go\" ]; do sleep 0.05; done",
+    );
+    let child = together
+        .command(&["run", "beta", "alpha", "--poll", "200ms"])
+        .spawn()
+        .unwrap();
+    let builds = |name: &str| {
+        let note = together.home().join(format!("{name}-builds"));
+        wait_for("the builder", || note.exists().then_some(()));
+    };
+    builds("alpha");
+    builds("beta");
+
+    // What a person asks of one campaign is no matter of the other's.
+    together.ok(&["stop", "--campaign", "alpha"]);
+    wait_for("alpha to be held", || {
+        (together.status("alpha")["state"]["status"]["state"] != "active").then_some(())
+    });
+    let beta = together.status("beta");
+    assert_eq!(beta["engine"], "running", "{beta}");
+    assert_eq!(beta["heartbeat"]["step"], "build.agent.1", "{beta}");
+
+    signal("TERM", child.id());
+    let run = finish(child);
+    assert_eq!(run.code, OK, "{}\n{}", run.stdout, run.stderr);
+    let build = together.status("beta")["state"]["open"]["1"]["phases"][BUILD].clone();
+    assert!(build["suspended"].is_string(), "{build}");
+
+    // Mistakes in what to run are found before anything runs.
+    for (args, code, says) in [
+        (&["run", "alpha", "alpha"][..], USAGE, "named twice"),
+        (&["run", "alpha", "delta"], NOT_ALLOWED, "no campaign in"),
+        (&["run", "Alpha"], USAGE, "invalid campaign name"),
+        (
+            &["run", "alpha", "--campaign", "beta"],
+            USAGE,
+            "in two ways",
+        ),
+        (
+            &["run", "--campaign", "beta", "--at-once", "1"],
+            USAGE,
+            "name several",
+        ),
+        (&["run", "alpha", "--at-once", "0"], USAGE, "--at-once"),
+        (
+            &["run", "alpha", "--at-once", "1", "--turn", "soon"],
+            USAGE,
+            "--turn",
+        ),
+    ] {
+        let wrong = together.run(args);
+        assert_eq!(wrong.code, code, "{args:?}: {}", wrong.stderr);
+        assert!(wrong.stderr.contains(says), "{args:?}: {}", wrong.stderr);
+    }
+}
+
 /// Where a webhook would be: a web server on this machine that keeps what
 /// is posted to it. It runs until the test process ends.
 struct Inbox {

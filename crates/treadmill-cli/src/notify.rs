@@ -125,6 +125,11 @@ impl Activity {
         self.last_ms.store(self.now_ms(), Ordering::Relaxed);
     }
 
+    /// There is nothing more to be done, and that is no reason to worry.
+    pub(crate) fn over(&self) {
+        self.last_ms.store(u64::MAX, Ordering::Relaxed);
+    }
+
     /// How long ago something was last done.
     pub(crate) fn quiet_for(&self) -> Duration {
         Duration::from_millis(
@@ -138,7 +143,7 @@ impl Activity {
 /// manager set.
 ///
 /// With a `stall` limit it stops sending once nothing was done for that
-/// long. The service manager then does what it was told to do with a
+/// long, in any one of the campaigns it is told about. The service manager then does what it was told to do with a
 /// service that is not well: it ends this process and everything it
 /// started, and starts it again. Without a limit the message says only that
 /// the process is alive.
@@ -152,13 +157,18 @@ impl Pinger {
     pub(crate) fn start(
         notifier: Notifier,
         every: Duration,
-        activity: Activity,
+        activities: Vec<Activity>,
         stall: Option<Duration>,
     ) -> Self {
         let (stop, stopped) = mpsc::channel::<()>();
         let thread = thread::spawn(move || {
             loop {
-                if stall.is_none_or(|limit| activity.quiet_for() <= limit) {
+                let well = |limit| {
+                    activities
+                        .iter()
+                        .all(|activity| activity.quiet_for() <= limit)
+                };
+                if stall.is_none_or(well) {
                     notifier.tell("WATCHDOG=1");
                 }
                 match stopped.recv_timeout(every / 2) {
@@ -271,6 +281,15 @@ mod tests {
         assert_eq!(watchdog_interval(Some(os("soon")), None, 7), None);
     }
 
+    /// Reads what is there. Who keeps on talking is not listened to forever.
+    fn drain(socket: &UnixDatagram) {
+        for _ in 0..50 {
+            if heard(socket).is_none() {
+                return;
+            }
+        }
+    }
+
     #[test]
     fn the_pinger_goes_quiet_when_nothing_was_done_for_too_long() {
         let dir = tempfile::tempdir().unwrap();
@@ -283,22 +302,39 @@ mod tests {
             let _pinger = Pinger::start(
                 notifier.clone(),
                 Duration::from_millis(40),
-                activity.clone(),
+                vec![activity.clone()],
                 Some(Duration::from_millis(150)),
             );
             assert_eq!(heard(&listener).as_deref(), Some("WATCHDOG=1"));
             // Nothing is done any more. After the limit there is silence.
             thread::sleep(Duration::from_millis(250));
-            while heard(&listener).is_some() {}
+            drain(&listener);
             assert_eq!(heard(&listener), None);
             // Something is done again, and so it is said again.
             activity.mark();
             assert_eq!(heard(&listener).as_deref(), Some("WATCHDOG=1"));
         }
+        // Of several campaigns every one has to be well, or at its end.
+        {
+            let (busy, other) = (Activity::new(), Activity::new());
+            busy.over();
+            other.mark();
+            let _pinger = Pinger::start(
+                notifier.clone(),
+                Duration::from_millis(40),
+                vec![busy, other.clone()],
+                Some(Duration::from_millis(150)),
+            );
+            thread::sleep(Duration::from_millis(250));
+            drain(&listener);
+            assert_eq!(heard(&listener), None);
+            other.over();
+            assert_eq!(heard(&listener).as_deref(), Some("WATCHDOG=1"));
+        }
         // Without a limit it says so whatever is done.
-        while heard(&listener).is_some() {}
+        drain(&listener);
         let idle = Activity::new();
-        let _pinger = Pinger::start(notifier, Duration::from_millis(40), idle, None);
+        let _pinger = Pinger::start(notifier, Duration::from_millis(40), vec![idle], None);
         thread::sleep(Duration::from_millis(100));
         assert_eq!(heard(&listener).as_deref(), Some("WATCHDOG=1"));
     }

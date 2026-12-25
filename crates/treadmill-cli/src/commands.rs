@@ -88,6 +88,16 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
         ),
         Command::Attach { repo, base } => engine::attach(&layout()?, campaign, repo, base, now, io),
         Command::Tick(args) => engine::tick(&layout()?, campaign, args, now, io),
+        Command::Run(args) if args.all || !args.campaigns.is_empty() => {
+            if campaign.is_some() || cli.location.state_dir.is_some() {
+                return Err(CliError::Usage(
+                    "`run` was given campaigns in two ways: name them, or use --all, without \
+                     --campaign, --state-dir and the variables that stand for them"
+                        .to_owned(),
+                ));
+            }
+            crate::several::run(env, args, io)
+        }
         Command::Run(args) => crate::daemon::run(&layout()?, campaign, args, io),
         Command::Doctor { json } => engine::doctor(&layout()?, campaign, *json, now, io),
         Command::Status { json } => status(&layout()?, campaign, *json, now, io),

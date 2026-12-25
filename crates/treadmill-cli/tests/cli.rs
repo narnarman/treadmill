@@ -1040,8 +1040,10 @@ fn status_names_the_next_step_of_an_interrupted_iteration() {
 fn the_shipped_units_call_commands_that_exist_and_find_the_campaign() {
     let sandbox = Sandbox::new();
     let root = sandbox.dir.path().to_str().unwrap();
-    let env = [("STATE_DIRECTORY", root), ("TREADMILL_CAMPAIGN", "demo")];
-    let made = sandbox.run_with(&env, &["init", "--mission", "m"]);
+    let named = [("STATE_DIRECTORY", root), ("TREADMILL_CAMPAIGN", "demo")];
+    // The unit that runs every campaign names none.
+    let unnamed = [("STATE_DIRECTORY", root)];
+    let made = sandbox.run_with(&named, &["init", "--mission", "m"]);
     assert_eq!(made.code, OK, "{}", made.stderr);
     assert!(sandbox.dir.path().join("demo/ledger").is_dir());
 
@@ -1051,20 +1053,25 @@ fn the_shipped_units_call_commands_that_exist_and_find_the_campaign() {
         for name in [
             "treadmill@.service",
             "treadmill-run@.service",
+            "treadmill-run-all.service",
             "treadmill-watchdog@.service",
         ] {
             let text = fs::read_to_string(units.join(kind).join(name)).unwrap();
-            assert!(
+            let template = name.contains('@');
+            assert_eq!(
                 text.contains("\nEnvironment=TREADMILL_CAMPAIGN=%i\n"),
+                template,
                 "{kind}/{name}"
             );
+            assert_eq!(text.contains("%i"), template, "{kind}/{name}");
+            let env = if template { &named[..] } else { &unnamed };
             let commands: Vec<&str> = text
                 .lines()
                 .filter_map(|line| line.strip_prefix("ExecStart=/usr/bin/treadmill "))
                 .collect();
             assert_eq!(commands.len(), 1, "{kind}/{name}");
             let args: Vec<&str> = commands[0].split_whitespace().collect();
-            let run = sandbox.run_with(&env, &args);
+            let run = sandbox.run_with(env, &args);
             // A campaign that is attached to no repository cannot tick, and
             // says so. What matters here is that the command was understood
             // and the campaign found.
@@ -1091,7 +1098,12 @@ fn the_shipped_units_call_commands_that_exist_and_find_the_campaign() {
             );
         }
     }
-    assert_eq!(seen, ["tick", "run", "watchdog", "tick", "run", "watchdog"]);
+    assert_eq!(
+        seen,
+        [
+            "tick", "run", "run", "watchdog", "tick", "run", "run", "watchdog"
+        ]
+    );
 }
 
 #[test]

@@ -1,0 +1,42 @@
+# One engine that stays, for every campaign under ~/.local/state/treadmill
+# there is when it starts. After `treadmill init` of another one, restart
+# it. Use it instead of treadmill-run@.service and treadmill@.timer.
+# treadmill-watchdog@.timer goes with it, one for each campaign.
+#
+# For `systemctl --user`.
+#
+# All campaigns get the same environment, from ~/.config/treadmill/run-all.env
+# (readable by you only): the same forge token, the same webhook. Put
+# campaigns together that may know each other's secrets, and give the others
+# a treadmill-run@.service each.
+#
+# To have no more than two at work at a time, in a drop-in:
+#   ExecStart=
+#   ExecStart=/usr/bin/treadmill run --all --at-once 2
+
+[Unit]
+Description=Treadmill: the engine of every campaign
+Documentation=https://github.com/narnarman/treadmill/blob/main/docs/guide/cli.md
+
+[Service]
+Type=notify
+NotifyAccess=main
+EnvironmentFile=-%h/.config/treadmill/run-all.env
+ExecStart=/usr/bin/treadmill run --all
+
+# The engine says that it is well twice in this time.
+WatchdogSec=2min
+# It ends by itself only on what no restart gets past: a wrong command
+# line (2), a damaged ledger (3), campaigns that are not attached (6). One
+# campaign with such a trouble does not end the others: the engine tells of
+# it and goes on with them.
+Restart=on-failure
+RestartSec=30s
+RestartPreventExitStatus=2 3 6
+# On a stop the engine ends the step that is running first.
+TimeoutStopSec=90s
+# Whatever the engine started ends with it.
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
