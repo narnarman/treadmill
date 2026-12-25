@@ -1,7 +1,7 @@
 //! Staging, committing and merging in a working tree, and building a squash
 //! commit without one.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,13 @@ pub enum Ignored {
     Remove,
 }
 
+/// A repository that lies inside the working tree.
+struct Nested {
+    path: OsString,
+    /// The commit the index had it at.
+    commit: String,
+}
+
 /// The path in one entry of `git ls-files --stage -z`, which has the mode,
 /// the object and the stage in front of it.
 fn path_of_entry(entry: &[u8]) -> Option<&[u8]> {
@@ -80,8 +87,9 @@ impl Git {
     ///
     /// Returns an error when git fails.
     pub fn stage_all(&self, worktree: &Path) -> Result<Oid, Error> {
-        self.forget_nested(worktree)?;
+        let nested = self.forget_nested(worktree)?;
         self.run_ok(worktree, &["add", "--all", "--", "."], Reach::Local)?;
+        self.recall_nested(worktree, &nested)?;
         let output = self.run_ok(worktree, &["write-tree"], Reach::Local)?;
         output
             .text()
@@ -89,30 +97,84 @@ impl Git {
             .map_err(|_| output.unexpected("not an object id"))
     }
 
-    /// Takes repositories that lie inside the working tree out of the index.
-    /// `git add` puts them in again, as the commit each is on.
+    /// Takes repositories that lie inside the working tree out of the index
+    /// and returns them, each with the commit it was recorded at. `git add`
+    /// puts them in again, as the commit each is on now.
     ///
     /// For one that is in the index already, `git add` would look for
     /// changes by running git inside it. The engine has no business in a
     /// repository it did not make.
-    fn forget_nested(&self, worktree: &Path) -> Result<(), Error> {
+    fn forget_nested(&self, worktree: &Path) -> Result<Vec<Nested>, Error> {
         let listed = self.run_ok(worktree, &["ls-files", "--stage", "-z"], Reach::Local)?;
-        let mut nested: Vec<&[u8]> = listed
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|entry| entry.starts_with(b"160000 "))
-            .filter_map(path_of_entry)
-            .filter(|path| {
-                fs::symlink_metadata(worktree.join(OsStr::from_bytes(path)).join(".git")).is_ok()
-            })
-            .collect();
-        nested.dedup();
-        for path in nested {
+        let mut nested: Vec<Nested> = Vec::new();
+        for entry in listed.stdout.split(|byte| *byte == 0) {
+            let Some(path) = path_of_entry(entry) else {
+                continue;
+            };
+            let Some(commit) = entry
+                .strip_prefix(b"160000 ")
+                .and_then(|rest| rest.split(|byte| *byte == b' ').next())
+            else {
+                continue;
+            };
+            let path = OsStr::from_bytes(path);
+            if fs::symlink_metadata(worktree.join(path).join(".git")).is_err()
+                || nested.last().is_some_and(|last| last.path == path)
+            {
+                continue;
+            }
+            nested.push(Nested {
+                path: path.to_owned(),
+                commit: String::from_utf8_lossy(commit).into_owned(),
+            });
+        }
+        for one in &nested {
             let args: [&OsStr; 4] = [
                 "update-index".as_ref(),
                 "--force-remove".as_ref(),
                 "--".as_ref(),
-                OsStr::from_bytes(path),
+                &one.path,
+            ];
+            self.run_ok(worktree, &args, Reach::Local)?;
+        }
+        Ok(nested)
+    }
+
+    /// Puts back what [`forget_nested`](Self::forget_nested) took out and
+    /// `git add` did not put in again: it passes over what `.gitignore`
+    /// excludes, also when that was tracked before.
+    fn recall_nested(&self, worktree: &Path, nested: &[Nested]) -> Result<(), Error> {
+        for one in nested {
+            // The entry itself, or files below it when it is no longer a
+            // repository.
+            let args: [&OsStr; 5] = [
+                "--literal-pathspecs".as_ref(),
+                "ls-files".as_ref(),
+                "-z".as_ref(),
+                "--".as_ref(),
+                &one.path,
+            ];
+            let listed = self.run_ok(worktree, &args, Reach::Local)?;
+            if !listed.stdout.is_empty() {
+                continue;
+            }
+            let args: [&OsStr; 4] = [
+                "update-index".as_ref(),
+                "--add".as_ref(),
+                "--".as_ref(),
+                &one.path,
+            ];
+            if self.run(worktree, &args, Reach::Local)?.code == 0 {
+                continue;
+            }
+            // It is on no commit that can be read: the record stays.
+            let mut entry = OsString::from(format!("160000,{},", one.commit));
+            entry.push(&one.path);
+            let args: [&OsStr; 4] = [
+                "update-index".as_ref(),
+                "--add".as_ref(),
+                "--cacheinfo".as_ref(),
+                &entry,
             ];
             self.run_ok(worktree, &args, Reach::Local)?;
         }

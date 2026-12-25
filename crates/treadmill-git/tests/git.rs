@@ -1112,6 +1112,39 @@ fn a_working_tree_cannot_say_that_it_belongs_to_another_repository() {
 }
 
 #[test]
+fn a_tracked_repository_stays_tracked_when_it_is_ignored_too() {
+    let fixture = Fixture::new();
+    let (tree, _) = fixture.worktree();
+    let inner = tree.join("target").join("lib [1]");
+    let first = strangers_repository(&fixture, &inner);
+    let path = "target/lib [1]";
+    fixture.raw(&tree, &["update-index", "--add", "--", path]);
+    fixture.raw(&tree, &["commit", "--quiet", "-m", "Track it"]);
+    let recorded = || {
+        fixture.git.stage_all(&tree).unwrap();
+        let listed = fixture.raw(&tree, &["ls-files", "--stage"]);
+        listed
+            .lines()
+            .find(|line| line.ends_with(path))
+            .and_then(|line| line.split(' ').nth(1))
+            .map(str::to_owned)
+    };
+    assert_eq!(recorded(), Some(first.clone()));
+
+    // It moved on: the commit it is on now is what is recorded.
+    fs::write(inner.join("theirs.txt"), "more\n").unwrap();
+    fixture.raw(&inner, &["commit", "--quiet", "--all", "-m", "More"]);
+    let second = fixture.raw(&inner, &["rev-parse", "HEAD"]);
+    assert_ne!(first, second);
+    assert_eq!(recorded(), Some(second.clone()));
+
+    // It can no longer be read: the record stays as it was.
+    fs::remove_dir_all(inner.join(".git")).unwrap();
+    fs::write(inner.join(".git"), "nothing\n").unwrap();
+    assert_eq!(recorded(), Some(second));
+}
+
+#[test]
 fn git_is_told_where_the_repository_of_a_working_tree_is() {
     let fixture = Fixture::new();
     // Stands in for git and says what it was told.
