@@ -1350,6 +1350,9 @@ impl RawLoop {
             max_phase_attempts,
             backoff: Backoff { initial, max },
             budget,
+            // The engine works on one thing at a time. The key for more
+            // comes with the engine that can.
+            lanes: defaults.lanes,
         };
         (policy, no_progress)
     }

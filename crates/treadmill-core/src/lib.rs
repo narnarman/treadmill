@@ -72,7 +72,7 @@ pub use config::{
     is_valid_gate_name, is_valid_mirror_branch, parse_duration, parse_size, preset_names,
     preset_text,
 };
-pub use decide::{Action, IdleReason, Policy, decide, rest};
+pub use decide::{Action, IdleReason, Policy, decide, decide_all, rest};
 pub use event::{
     Disposition, Event, EventCodecError, FailureKind, HaltReason, IterationOutcome, PhaseOutcome,
     WAIT_BACKOFF, WAIT_CHECKS, WAIT_DAILY_BUDGET, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT,
@@ -113,7 +113,7 @@ pub use secrets::{
 };
 pub use select::{
     Candidates, DEFAULT_ITEM_MAX_ATTEMPTS, DEFAULT_KIND_MAX_STREAK, DEFAULT_STREAK_KINDS,
-    SelectionPolicy, SetAside,
+    SelectionPolicy, SetAside, Taken,
 };
 pub use state::{
     Breaker, CampaignInfo, CampaignState, CampaignStatus, IterationState, KindStreak,
