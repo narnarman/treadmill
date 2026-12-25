@@ -68,6 +68,7 @@ compile_error!("treadmill-git runs git under the Unix process supervisor and sup
 mod commit;
 mod diff;
 mod error;
+mod link;
 mod name;
 mod repo;
 mod run;

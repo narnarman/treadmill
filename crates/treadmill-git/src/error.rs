@@ -138,9 +138,9 @@ pub enum Error {
         /// What is there instead.
         found: String,
     },
-    /// A directory that was to be removed as a working tree holds files and
-    /// has nothing to do with the repository. It is left alone.
-    #[error("{} holds files and is not a working tree of this repository; it was left alone", path.display())]
+    /// A directory that was to be used or removed as a working tree is not
+    /// one of the repository. It is left alone.
+    #[error("{} is not a working tree of this repository; it was left alone", path.display())]
     NotAWorktree {
         /// The directory.
         path: PathBuf,

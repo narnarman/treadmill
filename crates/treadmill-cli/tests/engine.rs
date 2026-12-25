@@ -1829,6 +1829,15 @@ fn a_change_that_leans_on_an_ignored_file_is_not_merged() {
 }
 
 #[test]
+fn an_agent_that_puts_a_repository_of_its_own_in_place_changes_nothing_but_files() {
+    let bench = Bench::new(&Cast::builder("usurper"));
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    // The work arrives on the base by the engine's own repository.
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert!(bench.on_base("src/task-000001.txt").is_some());
+}
+
+#[test]
 fn a_program_left_beside_the_report_closes_the_change_and_is_not_pushed() {
     let bench = Bench::new(&Cast {
         feedback: "litterer".to_owned(),

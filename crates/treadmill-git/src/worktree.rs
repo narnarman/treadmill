@@ -81,6 +81,8 @@ impl Git {
 
     /// Forgets working trees whose directories are gone.
     fn prune_worktrees(&self, repo: &Path) -> Result<(), Error> {
+        // Git takes a tree without its `.git` file for one that is gone.
+        self.mend_links(repo)?;
         self.run_ok(repo, &["worktree", "prune"], Reach::Local)?;
         Ok(())
     }

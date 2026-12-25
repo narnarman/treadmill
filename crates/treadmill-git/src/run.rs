@@ -3,12 +3,14 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use treadmill_proc::{Cancel, Capture, End, Env, Limits, Spec, Stdin};
 
 use crate::error::Error;
+use crate::link::Place;
 
 /// Most output kept from one git command. Commands whose output is parsed
 /// fail instead of working on a cut-off answer.
@@ -274,15 +276,17 @@ pub struct Git {
     options: Options,
     cancel: Cancel,
     serial: AtomicU64,
+    pub(crate) places: RwLock<Vec<Place>>,
 }
 
 /// Settings given to every command. They are passed on the command line, so
 /// they win over whatever the repository's own configuration says.
 ///
-/// The repository's configuration file and hook directory are writable by
-/// anything that can write the working tree, which includes the agent. A
-/// hook or a helper program named there would run inside the engine's git,
-/// with the engine's environment.
+/// Without a sandbox, the repository's configuration file and hook directory
+/// are writable by the agent. A hook or a helper program named there would
+/// run inside the engine's git, with the engine's environment. With one, the
+/// repository is out of reach, and [`Git::own_trees`] keeps the engine's git
+/// from being led to another.
 const FIXED_SETTINGS: &[&str] = &[
     // No hooks: not on commit, not on push, not on ref updates.
     "core.hooksPath=/dev/null",
@@ -316,6 +320,7 @@ impl Git {
             options,
             cancel,
             serial: AtomicU64::new(0),
+            places: RwLock::new(Vec::new()),
         }
     }
 
@@ -386,6 +391,7 @@ impl Git {
     ) -> Result<Output, Error> {
         let options = &self.options;
         let command = describe(args);
+        let linked = self.linked(dir)?;
 
         fs::create_dir_all(&options.scratch).map_err(|source| Error::Scratch {
             path: options.scratch.clone(),
@@ -439,6 +445,11 @@ impl Git {
         match &options.home {
             Some(home) => set.push(("HOME".into(), home.clone().into_os_string())),
             None => inherit.push("HOME".into()),
+        }
+        if let Some(linked) = linked {
+            // Not looked up through the working tree, which others write in.
+            set.push(("GIT_DIR".into(), linked.git_dir.into()));
+            set.push(("GIT_WORK_TREE".into(), linked.tree.into()));
         }
         inherit.extend(options.env_allow.iter().map(OsString::from));
         if let Some(credential) = credential {

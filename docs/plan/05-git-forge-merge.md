@@ -598,6 +598,10 @@ REST 버전은 `X-GitHub-Api-Version: 2022-11-28`로 고정한다. github.com과
 | `gc.auto=0`, `gc.autoDetach=false`, `maintenance.auto=false` | 프로세스 그룹을 벗어나 살아남는 백그라운드 정리 |
 | `core.quotePath=false`, `color.ui=false`, `advice.detachedHead=false`, `merge.conflictStyle=merge` | 출력 형식의 변동 |
 
+**작업 트리의 저장소는 엔진이 정한다.** git은 작업 트리의 `.git` 파일을 따라 저장소를 찾고, 그 저장소의 설정을 따른다. 그 파일은 에이전트와 게이트가 쓰는 폴더 안에 있다. 그래서 엔진은 그 파일에 묻지 않는다. `Git::own_trees`로 알려 준 폴더 아래의 작업 트리에서는 엔진 저장소의 워크트리 기록에서 위치를 찾아 `GIT_DIR`과 `GIT_WORK_TREE`로 준다. 기록에 없는 폴더는 거부한다. 바뀌었거나 사라진 `.git` 파일은 명령 앞에서 되돌린다(git은 그 파일이 없는 워크트리를 사라진 것으로 보고 잊는다). 샌드박스 안에서는 그 파일이 읽기 전용이다.
+
+**작업 트리 안에 있는 다른 저장소에서는 git을 돌리지 않는다.** `git add`는 이미 색인에 있는 안쪽 저장소의 변경을 보려고 그 안에서 git을 따로 띄운다. 엔진은 자기가 만들지 않은 저장소에서 git을 돌릴 까닭이 없다. 담기 전에 그 항목을 색인에서 빼면 새로 발견한 것으로 다뤄 커밋 이름만 읽는다. 결과로 나오는 트리는 같다. 충돌한 파일의 목록도 작업 트리를 보는 `git diff` 대신 색인(`ls-files --unmerged`)에서 읽는다.
+
 차이 요약에는 `--no-ext-diff --no-textconv`를 붙여 속성 파일이 지목한 외부 비교 프로그램을 막는다. 커밋과 병합은 `--no-verify`로 한다.
 
 환경 변수는 비우고 다음만 준다. 물려받는 것은 `PATH`, `HOME`(또는 지정한 대체 경로), `XDG_CONFIG_HOME`, 설정의 `env_allow`다. 엔진이 정해 주는 것은 `GIT_TERMINAL_PROMPT=0`(암호를 묻느라 멈추지 않게), `LC_ALL=C`, `GIT_PAGER=cat`, `GIT_EDITOR=true`, `GIT_MERGE_AUTOEDIT=no`다. 실행은 감독기([03](03-loop-control.md) 3.1절)를 거친다. 로컬 명령 2분, 네트워크 명령 10분의 기본 타임아웃이 있고 반환할 때 프로세스 그룹이 남지 않는다.

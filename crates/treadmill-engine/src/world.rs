@@ -197,10 +197,12 @@ impl GitWorkspace {
         trees: impl Into<PathBuf>,
         base: impl Into<String>,
     ) -> Self {
+        let (repo, trees) = (repo.into(), trees.into());
+        git.own_trees(&repo, &trees);
         Self {
             git,
-            repo: repo.into(),
-            trees: trees.into(),
+            repo,
+            trees,
             base: base.into(),
         }
     }

@@ -442,6 +442,14 @@ impl Bwrap {
         for path in workspace {
             let path = absolute(path);
             mount("--bind", &[&path, &path]);
+            // The file through which git finds the repository of a linked
+            // working tree. Git outside the confinement goes by it, so the
+            // child must not point it elsewhere. A repository of its own, a
+            // directory, stays writable.
+            let link = path.join(".git");
+            if link.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                mount("--ro-bind", &[&link, &link]);
+            }
         }
         if let Network::Allow(allow) = &self.network {
             // The socket of the proxy, wherever the helper will have made
