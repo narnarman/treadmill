@@ -716,6 +716,14 @@ impl CampaignState {
             .collect()
     }
 
+    /// Whether the base branch is free of what a merge of the engine broke,
+    /// as far as the records say: no such merge is left standing, and the
+    /// undoing of none lies with a person.
+    #[must_use]
+    pub fn base_is_sound(&self) -> bool {
+        self.broken_base.is_none() && !self.waits.values().any(|wait| wait.reason == WAIT_REVERT)
+    }
+
     /// The backlog items the open iterations have accepted plans for and
     /// the ones whose change is not known to be decided, with the
     /// iteration that has each.

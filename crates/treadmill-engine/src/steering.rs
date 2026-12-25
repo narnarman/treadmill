@@ -57,7 +57,9 @@
 //! a warning there. Waits with a deadline are short, and the note follows
 //! when they are over.
 
-use treadmill_core::{Event, Timestamp, WAIT_RATE_LIMIT, WAIT_STOP, waits_for_a_person};
+use treadmill_core::{
+    CampaignState, Event, Timestamp, WAIT_RATE_LIMIT, WAIT_STOP, waits_for_a_person,
+};
 use treadmill_forge::{ControlPlace, ControlSignals, Forge as _};
 
 use crate::error::EngineError;
@@ -82,9 +84,11 @@ pub(crate) struct Steering {
 
 /// Where the campaign stands, for a person who reads the note: what is
 /// open, and where the engine goes on.
-fn standing(run: &Run<'_>) -> String {
-    match run.iteration() {
-        Some(iteration) => match iteration.current_phase() {
+fn standing(state: &CampaignState) -> String {
+    let mut lines: Vec<String> = state
+        .open
+        .values()
+        .map(|iteration| match iteration.current_phase() {
             Some(phase) => format!(
                 "Iteration {} is open and stays as it is. The engine goes on with its {phase} \
                  phase.",
@@ -95,22 +99,27 @@ fn standing(run: &Run<'_>) -> String {
                  closing it.",
                 iteration.iter
             ),
-        },
-        None => {
-            let next = run.state().next_iter;
-            // The campaign waits for something else as well.
-            let also = run
-                .state()
-                .wait
-                .as_ref()
-                .filter(|wait| wait.reason != WAIT_STOP && waits_for_a_person(&wait.reason))
-                .map_or("", |_| {
-                    " A change of an earlier iteration waits for a person as well, and no \
-                     iteration starts before that is decided either."
-                });
-            format!("No iteration is open. The next one is iteration {next}.{also}")
-        }
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(format!(
+            "No iteration is open. The next one is iteration {}.",
+            state.next_iter
+        ));
     }
+    // The campaign waits for somebody else as well.
+    if state
+        .waits
+        .iter()
+        .any(|(iter, wait)| !state.open.contains_key(iter) && waits_for_a_person(&wait.reason))
+    {
+        lines.push(
+            "A change of an earlier iteration waits for a person as well, and no iteration \
+             starts in its place before that is decided either."
+                .to_owned(),
+        );
+    }
+    lines.join(" ")
 }
 
 /// A time for a person: to the second, `2026-12-11T15:00:00Z`.
@@ -156,7 +165,7 @@ fn free_note(campaign: &str, place: &ControlPlace) -> String {
     )
 }
 
-impl Run<'_> {
+impl Run<'_, '_> {
     /// Looks whether the campaign was asked to rest, before something is
     /// started between two phases. Returns true when it now waits (for
     /// the person who asked, or for a forge that takes no more requests)
@@ -288,7 +297,7 @@ impl Run<'_> {
                 .as_ref()
                 .filter(|wait| wait.reason == WAIT_STOP)
                 .map(|wait| wait.since);
-            resting_note(&campaign, place, since, &standing(self))
+            resting_note(&campaign, place, since, &standing(self.state()))
         } else {
             free_note(&campaign, place)
         };
@@ -324,12 +333,12 @@ impl Run<'_> {
         let said = self
             .steering
             .warned
-            .and_then(|at| self.warnings.get_mut(at));
+            .and_then(|at| self.floor.warnings.get_mut(at));
         if let Some(said) = said {
             *said = warning;
         } else {
-            self.steering.warned = Some(self.warnings.len());
-            self.warnings.push(warning);
+            self.steering.warned = Some(self.floor.warnings.len());
+            self.floor.warnings.push(warning);
         }
     }
 }

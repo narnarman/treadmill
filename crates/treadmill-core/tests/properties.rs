@@ -293,13 +293,21 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
             }
             Action::Pause { .. } => {
                 // Without budgets the engine pauses for one reason only: a
-                // merge it could not undo. That comes between iterations.
+                // merge it could not undo. What is open beside it waits
+                // to plan or to merge.
                 prop_assert!(
                     state.broken_base.is_some(),
                     "a campaign without budgets and with a sound base branch was paused by the \
                      engine"
                 );
-                prop_assert!(state.current().is_none());
+                let going = state.open.values();
+                for iteration in going.filter(|open| !state.waits.contains_key(&open.iter)) {
+                    let plan = iteration.phase(Phase::Plan);
+                    let feedback_is_next = [Phase::Plan, Phase::Build, Phase::Experiment]
+                        .into_iter()
+                        .all(|phase| iteration.phase(phase).is_settled());
+                    prop_assert!(!plan.is_settled() || feedback_is_next);
+                }
             }
             Action::Halt {
                 reason:

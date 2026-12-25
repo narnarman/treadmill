@@ -10,6 +10,7 @@ mod feedback;
 mod plan;
 
 pub use feedback::MAX_MERGE_ROUNDS;
+pub(crate) use feedback::merge_was_asked_for;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -80,7 +81,7 @@ pub(crate) struct Accepted {
     pub(crate) item_file: String,
 }
 
-impl Run<'_> {
+impl Run<'_, '_> {
     /// The commit the iteration's branch started from.
     pub(crate) fn base(&self) -> Result<Oid, Flow> {
         self.done_oid("plan.tree", "base").ok_or_else(|| {

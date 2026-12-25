@@ -161,6 +161,21 @@ pub enum IdleReason {
 }
 
 impl Action {
+    /// Whether this begins work that takes the base branch as it is for
+    /// granted: a plan starts from it, and the feedback merges into it.
+    fn builds_on_the_base(&self) -> bool {
+        matches!(
+            self,
+            Self::StartPhase {
+                phase: Phase::Plan | Phase::Feedback,
+                ..
+            } | Self::ResumePhase {
+                phase: Phase::Plan | Phase::Feedback,
+                ..
+            }
+        )
+    }
+
     /// The event that records this action.
     ///
     /// For [`Action::StartPhase`] and [`Action::ResumePhase`] this is the
@@ -240,14 +255,17 @@ impl Action {
 /// 1. A paused or halted campaign does nothing.
 /// 2. A recorded wait is honoured until its deadline.
 /// 3. A used-up total budget pauses the campaign.
-/// 4. With no open iteration: a base branch that a merge of the engine left
+/// 4. While a merge of the engine has left the base branch broken, or its
+///    undoing lies with a person, no plan and no feedback begins: both work
+///    with the base branch as it is.
+/// 5. With no open iteration: a base branch that a merge of the engine left
 ///    broken pauses the campaign; then the breaker is checked, then the
 ///    daily budget (wait until it frees up), then the pause that follows a
 ///    failed iteration, and then an iteration starts.
-/// 5. In an open iteration, the first unsettled phase is failed (its budget
+/// 6. In an open iteration, the first unsettled phase is failed (its budget
 ///    or its attempts are used up), skipped, held back by the daily budget,
 ///    resumed or started.
-/// 6. With all phases settled, the iteration finishes.
+/// 7. With all phases settled, the iteration finishes.
 ///
 /// Feedback is exempt from the iteration and phase budgets here: it is the
 /// clean-up, and it always gets to finish. The phase runner gives it the
@@ -266,7 +284,7 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
 /// iterations open ([`Policy::lanes`]). The list is never empty.
 ///
 /// * What concerns the whole campaign comes alone: [`Action::Idle`],
-///   [`Action::Wait`], [`Action::ClearWait { iter: None }`], [`Action::StartWait`],
+///   [`Action::Wait`], [`Action::ClearWait`], [`Action::StartWait`],
 ///   [`Action::Pause`] and [`Action::Halt`]. Nothing else may be done
 ///   until it is.
 /// * Otherwise there is one action for every open iteration, lowest
@@ -321,11 +339,15 @@ pub fn decide_all(state: &CampaignState, now: Timestamp, policy: &Policy) -> Vec
 
     let mut actions = Vec::with_capacity(state.open.len() + 1);
     let mut wait = None;
+    let base_is_sound = state.base_is_sound();
     for iteration in state.open.values() {
         if state.waits.contains_key(&iteration.iter) {
             continue;
         }
         let action = for_iteration(iteration, policy, || wait_for_daily_budget(wide));
+        if !base_is_sound && action.builds_on_the_base() {
+            continue;
+        }
         if matches!(action, Action::StartWait { .. }) {
             wait = Some(action);
         } else {
@@ -343,7 +365,8 @@ pub fn decide_all(state: &CampaignState, now: Timestamp, policy: &Policy) -> Vec
     }
 
     let lanes = usize::try_from(policy.lanes.max(1)).unwrap_or(usize::MAX);
-    if state.lanes_in_use() < lanes {
+    let undoing_waits = !base_is_sound && state.broken_base.is_none();
+    if state.lanes_in_use() < lanes && !undoing_waits {
         // What keeps the campaign from taking up more work. Beside open
         // iterations it only keeps the lane empty.
         let stopped = || -> Option<Action> {
@@ -395,6 +418,14 @@ pub fn decide_all(state: &CampaignState, now: Timestamp, policy: &Policy) -> Vec
             Some(action) if !any_open => actions.push(action),
             Some(_) => {}
         }
+    }
+    if actions.is_empty()
+        && let Some(iter) = state.broken_base
+    {
+        // What is open stands still until somebody has repaired the branch.
+        actions.push(Action::Pause {
+            reason: broken_base_reason(iter),
+        });
     }
     if actions.is_empty() {
         // Every lane that is in use waits, and nothing new may start.
@@ -476,7 +507,7 @@ fn for_iteration(
 /// The part of [`decide()`] that needs no policy: a campaign that does not
 /// exist, is paused or halted, or has a wait on record.
 ///
-/// Returns [`Action::Idle`], [`Action::Wait`] or [`Action::ClearWait { iter: None }`], or
+/// Returns [`Action::Idle`], [`Action::Wait`] or [`Action::ClearWait`], or
 /// `None` when the campaign is free to work and the policy has the next
 /// word. The engine asks this first, because the policy comes from the
 /// configuration, the configuration comes from the repository, and a
@@ -554,7 +585,7 @@ fn own_budget_exhausted(
 mod tests {
     use super::*;
     use crate::budget::{Limits, Usage};
-    use crate::event::Disposition;
+    use crate::event::{Disposition, WAIT_REVERT, WAIT_REVIEW};
 
     const T0: Timestamp = Timestamp::UNIX_EPOCH;
 
@@ -1759,7 +1790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_base_branch_pauses_once_the_open_iterations_are_over() {
+    fn a_broken_base_branch_pauses_a_campaign_whose_iterations_need_it() {
         let policy = lanes(2);
         let mut state = created();
         open(&mut state, 2, &policy);
@@ -1772,16 +1803,100 @@ mod tests {
         );
         assert_eq!(
             decide_all(&state, T0, &policy),
-            [Action::StartPhase {
-                iter: 2,
-                phase: Phase::Plan
-            }]
-        );
-        run_out(&mut state, 2, &policy, &fail(), None);
-        assert_eq!(
-            decide_all(&state, T0, &policy),
             [Action::Pause {
                 reason: broken_base_reason(1)
+            }]
+        );
+        // Somebody has looked at the branch, and it goes on where it was.
+        for event in [
+            Event::CampaignPaused {
+                reason: "broken".to_owned(),
+            },
+            Event::CampaignResumed {},
+        ] {
+            state.apply(T0, &event).unwrap();
+        }
+        assert_eq!(
+            decide_all(&state, T0, &policy)[0],
+            Action::StartPhase {
+                iter: 2,
+                phase: Phase::Plan
+            }
+        );
+    }
+
+    #[test]
+    fn work_that_does_not_need_the_base_branch_goes_on_beside_a_broken_one() {
+        let policy = lanes(2);
+        let mut state = created();
+        open(&mut state, 2, &policy);
+        for event in [
+            Event::PhaseStarted {
+                iter: 2,
+                phase: Phase::Plan,
+                attempt: 1,
+            },
+            Event::PhaseFinished {
+                iter: 2,
+                phase: Phase::Plan,
+                outcome: PhaseOutcome::Passed,
+            },
+        ] {
+            state.apply(T0, &event).unwrap();
+        }
+        run_out(
+            &mut state,
+            1,
+            &policy,
+            &PhaseOutcome::Passed,
+            Some(Disposition::Broken),
+        );
+        assert_eq!(
+            decide_all(&state, T0, &policy),
+            [Action::StartPhase {
+                iter: 2,
+                phase: Phase::Build
+            }]
+        );
+    }
+
+    #[test]
+    fn nothing_builds_on_a_merge_whose_undoing_lies_with_a_person() {
+        let policy = lanes(3);
+        let mut state = created();
+        state.apply(T0, &Event::LanesSet { lanes: 3 }).unwrap();
+        open(&mut state, 2, &policy);
+        run_out(
+            &mut state,
+            1,
+            &policy,
+            &PhaseOutcome::Passed,
+            Some(Disposition::Escalated),
+        );
+        let wait = |reason: &str| Event::WaitSet {
+            until: None,
+            reason: reason.to_owned(),
+            iter: Some(1),
+        };
+        // A change that is not merged is in nobody's way.
+        let mut beside = state.clone();
+        beside.apply(T0, &wait(WAIT_REVIEW)).unwrap();
+        assert_eq!(
+            decide_all(&beside, T0, &policy),
+            [
+                Action::StartPhase {
+                    iter: 2,
+                    phase: Phase::Plan
+                },
+                Action::StartIteration { iter: 3 }
+            ]
+        );
+        state.apply(T0, &wait(WAIT_REVERT)).unwrap();
+        assert_eq!(
+            decide_all(&state, T0, &policy),
+            [Action::Wait {
+                until: None,
+                reason: WAIT_REVERT.to_owned()
             }]
         );
     }
@@ -2089,7 +2204,7 @@ mod tests {
             &mut state,
             Event::WaitSet {
                 until: None,
-                reason: crate::event::WAIT_REVIEW.into(),
+                reason: WAIT_REVIEW.into(),
                 iter: None,
             },
         );

@@ -59,7 +59,7 @@ fn tree_fingerprint(tree: &str) -> Fingerprint {
     Fingerprint::of(&["tree", tree])
 }
 
-impl Run<'_> {
+impl Run<'_, '_> {
     pub(crate) fn build(&mut self, iter: u64) -> Result<PhaseOutcome, Flow> {
         let accepted = self.accepted_plan()?;
         let base = self.base()?;
@@ -168,7 +168,7 @@ impl Run<'_> {
             let check_key = format!("build.check.{attempt}");
             if self.done(&check_key).is_none() {
                 if self.done(&agent_key).is_none() {
-                    self.require_budget(Phase::Build)?;
+                    self.require_budget(iter, Phase::Build)?;
                     let mut values = self.values(iter, attempt)?;
                     values.plan = accepted.text.trim().to_owned();
                     let mut wrong = last

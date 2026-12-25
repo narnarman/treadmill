@@ -9,6 +9,11 @@
 //! switch that makes everything fail from a chosen moment on, which is how
 //! a crash at any point is rehearsed thousands of times a second.
 //!
+//! Several iterations can be at work at the same time, each in a thread of
+//! its own (`loop.lanes`), so the interfaces are shared between threads. The
+//! engine sees to it that only the operations of [`Runner`] are called while
+//! another call is under way; everything else happens one at a time.
+//!
 //! The forge is reached through [`treadmill_forge::Forge`], which already
 //! is such an interface. Which forge that is depends on the configuration,
 //! and the configuration is read anew for every iteration, so the engine
@@ -91,7 +96,7 @@ pub struct StopRequest {
 
 /// The machine the engine runs on: its clock, its environment, the
 /// campaign's state directory, and what the operator left there.
-pub trait Host {
+pub trait Host: Sync {
     /// The time now.
     fn now(&self) -> Timestamp;
 
@@ -160,7 +165,7 @@ pub enum RecordError {
 }
 
 /// The campaign's record of what it intended and what it did.
-pub trait Ledger {
+pub trait Ledger: Send {
     /// The state all records so far add up to.
     fn state(&self) -> &CampaignState;
 
@@ -233,7 +238,7 @@ pub enum TakeIn {
 /// Operations that change something are safe to repeat: an engine that was
 /// killed after one of them and before it could write that down does it
 /// again and gets the same result.
-pub trait Workspace {
+pub trait Workspace: Sync {
     /// Asks the remote where the base branch is and fetches it. `None`
     /// when the remote has no such branch.
     ///
@@ -425,8 +430,8 @@ pub trait Workspace {
 
     /// Keeps the repository from turning into a great many small files:
     /// packs its objects once enough of them lie loose. Returns whether it
-    /// packed. Nothing is thrown away. Called between iterations, when no
-    /// working tree is in use.
+    /// packed. Nothing is thrown away. Called at the end of an iteration;
+    /// others may be at work in their own working trees.
     ///
     /// # Errors
     ///
@@ -506,7 +511,7 @@ pub enum MirrorState {
 /// The copy only moves forward, and it is the journal that is the truth: a
 /// copy that falls behind is caught up by the next call, and a call that
 /// was cut off is simply made again.
-pub trait JournalMirror {
+pub trait JournalMirror: Sync {
     /// Asks the remote for the copy on `branch` and holds it against the
     /// journal. Nothing is written.
     ///
@@ -535,7 +540,7 @@ pub trait JournalMirror {
 }
 
 /// The programs the engine runs: gates, experiments and agents.
-pub trait Runner {
+pub trait Runner: Sync {
     /// Runs gates in a working tree and judges the result.
     ///
     /// # Errors
@@ -570,7 +575,7 @@ pub trait Runner {
 }
 
 /// The forges a campaign can use.
-pub trait Forges {
+pub trait Forges: Sync {
     /// The forge a configuration asks for.
     ///
     /// # Errors

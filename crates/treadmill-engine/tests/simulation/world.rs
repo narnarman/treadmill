@@ -23,20 +23,19 @@
 //! inverse, a copy of the journal that is written to in the middle of an
 //! iteration or by a campaign that keeps none.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use treadmill_agent::{AgentError, AgentFiles, AgentOutcome, AgentRequest, AgentUsage, End};
-use treadmill_core::ForgeConfig;
 use treadmill_core::{
     CampaignState, Config, Direction, Event, ExecutorConfig, FailedGate, GateOutcome, GateStatus,
     MergeConfig, MetricConfig, PathChange, Timestamp, failure_fingerprint, gate_verdict,
     looks_like_test,
 };
+use treadmill_core::{ForgeConfig, WAIT_REVERT, waits_for_a_person};
 use treadmill_engine::experiments::{ExperimentReport, ExperimentRun, TrialResult};
 use treadmill_engine::gates::{GateAttempt, GateError, GateReport, GateResult, GateRun};
 use treadmill_engine::names;
@@ -52,6 +51,7 @@ use treadmill_proc::Cancel;
 
 use crate::agents::{self, Act};
 use crate::checks::Checker;
+use crate::shared::{Cell, RefCell};
 
 /// The base branch of every simulated campaign.
 pub(crate) const BASE: &str = "main";
@@ -155,6 +155,9 @@ pub(crate) struct JournalView {
     pub(crate) open: Cell<bool>,
     /// The number the next iteration gets.
     pub(crate) next_iter: Cell<u64>,
+    /// The changes that lie with a person, and what the wait for each is
+    /// called.
+    pub(crate) with_a_person: RefCell<Vec<(u64, String)>>,
 }
 
 /// What people ask of the campaign through the forge, as it is at this
@@ -168,9 +171,9 @@ pub(crate) struct Signals {
 
 /// A ledger in memory. It dies with the world.
 pub(crate) struct SimLedger {
-    faults: Rc<Faults>,
-    view: Rc<JournalView>,
-    signals: Rc<Signals>,
+    faults: Arc<Faults>,
+    view: Arc<JournalView>,
+    signals: Arc<Signals>,
     state: CampaignState,
     checker: Checker,
     /// Every event recorded, when the test wants them kept.
@@ -184,9 +187,9 @@ impl SimLedger {
     /// A ledger with a campaign that is attached to the simulated
     /// repository.
     pub(crate) fn new(
-        faults: Rc<Faults>,
-        view: Rc<JournalView>,
-        signals: Rc<Signals>,
+        faults: Arc<Faults>,
+        view: Arc<JournalView>,
+        signals: Arc<Signals>,
         breaker_threshold: u32,
         item_max_attempts: u32,
         keep_events: bool,
@@ -223,11 +226,22 @@ impl SimLedger {
         self.view.records.set(self.view.records.get() + 1);
         self.view.open.set(self.state.current().is_some());
         self.view.next_iter.set(self.state.next_iter);
+        *self.view.with_a_person.borrow_mut() = self
+            .state
+            .waits
+            .iter()
+            .filter(|(_, wait)| waits_for_a_person(&wait.reason))
+            .map(|(iter, wait)| (*iter, wait.reason.clone()))
+            .collect();
     }
 
     /// The events that were kept, each with the time it was recorded.
     pub(crate) fn timed_events(&self) -> impl Iterator<Item = (Timestamp, &Event)> {
         self.times.iter().copied().zip(self.events.iter().flatten())
+    }
+
+    pub(crate) fn new_tick(&mut self) {
+        self.checker.new_tick();
     }
 
     pub(crate) fn checker(&self) -> &Checker {
@@ -280,7 +294,7 @@ impl Ledger for SimLedger {
 #[derive(Clone, Debug)]
 pub(crate) struct Blob {
     hash: u64,
-    pub(crate) bytes: Rc<[u8]>,
+    pub(crate) bytes: Arc<[u8]>,
 }
 
 impl PartialEq for Blob {
@@ -295,16 +309,16 @@ impl Blob {
         hasher.write(bytes);
         Self {
             hash: hasher.0,
-            bytes: Rc::from(bytes),
+            bytes: Arc::from(bytes),
         }
     }
 }
 
 /// Files by path.
-pub(crate) type Files = BTreeMap<Rc<str>, Blob>;
+pub(crate) type Files = BTreeMap<Arc<str>, Blob>;
 
 pub(crate) fn put(files: &mut Files, path: &str, content: impl AsRef<[u8]>) {
-    files.insert(Rc::from(path), Blob::new(content.as_ref()));
+    files.insert(Arc::from(path), Blob::new(content.as_ref()));
 }
 
 pub(crate) fn text(files: &Files, path: &str) -> Option<String> {
@@ -321,7 +335,7 @@ fn tracked(files: &Files) -> Files {
     files
         .iter()
         .filter(|(path, _)| !is_ignored(path))
-        .map(|(path, blob)| (Rc::clone(path), blob.clone()))
+        .map(|(path, blob)| (Arc::clone(path), blob.clone()))
         .collect()
 }
 
@@ -330,7 +344,7 @@ fn checked_out(tree: &Files, worktree: &Files) -> Files {
     let mut files = tree.clone();
     for (path, blob) in worktree {
         if is_ignored(path) {
-            files.insert(Rc::clone(path), blob.clone());
+            files.insert(Arc::clone(path), blob.clone());
         }
     }
     files
@@ -386,7 +400,7 @@ struct Commit {
 pub(crate) struct GateNote {
     pub(crate) iter: u64,
     /// The tracked files the gates looked at.
-    pub(crate) tree: Rc<Files>,
+    pub(crate) tree: Arc<Files>,
     pub(crate) gates: Vec<String>,
     pub(crate) passed: bool,
     /// Whether the tree held nothing but tracked files when they began, as
@@ -412,7 +426,7 @@ pub(crate) struct Audit {
     pub(crate) gate_runs: Vec<GateNote>,
     /// Every run of the experiments: the iteration whose working tree they
     /// ran in, and the tracked files they measured.
-    pub(crate) measurements: Vec<(u64, Rc<Files>)>,
+    pub(crate) measurements: Vec<(u64, Arc<Files>)>,
     pub(crate) changes_opened: BTreeMap<String, u32>,
     pub(crate) changes_closed: BTreeMap<String, u32>,
     pub(crate) merges: Vec<MergeNote>,
@@ -484,7 +498,7 @@ pub(crate) struct Inner {
     pub(crate) records: BTreeMap<String, Vec<u8>>,
     pub(crate) stop: Option<StopRequest>,
 
-    trees: BTreeMap<Oid, Rc<Files>>,
+    trees: BTreeMap<Oid, Arc<Files>>,
     commits: BTreeMap<Oid, Commit>,
     pub(crate) remote: BTreeMap<String, Oid>,
     pub(crate) local: BTreeMap<u64, Oid>,
@@ -547,12 +561,12 @@ impl Inner {
         let id = tree_id(&files);
         self.trees
             .entry(id.clone())
-            .or_insert_with(|| Rc::new(files));
+            .or_insert_with(|| Arc::new(files));
         id
     }
 
     /// The files of a tree, or of the tree of a commit.
-    pub(crate) fn files(&self, id: &Oid) -> Result<Rc<Files>, PortError> {
+    pub(crate) fn files(&self, id: &Oid) -> Result<Arc<Files>, PortError> {
         let tree = self.commits.get(id).map_or(id, |commit| &commit.tree);
         self.trees
             .get(tree)
@@ -777,7 +791,7 @@ fn compare(from: &Files, to: &Files) -> Vec<Changed> {
 fn three_way(origin: &Files, ours: &Files, theirs: &Files) -> Result<Files, Vec<String>> {
     let mut merged = Files::new();
     let mut conflicts = Vec::new();
-    let paths: BTreeSet<&Rc<str>> = origin
+    let paths: BTreeSet<&Arc<str>> = origin
         .keys()
         .chain(ours.keys())
         .chain(theirs.keys())
@@ -793,7 +807,7 @@ fn three_way(origin: &Files, ours: &Files, theirs: &Files) -> Result<Files, Vec<
             continue;
         };
         if let Some(blob) = result {
-            merged.insert(Rc::clone(path), blob.clone());
+            merged.insert(Arc::clone(path), blob.clone());
         }
     }
     if conflicts.is_empty() {
@@ -917,15 +931,22 @@ fn reported(experiment: &str, rule: &str, files: &Files) -> Result<BTreeMap<Stri
 /// The simulated world. One value is the host, the repository, the forge
 /// and the runner of programs at once.
 pub(crate) struct Sim {
-    pub(crate) faults: Rc<Faults>,
+    pub(crate) faults: Arc<Faults>,
     /// What the ledger of the campaign shows of itself.
-    pub(crate) journal: Rc<JournalView>,
+    pub(crate) journal: Arc<JournalView>,
     /// What people ask of the campaign through the forge.
-    pub(crate) signals: Rc<Signals>,
+    pub(crate) signals: Arc<Signals>,
     clock: Cell<i64>,
     pub(crate) inner: RefCell<Inner>,
+    /// A person looks at the changes that lie with them whenever an agent
+    /// is called, and not only when the campaign has come to rest.
+    pub(crate) attentive: Cell<bool>,
+    /// How many agents are at work, and the most there ever were.
+    pub(crate) busy: Cell<(u32, u32)>,
+    /// How long an agent takes on the clock of the machine.
+    pub(crate) takes: Cell<Duration>,
     /// What the agents do in each iteration.
-    script: Box<dyn Fn(u64) -> Act>,
+    script: Box<dyn Fn(u64) -> Act + Send + Sync>,
 }
 
 impl Sim {
@@ -936,7 +957,7 @@ impl Sim {
     pub(crate) fn new(
         seed: &Files,
         config: &Config,
-        script: impl Fn(u64) -> Act + 'static,
+        script: impl Fn(u64) -> Act + Send + Sync + 'static,
     ) -> Self {
         let mut inner = Inner {
             all_gates: config.gates.iter().map(|gate| gate.name.clone()).collect(),
@@ -961,12 +982,15 @@ impl Sim {
         let commit = inner.commit(tree, Vec::new(), "Seed\n");
         inner.remote.insert(BASE.to_owned(), commit);
         Self {
-            faults: Rc::new(Faults::default()),
-            journal: Rc::new(JournalView::default()),
-            signals: Rc::new(Signals::default()),
+            faults: Arc::new(Faults::default()),
+            journal: Arc::new(JournalView::default()),
+            signals: Arc::new(Signals::default()),
             // A round date, so that times in failures are readable.
             clock: Cell::new(1_800_000_000_000_000),
             inner: RefCell::new(inner),
+            attentive: Cell::new(false),
+            busy: Cell::new((0, 0)),
+            takes: Cell::new(Duration::ZERO),
             script: Box::new(script),
         }
     }
@@ -977,12 +1001,12 @@ impl Sim {
 
     pub(crate) fn advance(&self, by: Duration) {
         let micros = i64::try_from(by.as_micros()).unwrap();
-        self.clock.set(self.clock.get() + micros);
+        self.clock.change(|now| now + micros);
     }
 
     /// Moves the clock forward to `time`, if it is not there yet.
     pub(crate) fn wait_until(&self, time: Timestamp) {
-        self.clock.set(self.clock.get().max(time.as_micros()));
+        self.clock.change(|now| now.max(time.as_micros()));
     }
 
     /// An operation that only looks.
@@ -1052,7 +1076,7 @@ impl Sim {
     }
 
     /// The files on the base branch at the remote.
-    pub(crate) fn base_files(&self) -> Rc<Files> {
+    pub(crate) fn base_files(&self) -> Arc<Files> {
         let inner = self.inner.borrow();
         inner.files(&inner.remote[BASE]).unwrap()
     }
@@ -1209,6 +1233,31 @@ impl Sim {
             commit
         };
         inner.remote.insert(BASE.to_owned(), commit);
+    }
+
+    /// The person the change of an iteration lies with decides about it.
+    /// What they do depends on which change waits, and on what was wrong
+    /// with it.
+    pub(crate) fn person_decides(&self, iter: u64, reason: &str) {
+        if reason == WAIT_REVERT {
+            // What waits is the change that undoes a merge.
+            if self
+                .inner
+                .borrow()
+                .remote
+                .contains_key(&names::revert_branch(iter))
+            {
+                self.person_merges_revert(iter);
+            }
+            return;
+        }
+        // The change with the work of the iteration waits: the engine left
+        // it to a person, or gave the iteration up in a world that stumbles
+        // before it came to a decision.
+        match self.act(iter) {
+            Act::BuildDeletesTest => self.person_merges(iter),
+            _ => self.person_closes(iter),
+        }
     }
 
     /// Somebody turns the change of an iteration down by deleting its
@@ -1628,7 +1677,7 @@ impl Workspace for Sim {
             }
             let origin = match inner.merge_base(&head, base) {
                 Some(origin) => inner.files(&origin)?,
-                None => Rc::new(Files::new()),
+                None => Arc::new(Files::new()),
             };
             let theirs = inner.files(base)?;
             match three_way(&origin, &ours, &theirs) {
@@ -2700,7 +2749,7 @@ impl Runner for Sim {
         self.others_after_merge(iter);
         self.inner.borrow_mut().audit.gate_runs.push(GateNote {
             iter,
-            tree: Rc::new(seen),
+            tree: Arc::new(seen),
             gates: run.gates.iter().map(|gate| gate.name.clone()).collect(),
             passed: verdict.passed(),
             fresh,
@@ -2784,7 +2833,7 @@ impl Runner for Sim {
             .borrow_mut()
             .audit
             .measurements
-            .push((iter, Rc::new(seen)));
+            .push((iter, Arc::new(seen)));
 
         self.faults.point().map_err(gate_error)?;
         if self.faults.hiccup() {
@@ -2819,7 +2868,25 @@ impl Runner for Sim {
             inner.audit.prompts.insert(call, request.prompt.to_owned());
         }
 
-        let status = agents::work(self, self.act(request.iter), request)?;
+        if self.attentive.get() {
+            let lying = self.journal.with_a_person.borrow().clone();
+            for (iter, reason) in lying {
+                if self
+                    .inner
+                    .borrow_mut()
+                    .happened
+                    .insert((iter, "a person decided"))
+                {
+                    self.person_decides(iter, &reason);
+                }
+            }
+        }
+
+        self.busy.change(|(now, most)| (now + 1, most.max(now + 1)));
+        std::thread::sleep(self.takes.get());
+        let status = agents::work(self, self.act(request.iter), request);
+        self.busy.change(|(now, most)| (now - 1, most));
+        let status = status?;
         let duration = Duration::from_secs(40);
         self.advance(duration);
 

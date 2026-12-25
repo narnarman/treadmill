@@ -9,45 +9,80 @@
 use std::collections::BTreeMap;
 
 use treadmill_core::{
-    CampaignState, CampaignStatus, Event, FailureKind, IterationOutcome, Phase, PhaseOutcome,
+    CampaignState, CampaignStatus, Disposition, Event, FailureKind, IterationOutcome, Phase,
+    PhaseOutcome, WAIT_REVERT,
 };
+
+/// What the checker knows of an open iteration.
+#[derive(Default)]
+struct Open {
+    phase: Option<Phase>,
+    /// The attempt number of the open phase.
+    attempt: u32,
+    /// The engine that runs now works on the open phase: it started it or
+    /// took it up, and has not let go of it.
+    at_work: bool,
+    /// Phases that are finished or skipped.
+    settled: [bool; 4],
+    /// The engine asked the forge to merge the change, and the forge is not
+    /// on record with another answer than that it did.
+    merge_asked: bool,
+    disposition: Option<Disposition>,
+    /// The item of the plan the iteration accepted.
+    planned: Option<String>,
+    /// Why the first phase that failed did.
+    first_failure: Option<FailureKind>,
+}
 
 /// Follows the records of one campaign and panics on the first that breaks
 /// a rule.
 pub(crate) struct Checker {
     breaker_threshold: u32,
-    open_iteration: Option<u64>,
-    open_phase: Option<Phase>,
-    /// Phases of the open iteration that are finished or skipped.
-    settled: [bool; 4],
-    last_iteration: u64,
-    /// How every finished iteration ended, in order.
+    /// How many iterations may be open, by the last record that says so.
+    lanes: usize,
+    open: BTreeMap<u64, Open>,
+    /// The iterations that wait. One that has finished and is still here
+    /// has a change that lies with a person.
+    waiting: BTreeMap<u64, String>,
+    /// The item of an iteration that has finished and left its change to a
+    /// person.
+    left_to_a_person: BTreeMap<u64, String>,
+    last_started: u64,
+    /// How every finished iteration ended, in the order they did.
     pub(crate) outcomes: Vec<IterationOutcome>,
-    /// The attempt number of the open phase.
-    open_attempt: u32,
+    /// The same by iteration.
+    pub(crate) ended: BTreeMap<u64, IterationOutcome>,
     /// The highest attempt number any phase reached.
     pub(crate) highest_attempt: u32,
     /// Phases let go of on purpose.
     pub(crate) suspensions: u64,
     /// Phases taken over from an engine that died.
     pub(crate) takeovers: u64,
+    /// The most iterations that were open at the same time.
+    pub(crate) most_open: usize,
+    /// The most phases that were worked on at the same time.
+    pub(crate) most_at_work: usize,
     /// The text shaped like a credential that the simulated agents and
     /// tools let slip.
     token: String,
-    /// The engine asked the forge to merge the change of the open
-    /// iteration, and the forge is not on record with another answer than
-    /// that it did.
-    merge_asked: bool,
     /// After how many failed iterations an item is set aside. Zero when
     /// none ever is.
     item_max_attempts: u32,
     /// How often the iterations that planned an item failed since it was
     /// last merged or released.
     item_failures: BTreeMap<String, u32>,
-    /// The item of the plan the open iteration accepted.
-    planned: Option<String>,
-    /// Why the first phase of the open iteration that failed did.
-    first_failure: Option<FailureKind>,
+}
+
+impl Open {
+    /// Whether the iteration has asked for its merge and is not on record
+    /// as one that left the base branch sound.
+    fn is_landing(&self) -> bool {
+        self.merge_asked
+            && matches!(
+                self.disposition,
+                None | Some(Disposition::Escalated | Disposition::Broken)
+            )
+    }
 }
 
 fn index(phase: Phase) -> usize {
@@ -63,20 +98,87 @@ impl Checker {
             breaker_threshold,
             item_max_attempts,
             item_failures: BTreeMap::new(),
-            planned: None,
-            first_failure: None,
-            open_iteration: None,
-            open_phase: None,
-            settled: [false; 4],
-            last_iteration: 0,
+            lanes: 1,
+            open: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            left_to_a_person: BTreeMap::new(),
+            last_started: 0,
             outcomes: Vec::new(),
-            open_attempt: 0,
+            ended: BTreeMap::new(),
             highest_attempt: 0,
             suspensions: 0,
             takeovers: 0,
+            most_open: 0,
+            most_at_work: 0,
             token: crate::agents::token(),
-            merge_asked: false,
         }
+    }
+
+    /// A tick begins: whoever worked on a phase before is gone.
+    pub(crate) fn new_tick(&mut self) {
+        for open in self.open.values_mut() {
+            open.at_work = false;
+        }
+    }
+
+    fn iteration(&mut self, iter: u64, what: &str) -> &mut Open {
+        self.open
+            .get_mut(&iter)
+            .unwrap_or_else(|| panic!("{what} is recorded outside its iteration {iter}"))
+    }
+
+    /// What has to hold when the engine sets to work on a phase, whether
+    /// it starts it or takes it up.
+    fn may_work_on(&self, before: &CampaignState, iter: u64, phase: Phase) {
+        assert!(
+            matches!(before.status, CampaignStatus::Active),
+            "I12: {phase} is begun in a campaign that is {}",
+            before.status.name()
+        );
+        assert!(
+            before.wait.is_none(),
+            "{phase} of iteration {iter} is begun while the campaign waits"
+        );
+        assert!(
+            !self.waiting.contains_key(&iter),
+            "{phase} of iteration {iter} is begun while the iteration waits for {}",
+            self.waiting[&iter]
+        );
+        // I14: nobody plans on or merges into a base branch that a merge of
+        // the engine is known to have broken.
+        assert!(
+            !matches!(phase, Phase::Plan | Phase::Feedback)
+                || (before.broken_base.is_none()
+                    && !self.waiting.values().any(|reason| reason == WAIT_REVERT)),
+            "I14: {phase} of iteration {iter} is begun on a base branch whose repair is waited for"
+        );
+        for (other, open) in self.open.iter().filter(|(other, _)| **other != iter) {
+            // I20: one plans at a time, and one merges at a time. Until the
+            // one that merges has said that the base branch is sound,
+            // nobody plans on it either.
+            assert!(
+                !(open.at_work
+                    && open.phase == Some(phase)
+                    && matches!(phase, Phase::Plan | Phase::Feedback)),
+                "I20: {phase} of iteration {iter} is begun while that of iteration {other} runs"
+            );
+            assert!(
+                !matches!(phase, Phase::Plan | Phase::Feedback) || !open.is_landing(),
+                "I20: {phase} of iteration {iter} is begun, and iteration {other} has asked for \
+                 its merge and not said that the base branch is sound"
+            );
+        }
+    }
+
+    /// Whether an open iteration has asked for its merge and not said yet
+    /// what became of it.
+    pub(crate) fn one_is_landing(&self) -> bool {
+        self.open.values().any(Open::is_landing)
+    }
+
+    fn count_the_work(&mut self) {
+        let at_work = self.open.values().filter(|open| open.at_work).count();
+        self.most_at_work = self.most_at_work.max(at_work);
     }
 
     /// Looks at an event that is about to be recorded. `before` is the
@@ -93,19 +195,12 @@ impl Checker {
         // the feedback phase is taken up again whoever asks for rest, so
         // that the base branch is looked at and the merge undone when it
         // broke it.
-        match event {
-            Event::IterationStarted { .. } => self.merge_asked = false,
-            Event::StepIntent { key, .. } if key.starts_with("feedback.merge.") => {
-                self.merge_asked = true;
-            }
-            Event::StepDone { key, result, .. } if key.starts_with("feedback.merge.") => {
-                self.merge_asked = result["result"] == "merged";
-            }
-            _ => {}
-        }
         let starts = match event {
             Event::IterationStarted { .. } | Event::PhaseStarted { .. } => true,
-            Event::PhaseResumed { phase, .. } => !(*phase == Phase::Feedback && self.merge_asked),
+            Event::PhaseResumed { iter, phase, .. } => {
+                !(*phase == Phase::Feedback
+                    && self.open.get(iter).is_some_and(|open| open.merge_asked))
+            }
             _ => false,
         };
         assert!(
@@ -123,17 +218,40 @@ impl Checker {
             event.kind()
         );
         let active = matches!(before.status, CampaignStatus::Active);
-        let in_open_iteration = |iter: &u64| self.open_iteration == Some(*iter);
         match event {
-            Event::IterationStarted { iter } => {
+            Event::LanesSet { lanes } => self.lanes = usize::try_from(*lanes).unwrap_or(1),
+            Event::WaitSet {
+                iter: Some(iter),
+                reason,
+                ..
+            } => {
+                self.waiting.insert(*iter, reason.clone());
+            }
+            Event::WaitCleared { iter: Some(iter) } => {
                 assert!(
-                    self.open_iteration.is_none(),
-                    "I5: iteration {iter} starts while iteration {:?} is open",
-                    self.open_iteration
+                    self.waiting.remove(iter).is_some(),
+                    "iteration {iter} waited for nothing"
+                );
+                if !self.open.contains_key(iter) {
+                    self.left_to_a_person.remove(iter);
+                }
+            }
+            Event::IterationStarted { iter } => {
+                let held = self
+                    .waiting
+                    .keys()
+                    .filter(|iter| !self.open.contains_key(iter))
+                    .count();
+                assert!(
+                    self.open.len() + held < self.lanes,
+                    "I5: iteration {iter} starts with {} lanes, while {:?} are open and {held} \
+                     changes lie with a person",
+                    self.lanes,
+                    self.open.keys().collect::<Vec<_>>()
                 );
                 assert_eq!(
                     *iter,
-                    self.last_iteration + 1,
+                    self.last_started + 1,
                     "iterations are numbered without gaps"
                 );
                 assert!(
@@ -158,43 +276,39 @@ impl Checker {
                      {:?} left failing the gates",
                     before.broken_base
                 );
-                self.open_iteration = Some(*iter);
-                self.settled = [false; 4];
+                self.last_started = *iter;
+                // The engine asked about each of them just now, and none
+                // lies with a person but those it waits for.
+                self.left_to_a_person
+                    .retain(|iter, _| self.waiting.contains_key(iter));
+                self.open.insert(*iter, Open::default());
+                self.most_open = self.most_open.max(self.open.len());
             }
             Event::PhaseStarted {
                 iter,
                 phase,
                 attempt,
             } => {
+                self.may_work_on(before, *iter, *phase);
+                let open = self.iteration(*iter, phase.as_str());
                 assert!(
-                    in_open_iteration(iter),
-                    "{phase} starts outside its iteration"
-                );
-                assert!(
-                    self.open_phase.is_none(),
+                    open.phase.is_none(),
                     "I4: {phase} starts while {:?} is open",
-                    self.open_phase
+                    open.phase
                 );
                 for other in Phase::ALL {
-                    let settled = self.settled[index(other)];
+                    let settled = open.settled[index(other)];
                     if index(other) < index(*phase) {
                         assert!(settled, "I3: {phase} starts before {other} has ended");
                     } else {
                         assert!(!settled, "I3: {phase} starts after {other} has ended");
                     }
                 }
-                assert!(
-                    active,
-                    "I12: {phase} starts in a campaign that is {}",
-                    before.status.name()
-                );
-                assert!(
-                    before.wait.is_none(),
-                    "{phase} starts while the campaign waits"
-                );
-                self.open_phase = Some(*phase);
-                self.open_attempt = *attempt;
+                open.phase = Some(*phase);
+                open.attempt = *attempt;
+                open.at_work = true;
                 self.highest_attempt = self.highest_attempt.max(*attempt);
+                self.count_the_work();
             }
             Event::PhaseResumed {
                 iter,
@@ -202,34 +316,30 @@ impl Checker {
                 attempt,
                 ..
             } => {
-                assert!(
-                    in_open_iteration(iter),
-                    "{phase} is taken up outside its iteration"
-                );
+                self.may_work_on(before, *iter, *phase);
+                let open = self.iteration(*iter, phase.as_str());
                 assert_eq!(
-                    self.open_phase,
+                    open.phase,
                     Some(*phase),
                     "I4: {phase} is taken up, and it is not the open phase"
                 );
                 assert!(
-                    active,
-                    "I12: {phase} is taken up in a campaign that is {}",
-                    before.status.name()
+                    !open.at_work,
+                    "{phase} is taken up while somebody works on it"
                 );
-                assert!(
-                    before.wait.is_none(),
-                    "{phase} is taken up while the campaign waits"
-                );
+                open.at_work = true;
                 // Taking up a phase the engine let go of is not a new
                 // attempt; taking over from an engine that died is.
-                if *attempt > self.open_attempt {
-                    self.takeovers += 1;
-                }
-                self.open_attempt = *attempt;
+                let taken_over = *attempt > open.attempt;
+                open.attempt = *attempt;
+                self.takeovers += u64::from(taken_over);
                 self.highest_attempt = self.highest_attempt.max(*attempt);
+                self.count_the_work();
             }
             Event::PhaseSuspended { iter, phase, .. } => {
-                assert!(in_open_iteration(iter) && self.open_phase == Some(*phase));
+                let open = self.iteration(*iter, phase.as_str());
+                assert!(open.phase == Some(*phase) && open.at_work);
+                open.at_work = false;
                 self.suspensions += 1;
             }
             Event::PhaseFinished {
@@ -237,41 +347,50 @@ impl Checker {
                 phase,
                 outcome,
             } => {
-                assert!(
-                    in_open_iteration(iter),
-                    "{phase} ends outside its iteration"
-                );
+                let open = self.iteration(*iter, phase.as_str());
                 if let PhaseOutcome::Failed { reason, .. } = outcome {
-                    self.first_failure.get_or_insert(*reason);
+                    open.first_failure.get_or_insert(*reason);
                 }
                 assert_eq!(
-                    self.open_phase,
+                    open.phase,
                     Some(*phase),
                     "I4: {phase} ends, and it is not the open phase"
                 );
-                self.open_phase = None;
-                self.settled[index(*phase)] = true;
+                open.phase = None;
+                open.at_work = false;
+                open.settled[index(*phase)] = true;
             }
             Event::PhaseSkipped { iter, phase, .. } => {
-                assert!(in_open_iteration(iter) && self.open_phase.is_none());
+                let open = self.iteration(*iter, phase.as_str());
+                assert!(open.phase.is_none());
                 assert!(
-                    !self.settled[index(*phase)],
+                    !open.settled[index(*phase)],
                     "{phase} is skipped after it ended"
                 );
-                self.settled[index(*phase)] = true;
+                open.settled[index(*phase)] = true;
             }
             Event::StepIntent { iter, key, .. }
             | Event::StepDone { iter, key, .. }
             | Event::StepFailed { iter, key, .. } => {
+                let open = self.iteration(*iter, key);
                 assert!(
-                    in_open_iteration(iter) && self.open_phase.is_some(),
-                    "the step {key} is recorded outside an open phase"
+                    open.phase.is_some() && open.at_work,
+                    "the step {key} is recorded, and nobody works on a phase of iteration {iter}"
                 );
-                let phase = self.open_phase.map_or("", Phase::as_str);
+                let phase = open.phase.map_or("", Phase::as_str);
                 assert!(
                     key.starts_with(phase) && key[phase.len()..].starts_with('.'),
                     "the step {key} is recorded in the {phase} phase"
                 );
+                if key.starts_with("feedback.merge.") {
+                    match event {
+                        Event::StepIntent { .. } => open.merge_asked = true,
+                        Event::StepDone { result, .. } => {
+                            open.merge_asked = result["result"] == "merged";
+                        }
+                        _ => {}
+                    }
+                }
                 // I19: no plan is accepted for an item that is set aside.
                 if let (Event::StepDone { result, .. }, "plan.accept") = (event, key.as_str()) {
                     let item = result["item"].as_str().unwrap_or_default().to_owned();
@@ -281,42 +400,60 @@ impl Checker {
                         "I19: iteration {iter} plans {item}, which failed {failures} times and \
                          was not released"
                     );
-                    self.planned = Some(item);
+                    // I21: no two iterations work on the same item.
+                    let taken = self
+                        .open
+                        .iter()
+                        .filter(|(other, _)| *other != iter)
+                        .filter_map(|(other, open)| Some((other, open.planned.as_ref()?)))
+                        .chain(&self.left_to_a_person)
+                        .find(|(_, theirs)| **theirs == item);
+                    assert!(
+                        taken.is_none(),
+                        "I21: iteration {iter} plans {item}, which another one has: {taken:?}"
+                    );
+                    self.iteration(*iter, key).planned = Some(item);
                 }
             }
             Event::ItemReleased { item } => {
                 self.item_failures.remove(item);
             }
-            Event::ChangeDisposed { iter, .. } => {
-                assert!(in_open_iteration(iter) && self.open_phase == Some(Phase::Feedback));
+            Event::ChangeDisposed { iter, disposition } => {
+                let open = self.iteration(*iter, "a disposition");
+                assert!(open.phase == Some(Phase::Feedback));
+                open.disposition = Some(*disposition);
             }
             Event::IterationFinished { iter, outcome } => {
-                assert!(in_open_iteration(iter) && self.open_phase.is_none());
+                let Some(open) = self.open.remove(iter) else {
+                    panic!("iteration {iter} ends, and it is not open");
+                };
+                assert!(open.phase.is_none());
                 assert!(
-                    self.settled.iter().all(|settled| *settled),
+                    open.settled.iter().all(|settled| *settled),
                     "iteration {iter} ends with a phase that never ended"
                 );
-                self.open_iteration = None;
-                self.last_iteration = *iter;
                 self.outcomes.push(*outcome);
+                self.ended.insert(*iter, *outcome);
                 // What an iteration says about its item: merged, the item
                 // starts again; left to a person, nothing; failed, one
                 // more, unless the failure was the engine's or the
                 // executor's own.
                 let excused = matches!(
-                    self.first_failure.take(),
+                    open.first_failure,
                     Some(
                         FailureKind::ExecutorError
                             | FailureKind::ResumeLimit
                             | FailureKind::Internal
                     )
                 );
-                if let Some(item) = self.planned.take() {
+                if let Some(item) = open.planned {
                     match outcome {
                         IterationOutcome::Merged => {
                             self.item_failures.remove(&item);
                         }
-                        IterationOutcome::Escalated => {}
+                        IterationOutcome::Escalated => {
+                            self.left_to_a_person.insert(*iter, item);
+                        }
                         _ if excused => {}
                         _ => *self.item_failures.entry(item).or_insert(0) += 1,
                     }
