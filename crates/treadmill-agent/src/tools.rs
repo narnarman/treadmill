@@ -139,6 +139,7 @@ pub struct Toolbox {
     scratch: PathBuf,
     limits: ToolLimits,
     run_allow: Vec<String>,
+    env_allow: Vec<String>,
     sandbox: Sandbox,
     serial: AtomicU64,
 }
@@ -181,6 +182,7 @@ impl Toolbox {
             scratch,
             limits,
             run_allow,
+            env_allow: Vec::new(),
             sandbox: Sandbox::None,
             serial: AtomicU64::new(0),
         })
@@ -193,6 +195,14 @@ impl Toolbox {
     #[must_use]
     pub fn confined(mut self, sandbox: Sandbox) -> Self {
         self.sandbox = sandbox;
+        self
+    }
+
+    /// The same functions with these variables of the engine's environment
+    /// given to what `run` starts, on top of the basic ones.
+    #[must_use]
+    pub fn seeing(mut self, env_allow: Vec<String>) -> Self {
+        self.env_allow = env_allow;
         self
     }
 
@@ -272,8 +282,10 @@ impl Toolbox {
                 &format!(
                     "Run a program in the repository root and get what it printed. \
                      There is no shell: no pipes, no redirection, no wildcards. \
-                     These programs may be run: {}.",
-                    self.run_allow.join(", ")
+                     These programs may be run: {}. One that runs longer than {} seconds is \
+                     stopped.",
+                    self.run_allow.join(", "),
+                    self.limits.run_timeout.as_secs()
                 ),
                 json!({"command": {"type": "string",
                                    "description": "The program and its arguments, as on a command line."}}),
@@ -897,7 +909,12 @@ impl Toolbox {
             cwd: Some(self.root.clone()),
             stdin: Stdin::Empty,
             env: Env {
-                inherit: BASE_ENVIRONMENT.iter().map(OsString::from).collect(),
+                inherit: BASE_ENVIRONMENT
+                    .iter()
+                    .copied()
+                    .chain(self.env_allow.iter().map(String::as_str))
+                    .map(OsString::from)
+                    .collect(),
                 set: Vec::new(),
             },
             limits: Limits {

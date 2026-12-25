@@ -193,7 +193,17 @@ fn describe_executor(executor: &ExecutorConfig) -> String {
         if api.run_allow.is_empty() {
             text.push_str(", may run no programs");
         } else {
-            text.push_str(&format!(", may run {}", api.run_allow.join(", ")));
+            text.push_str(&format!(
+                ", may run {} for {} each",
+                api.run_allow.join(", "),
+                human_duration(api.run_timeout)
+            ));
+            if !executor.env_allow.is_empty() {
+                text.push_str(&format!(
+                    ", which also see {}",
+                    executor.env_allow.join(", ")
+                ));
+            }
         }
         return text;
     }

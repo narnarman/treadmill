@@ -55,7 +55,7 @@ use crate::select::SelectionPolicy;
 
 pub use executor::{
     AGENT_PHASES, ApiConfig, DEFAULT_API_IDLE_TIMEOUT, DEFAULT_API_MAX_TOKENS,
-    DEFAULT_API_MAX_TURNS, ExecutorConfig, ExecutorSandbox, Instructions,
+    DEFAULT_API_MAX_TURNS, DEFAULT_API_RUN_TIMEOUT, ExecutorConfig, ExecutorSandbox, Instructions,
     LAST_MESSAGE_FILE_PLACEHOLDER, MAX_LIMIT_PATTERN_LEN, MAX_LIMIT_PATTERNS, MAX_RUN_ALLOW,
     PROMPT_FILE_PLACEHOLDER, PhaseExecutors, PromptVia, UsageParser, is_loopback_http,
     preset_names, preset_text,

@@ -161,7 +161,8 @@ pub struct ExecutorConfig {
     /// How consumption is read from the output. Default: not at all.
     pub usage_parser: UsageParser,
     /// Environment variables the program may see in addition to the basic
-    /// ones. This is where an API key is let through, by name.
+    /// ones. This is where an API key is let through, by name. With
+    /// `kind = "openai-compat"` they are for the programs the model runs.
     pub env_allow: Vec<String>,
     /// Longest allowed run time of one call. Default: 45 minutes.
     pub timeout: Duration,
@@ -215,6 +216,8 @@ pub struct ApiConfig {
     /// The programs the model may start with its `run` tool, by name. Empty
     /// means the tool is not offered.
     pub run_allow: Vec<String>,
+    /// Longest run time of one such program.
+    pub run_timeout: Duration,
     /// How much the model is told about the way to work.
     pub instructions: Instructions,
 }
@@ -274,6 +277,9 @@ pub const DEFAULT_API_MAX_TOKENS: u64 = 2_000_000;
 /// because a model on a small machine can read a full context for minutes
 /// before its first word.
 pub const DEFAULT_API_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Longest run time of a program the model starts, by default.
+pub const DEFAULT_API_RUN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Most entries of `run_allow`.
 pub const MAX_RUN_ALLOW: usize = 64;
@@ -389,6 +395,7 @@ pub(super) struct RawExecutor {
     temperature: Option<f64>,
     stream: Option<bool>,
     run_allow: Option<Vec<String>>,
+    run_timeout: Option<String>,
     instructions: Option<String>,
 }
 
@@ -437,6 +444,7 @@ impl RawExecutor {
             temperature: self.temperature.or(base.temperature),
             stream: self.stream.or(base.stream),
             run_allow: self.run_allow.or(base.run_allow),
+            run_timeout: self.run_timeout.or(base.run_timeout),
             instructions: self.instructions.or(base.instructions),
         }
     }
@@ -447,7 +455,6 @@ impl RawExecutor {
             ("argv", self.argv.is_some()),
             ("prompt_via", self.prompt_via.is_some()),
             ("usage_parser", self.usage_parser.is_some()),
-            ("env_allow", self.env_allow.is_some()),
             ("max_output", self.max_output.is_some()),
             ("limit_patterns", self.limit_patterns.is_some()),
         ];
@@ -463,6 +470,7 @@ impl RawExecutor {
             ("temperature", self.temperature.is_some()),
             ("stream", self.stream.is_some()),
             ("run_allow", self.run_allow.is_some()),
+            ("run_timeout", self.run_timeout.is_some()),
             ("instructions", self.instructions.is_some()),
         ];
         let foreign: &[(&'static str, bool)] = if is_api { &command } else { &api };
@@ -622,6 +630,24 @@ impl RawExecutor {
             );
         }
 
+        let run_timeout = self
+            .run_timeout
+            .take()
+            .and_then(|text| positive_duration(&key("run_timeout"), &text, problems))
+            .unwrap_or(DEFAULT_API_RUN_TIMEOUT);
+
+        // The model reads what its programs print, and it is no business of
+        // theirs who asks the server.
+        if let Some(variable) = &api_key_env
+            && self.env_allow.iter().flatten().any(|name| name == variable)
+        {
+            problems.add(
+                key("env_allow"),
+                "names the variable of api_key_env; the key is for the engine, and the programs \
+                 the model runs do not get it",
+            );
+        }
+
         let instructions = match self.instructions.as_deref() {
             None | Some("short") => Instructions::Short,
             Some("detailed") => Instructions::Detailed,
@@ -647,6 +673,7 @@ impl RawExecutor {
             temperature_milli,
             stream: self.stream.unwrap_or(true),
             run_allow,
+            run_timeout,
         }
     }
 
@@ -1456,6 +1483,7 @@ mod tests {
                     temperature_milli: None,
                     stream: true,
                     run_allow: vec![],
+                    run_timeout: Duration::from_secs(5 * 60),
                     instructions: Instructions::Short,
                 }),
             }]
@@ -1482,6 +1510,8 @@ mod tests {
             temperature = 0.2
             stream = false
             run_allow = ["cargo", "cargo", "make"]
+            run_timeout = "20m"
+            env_allow = ["CARGO_HOME", "CARGO_HOME"]
             timeout = "1h"
             idle_timeout = "90s"
             "#,
@@ -1498,6 +1528,8 @@ mod tests {
         assert_eq!(api.temperature(), Some(0.2));
         assert!(!api.stream);
         assert_eq!(api.run_allow, ["cargo", "make"]);
+        assert_eq!(api.run_timeout, Duration::from_secs(20 * 60));
+        assert_eq!(executor.env_allow, ["CARGO_HOME"]);
     }
 
     #[test]
@@ -1600,9 +1632,19 @@ mod tests {
             Instructions::Detailed
         );
         assert_problem(
-            &with("env_allow = [\"HOME\"]\n"),
-            "executor.local.env_allow",
+            &with("max_output = \"1MiB\"\n"),
+            "executor.local.max_output",
             "belongs to kind = \"command\"",
+        );
+        assert_problem(
+            &with("run_timeout = \"0s\"\n"),
+            "executor.local.run_timeout",
+            "",
+        );
+        assert_problem(
+            &with("api_key_env = \"MODEL_KEY\"\nenv_allow = [\"HOME\", \"MODEL_KEY\"]\n"),
+            "executor.local.env_allow",
+            "the programs the model runs do not get it",
         );
     }
 

@@ -975,3 +975,48 @@ fn what_a_model_asks_to_run_is_run_inside_the_confinement_of_the_call() {
     // And nothing of it is in the record of the call either.
     assert!(!desk.record("stdout").contains("the key of the user"));
 }
+
+#[test]
+fn what_a_model_asks_to_run_gets_the_time_and_the_variables_the_campaign_gives_it() {
+    let desk = Desk::new();
+    let server = Server::start(vec![
+        // Cargo sets both for its tests.
+        calls("run", &json!({"command": "printenv CARGO_PKG_NAME"})),
+        calls("run", &json!({"command": "printenv CARGO_PKG_VERSION"})),
+        calls("run", &json!({"command": "sleep 30"})),
+        finishes("Looked around."),
+    ]);
+    let executor = Desk::executor(
+        &server.base_url,
+        "run_allow = [\"printenv\", \"sleep\"]\nrun_timeout = \"1s\"\n\
+         env_allow = [\"CARGO_PKG_NAME\"]\n",
+    );
+    let started = Instant::now();
+    let outcome = desk.call(executor, &Cancel::new());
+    assert_eq!(outcome.status, AgentStatus::Completed, "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    let bodies = server.bodies();
+    let answer = |question: usize| {
+        let messages = bodies[question]["messages"].as_array().unwrap();
+        messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(answer(1).contains("treadmill-engine"), "{}", answer(1));
+    assert!(answer(2).contains("exit code 1"), "{}", answer(2));
+    assert!(
+        answer(3).contains("it ran longer than 1 seconds"),
+        "{}",
+        answer(3)
+    );
+    // The model knows beforehand how long it has.
+    assert!(
+        bodies[0]["tools"]
+            .to_string()
+            .contains("runs longer than 1 seconds is stopped"),
+        "{}",
+        bodies[0]["tools"]
+    );
+}

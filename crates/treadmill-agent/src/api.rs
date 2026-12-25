@@ -419,10 +419,14 @@ impl Executor for ApiExecutor<'_> {
         let hands = Toolbox::new(
             &workdir,
             &tool_scratch,
-            ToolLimits::default(),
+            ToolLimits {
+                run_timeout: api.run_timeout,
+                ..ToolLimits::default()
+            },
             api.run_allow.clone(),
         )
         .map_err(io_error("cannot prepare the tools in", &workdir))?
+        .seeing(config.env_allow.clone())
         .confined(request.sandbox.clone());
 
         let log = OpenOptions::new()
