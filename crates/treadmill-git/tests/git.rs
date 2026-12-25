@@ -16,7 +16,8 @@ use std::process::Command;
 
 use tempfile::TempDir;
 use treadmill_git::{
-    ChangeKind, EntryKind, Error, Git, MIN_VERSION, Merged, Oid, Options, Pushed, WorktreeOutcome,
+    ChangeKind, EntryKind, Error, Git, Ignored, MIN_VERSION, Merged, Oid, Options, Pushed,
+    WorktreeOutcome,
 };
 use treadmill_proc::Cancel;
 
@@ -169,21 +170,22 @@ fn write(tree: &Path, file: &str, content: &str) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_restored_tree_holds_its_commit_and_keeps_what_is_ignored() {
+fn a_restored_tree_is_what_a_fresh_checkout_of_its_commit_would_be() {
     let fixture = Fixture::new();
     let (tree, _) = fixture.worktree();
     write(&tree, "src/lib.rs", "pub fn one() {}\n");
     let commit = fixture.git.commit_all(&tree, "Add one").unwrap().commit;
 
     // What a gate may leave behind: a changed file, a new file, a deleted
-    // file, a repository of its own, and a build cache.
+    // file, a repository of its own, and files git is told to ignore.
     write(&tree, "src/lib.rs", "pub fn two() {}\n");
     write(&tree, "coverage.xml", "<coverage/>\n");
     fs::remove_file(tree.join("README.md")).unwrap();
     fixture.raw(&tree, &["init", "--quiet", "nested"]);
     write(&tree, "nested/file.txt", "x\n");
-    write(&tree, "target/cache.bin", "kept\n");
-    write(&tree, "run.log", "kept\n");
+    write(&tree, "target/cache.bin", "in no commit\n");
+    write(&tree, "run.log", "in no commit\n");
+    write(&tree, "src/deep.log", "in no commit\n");
 
     fixture.git.restore_worktree(&tree).unwrap();
     assert_eq!(fixture.git.head(&tree).unwrap(), commit);
@@ -194,8 +196,9 @@ fn a_restored_tree_holds_its_commit_and_keeps_what_is_ignored() {
     assert!(tree.join("README.md").is_file());
     assert!(!tree.join("coverage.xml").exists());
     assert!(!tree.join("nested").exists());
-    assert!(tree.join("target/cache.bin").is_file());
-    assert!(tree.join("run.log").is_file());
+    assert!(!tree.join("target").exists());
+    assert!(!tree.join("run.log").exists());
+    assert!(!tree.join("src/deep.log").exists());
     assert_eq!(
         fixture.git.stage_all(&tree).unwrap(),
         fixture.git.tree_of(&tree, &commit).unwrap()
@@ -228,7 +231,10 @@ fn a_tree_is_put_back_to_a_snapshot_without_moving_the_branch() {
     write(&tree, "coverage/report.xml", "<coverage/>\n");
     write(&tree, "cache/objects.bin", "kept between runs\n");
 
-    fixture.git.restore_snapshot(&tree, &snapshot).unwrap();
+    fixture
+        .git
+        .restore_snapshot(&tree, &snapshot, Ignored::Keep)
+        .unwrap();
     assert_eq!(
         fs::read_to_string(tree.join("src/lib.rs")).unwrap(),
         "pub fn one() {}\n"
@@ -245,7 +251,20 @@ fn a_tree_is_put_back_to_a_snapshot_without_moving_the_branch() {
     assert_eq!(fixture.git.head(&tree).unwrap(), base);
 
     // Again: nothing to do, and no complaint.
-    fixture.git.restore_snapshot(&tree, &snapshot).unwrap();
+    fixture
+        .git
+        .restore_snapshot(&tree, &snapshot, Ignored::Keep)
+        .unwrap();
+    assert_eq!(fixture.git.stage_all(&tree).unwrap(), snapshot);
+
+    // Laid out to be judged, it is the snapshot and nothing else.
+    assert!(tree.join("cache/objects.bin").exists());
+    fixture
+        .git
+        .restore_snapshot(&tree, &snapshot, Ignored::Remove)
+        .unwrap();
+    assert!(!tree.join("cache").exists());
+    assert!(tree.join("notes.txt").is_file());
     assert_eq!(fixture.git.stage_all(&tree).unwrap(), snapshot);
 }
 
@@ -435,13 +454,19 @@ fn packing_leaves_no_loose_object_and_loses_none() {
     assert_eq!(fixture.git.head(&tree).unwrap(), kept);
     assert!(fixture.git.is_ancestor(&repo, &base, &kept).unwrap());
     // The tree that drifts is still there, and the tree can be put back to it.
-    fixture.git.restore_snapshot(&tree, &adrift).unwrap();
+    fixture
+        .git
+        .restore_snapshot(&tree, &adrift, Ignored::Keep)
+        .unwrap();
     assert_eq!(fs::read_to_string(tree.join("b.txt")).unwrap(), "b\n");
     // The second time they are packed too, and still there.
     fixture.git.pack(&repo).unwrap();
     assert_eq!(fixture.git.loose_objects(&repo).unwrap(), 0);
     fixture.git.restore_worktree(&tree).unwrap();
-    fixture.git.restore_snapshot(&tree, &adrift).unwrap();
+    fixture
+        .git
+        .restore_snapshot(&tree, &adrift, Ignored::Keep)
+        .unwrap();
     assert_eq!(fs::read_to_string(tree.join("b.txt")).unwrap(), "b\n");
 }
 

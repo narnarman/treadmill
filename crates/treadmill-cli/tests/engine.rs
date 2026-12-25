@@ -1799,6 +1799,36 @@ fn a_builder_that_leaves_a_program_a_large_file_or_a_link_outside_is_stopped_bef
 }
 
 #[test]
+fn a_change_that_leans_on_an_ignored_file_is_not_merged() {
+    let bench = Bench::new(&Cast {
+        measures: "[[gate]]\nname = \"handy\"\nrun = \"test -f cache/handy\"\n",
+        ..Cast::builder("hoarder")
+    });
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    // The gate passes while the change is built: the file lies in the
+    // builder's tree. The commit does not have it.
+    assert_eq!(bench.step(1, "build.check.1")["verdict"], "pass");
+    let judged = bench.step(1, "experiment.gates");
+    assert_eq!(judged["verdict"], "fail");
+    assert_eq!(judged["failed"], json!(["handy"]));
+    assert_eq!(bench.outcomes(), ["rejected"]);
+    assert!(bench.on_base("src/task-000001.txt").is_none());
+    let finished = bench
+        .events("phase.finished")
+        .into_iter()
+        .map(|event| event.to_string())
+        .find(|event| event.contains("gate_failed"))
+        .unwrap();
+    assert!(
+        finished.contains(
+            "failed: handy (handy had passed in the builder's working tree, which also holds \
+             the files that .gitignore excludes; the commit is judged without them)"
+        ),
+        "{finished}"
+    );
+}
+
+#[test]
 fn a_program_left_beside_the_report_closes_the_change_and_is_not_pushed() {
     let bench = Bench::new(&Cast {
         feedback: "litterer".to_owned(),

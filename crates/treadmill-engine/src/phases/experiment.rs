@@ -3,7 +3,8 @@
 //! metrics are measured on it and compared with the commit it started from.
 //!
 //! ```text
-//! experiment.gates    the tree is made equal to the commit, all gates run;
+//! experiment.gates    the tree is made what a fresh checkout of the commit
+//!                     would be, all gates run;
 //!                     then the experiments, here and on the base commit
 //!                     when that one was not measured before
 //! experiment.comment  the result is put on the change
@@ -12,8 +13,8 @@
 //! The result is on record with the id of the commit it is about. A merge
 //! later asks the ledger for exactly that.
 
-use serde_json::json;
-use treadmill_core::{FailureKind, Phase, PhaseOutcome};
+use serde_json::{Value, json};
+use treadmill_core::{FailureKind, Phase, PhaseOutcome, Stage};
 use treadmill_forge::{ChangeId, Forge as _};
 
 use super::{Judging, judgement_text, metric_problems, unmet_criteria};
@@ -73,11 +74,12 @@ impl Run<'_> {
         };
         if judged["verdict"].as_str() != Some("pass") {
             let (failed, not_run) = (list("failed"), list("not_run"));
+            let hint = self.passed_beside_ignored_files(&judged)?;
             return Err(Flow::failed(
                 FailureKind::GateFailed,
                 match (failed.is_empty(), not_run.is_empty()) {
-                    (false, true) => format!("failed: {failed}"),
-                    (false, false) => format!("failed: {failed}; not run: {not_run}"),
+                    (false, true) => format!("failed: {failed}{hint}"),
+                    (false, false) => format!("failed: {failed}; not run: {not_run}{hint}"),
                     (true, _) => format!("not run: {not_run}"),
                 },
             ));
@@ -97,5 +99,32 @@ impl Run<'_> {
             ));
         }
         Ok(PhaseOutcome::Passed)
+    }
+
+    /// A word on required gates that failed here and had passed in the
+    /// build loop, on the same content. The one thing that differs is what
+    /// the repository ignores: the builder's tree had it, a checkout of the
+    /// commit does not. Empty when there is no such gate.
+    fn passed_beside_ignored_files(&self, judged: &Value) -> Result<String, Flow> {
+        let config = &self.loaded()?.config;
+        let names: Vec<&str> = judged["failed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|name| {
+                config
+                    .gates_for(Stage::Build)
+                    .any(|gate| gate.required && gate.name == *name)
+            })
+            .collect();
+        if names.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            " ({} had passed in the builder's working tree, which also holds the files that \
+             .gitignore excludes; the commit is judged without them)",
+            names.join(", ")
+        ))
     }
 }

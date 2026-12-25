@@ -74,7 +74,7 @@ mod run;
 mod store;
 mod worktree;
 
-pub use commit::{Committed, Merged};
+pub use commit::{Committed, Ignored, Merged};
 pub use diff::{ChangeKind, DiffSummary, EntryKind, FileChange};
 pub use error::Error;
 pub use name::{MAX_BRANCH_LEN, Oid, ParseOidError, is_valid_branch_name};

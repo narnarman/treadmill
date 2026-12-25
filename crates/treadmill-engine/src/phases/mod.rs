@@ -314,7 +314,9 @@ impl Run<'_> {
     ///
     /// To measure, the tree is made to hold exactly the commit, whichever
     /// commit that is, and is put back on the iteration's branch afterwards.
-    /// The branch itself is not touched.
+    /// Ignored files go as well: build output of the change would otherwise
+    /// be there when the commit it started from is measured. The branch
+    /// itself is not touched.
     pub(crate) fn measured(
         &mut self,
         iter: u64,
@@ -330,7 +332,7 @@ impl Run<'_> {
         }
 
         let workspace = self.world.workspace;
-        workspace.reset_to(iter, commit)?;
+        workspace.lay_out(iter, commit)?;
         let part = format!("{}/metrics-{}", at.part, commit.short(12));
         let report = self.run_experiments(iter, at.phase, &part, at.source);
         // What the experiments left lying around goes with this; the tree

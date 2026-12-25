@@ -389,6 +389,9 @@ pub(crate) struct GateNote {
     pub(crate) tree: Rc<Files>,
     pub(crate) gates: Vec<String>,
     pub(crate) passed: bool,
+    /// Whether the tree held nothing but tracked files when they began, as
+    /// a fresh checkout would.
+    pub(crate) fresh: bool,
 }
 
 /// One merge the forge carried out for the engine.
@@ -1582,9 +1585,20 @@ impl Workspace for Sim {
     fn restore(&self, iter: u64) -> Result<Oid, PortError> {
         self.effect(|inner| {
             let head = inner.local_head(iter)?;
-            let files = checked_out(&*inner.files(&head)?, inner.worktree(iter)?);
+            inner.worktree(iter)?;
+            let files = inner.files(&head)?.as_ref().clone();
             inner.worktrees.insert(iter, files);
             Ok(head)
+        })
+    }
+
+    fn lay_out(&self, iter: u64, tree: &Oid) -> Result<(), PortError> {
+        self.effect(|inner| {
+            inner.held(tree)?;
+            inner.worktree(iter)?;
+            let files = inner.files(tree)?.as_ref().clone();
+            inner.worktrees.insert(iter, files);
+            Ok(())
         })
     }
 
@@ -2402,7 +2416,11 @@ impl Sim {
         );
         let left = inner.files(&landed).unwrap();
         let seen_failing = inner.audit.gate_runs.iter().any(|run| {
-            run.iter == iter && !run.passed && run.gates == inner.all_gates && run.tree == left
+            run.iter == iter
+                && !run.passed
+                && run.fresh
+                && run.gates == inner.all_gates
+                && run.tree == left
         });
         assert!(
             seen_failing && inner.wrong_with(&left).is_some(),
@@ -2434,10 +2452,12 @@ impl Sim {
         let merged = inner.files(head).unwrap();
 
         // I7: the gates, all of them, passed on what is merged. Only the
-        // iteration's own documents and the backlog may differ.
+        // iteration's own documents and the backlog may differ, and no
+        // ignored file was there: what is merged has none.
         let judged = inner.audit.gate_runs.iter().any(|run| {
             run.iter == iter
                 && run.passed
+                && run.fresh
                 && run.gates == inner.all_gates
                 && compare(&run.tree, &merged)
                     .iter()
@@ -2584,6 +2604,14 @@ impl Runner for Sim {
             self.faults.die_at(1);
             self.faults.point().map_err(gate_error)?;
         }
+        let fresh = !seen.keys().any(|path| is_ignored(path));
+        // Between the attempts of a build a cache may stay. Every other run
+        // of the gates is a judgement.
+        let in_build = run.out_dir.iter().any(|part| part == "build");
+        assert!(
+            fresh || in_build,
+            "I7: iteration {iter} is judged in a tree with ignored files in it"
+        );
         let seen = tracked(&seen);
         let run_number = {
             let mut inner = self.inner.borrow_mut();
@@ -2675,6 +2703,7 @@ impl Runner for Sim {
             tree: Rc::new(seen),
             gates: run.gates.iter().map(|gate| gate.name.clone()).collect(),
             passed: verdict.passed(),
+            fresh,
         });
 
         self.faults.point().map_err(gate_error)?;
@@ -2709,7 +2738,10 @@ impl Runner for Sim {
                 path: run.workdir.to_owned(),
             });
         };
-        let seen = tracked(&seen);
+        assert!(
+            !seen.keys().any(|path| is_ignored(path)),
+            "I15: iteration {iter} is measured in a tree with ignored files in it"
+        );
         let run_number = {
             let mut inner = self.inner.borrow_mut();
             inner.gate_runs += 1;
