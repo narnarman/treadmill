@@ -111,6 +111,22 @@ fn anything_runs_with(marker: &str) -> bool {
         })
 }
 
+/// Whether every process that [`anything_runs_with`] finds is gone within a
+/// few seconds. bubblewrap passes the exit status of its child on before the
+/// first process of the confinement has ended and taken the others along:
+/// they are gone some milliseconds after it, and not at the same moment.
+/// What got out of the confinement sleeps for years.
+fn all_ends_with(marker: &str) -> bool {
+    let started = Instant::now();
+    while anything_runs_with(marker) {
+        if started.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
 /// A number of seconds no other `sleep` on this machine is likely to have.
 fn marker(salt: u32) -> String {
     format!(
@@ -415,7 +431,7 @@ fn nothing_a_confined_child_started_outlives_it() {
     let run = confined(&sandbox, &script, &[&places.tree]);
     assert_eq!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stderr);
     assert_eq!(run.stdout, "started\n");
-    assert!(!anything_runs_with(&escaped), "the helper is still running");
+    assert!(all_ends_with(&escaped), "the helper is still running");
 
     // The same for a child that had to be stopped.
     let stuck = marker(2);
@@ -437,7 +453,7 @@ fn nothing_a_confined_child_started_outlives_it() {
         fs::read_to_string(out.path().join("stdout")).unwrap(),
         "started\n"
     );
-    assert!(!anything_runs_with(&stuck), "something is still running");
+    assert!(all_ends_with(&stuck), "something is still running");
 }
 
 fn run_spec(spec: &Spec) -> Outcome {
