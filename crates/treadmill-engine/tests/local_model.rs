@@ -416,6 +416,67 @@ fn a_key_travels_as_a_bearer_token_and_appears_in_no_file() {
 }
 
 #[test]
+fn a_key_that_the_server_repeats_is_not_written_down() {
+    let key = ["stand", "in", "0123456789"].join("-");
+    let server = Server::start(vec![refuses(
+        "401 Unauthorized",
+        &[],
+        &json!({"message": format!("the key {key} is not known")}),
+    )]);
+    let desk = Desk::new();
+    let (tree, out) = (desk.tree(), desk.out());
+    let outcome = ApiExecutor::new(
+        Desk::executor(&server.base_url, ""),
+        &CurlWire,
+        Some(key.clone()),
+    )
+    .run(&desk.request(&tree, &out), &Cancel::new())
+    .unwrap();
+    let reason = failure(&outcome);
+    assert!(
+        reason.contains("the key <the key> is not known"),
+        "{reason}"
+    );
+    for kind in ["prompt.md", "stdout", "stderr"] {
+        assert!(!desk.record(kind).contains(&key), "{kind}");
+    }
+}
+
+#[test]
+fn an_answer_cut_off_at_its_limit_is_on_record_as_that() {
+    let body = json!({
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""},
+                     "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 400, "completion_tokens": 64, "total_tokens": 464,
+                  "prompt_tokens_details": {"cached_tokens": 300}}
+    });
+    let server = Server::start(vec![
+        Play::Answer(http(
+            "200 OK",
+            &["Content-Type: application/json"],
+            &body.to_string(),
+        )),
+        finishes("Nothing to do."),
+    ]);
+    let desk = Desk::new();
+    let outcome = desk.call(
+        Desk::executor(&server.base_url, "max_answer_tokens = 64\n"),
+        &Cancel::new(),
+    );
+    assert_eq!(outcome.status, AgentStatus::Completed);
+    assert_eq!(outcome.usage.cached_tokens_in, Some(300));
+    let log = desk.record("stderr");
+    assert!(
+        log.contains(
+            "an answer without a call, 400 tokens in (300 cached) and 64 out, cut off at the \
+             limit on one answer"
+        ),
+        "{log}"
+    );
+    assert!(server.bodies()[1].to_string().contains("was cut off"));
+}
+
+#[test]
 fn a_key_that_is_named_and_not_set_stops_the_call_before_it_starts() {
     let desk = Desk::new();
     let executor = Desk::executor(

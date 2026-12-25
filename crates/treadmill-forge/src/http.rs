@@ -29,7 +29,7 @@ use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -415,6 +415,16 @@ impl CurlTransport {
                 Some(files.body.as_path())
             }
         };
+        // curl writes into files that are there already with the
+        // permissions they have; it would make its own for all to read.
+        for path in [&files.answer, &files.headers] {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(Self::io("cannot write", path))?;
+        }
         let input = Input::new(configuration(request, body_file, options.plain_http)?);
 
         let scheme = if request.url.starts_with("https://") {
@@ -525,12 +535,7 @@ impl CurlTransport {
             .ok_or_else(|| Self::unreachable("curl reported no status for the answer"))?;
         let dump = Self::read_capped(&files.headers, 1024 * 1024)?;
         let headers = last_header_block(&String::from_utf8_lossy(&dump));
-        let body = if files.answer.exists() {
-            Self::read_capped(&files.answer, options.max_response_bytes)?
-        } else {
-            // curl makes no file for an answer without content.
-            Vec::new()
-        };
+        let body = Self::read_capped(&files.answer, options.max_response_bytes)?;
         if body.len() as u64 > options.max_response_bytes {
             return Err(Self::unreachable(format!(
                 "the answer is longer than the {} bytes that are accepted",
@@ -571,6 +576,7 @@ impl Transport for CurlTransport {
         let scratch = &self.options.scratch;
         fs::DirBuilder::new()
             .recursive(true)
+            .mode(0o700)
             .create(scratch)
             .map_err(Self::io("cannot create", scratch))?;
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);

@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, reason = "test code")]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -518,6 +519,13 @@ fn the_output_directory_is_created_when_it_is_missing() {
 
     assert_eq!(text(&nested.join("test.1.stdout")), "hi\n");
     assert!(report.verdict.passed());
+    // Output holds what programs read: it is for its owner only.
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dirs.out.path().join("a")), 0o700);
+    assert_eq!(mode(&nested), 0o700);
+    for stream in ["stdout", "stderr"] {
+        assert_eq!(mode(&nested.join(format!("test.1.{stream}"))), 0o600);
+    }
 }
 
 #[test]

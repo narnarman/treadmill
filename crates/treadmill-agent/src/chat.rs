@@ -212,6 +212,15 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// What the request was worth in new tokens: those sent that the server
+    /// did not have from before, and those of the answer.
+    #[must_use]
+    pub fn fresh(self) -> u64 {
+        self.prompt
+            .saturating_sub(self.cached.unwrap_or(0))
+            .saturating_add(self.completion)
+    }
+
     fn parse(value: &Value) -> Option<Self> {
         let usage = value.as_object()?;
         let prompt = usage.get("prompt_tokens")?.as_u64()?;

@@ -666,7 +666,7 @@ impl Runner for ProcessRunner {
         // the confinement has not failed at its work: no attempt is spent
         // on it.
         if !request.sandbox.is_none() {
-            fs::create_dir_all(request.out_dir)
+            crate::gates::private_dir(request.out_dir)
                 .map_err(|error| error.to_string())
                 .and_then(|()| {
                     crate::sandbox::check(request.sandbox, request.workdir, request.out_dir, cancel)

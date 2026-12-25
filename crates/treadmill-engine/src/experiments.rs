@@ -177,7 +177,7 @@ pub fn run_experiments(
         });
     }
     let out_dir = |path: &Path| {
-        fs::create_dir_all(path).map_err(|source| GateError::OutDir {
+        crate::gates::private_dir(path).map_err(|source| GateError::OutDir {
             path: path.to_owned(),
             source,
         })
