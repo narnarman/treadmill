@@ -180,6 +180,7 @@ impl Run<'_> {
                 self.record(&Event::WaitSet {
                     until: None,
                     reason: WAIT_STOP.to_owned(),
+                    iter: None,
                 })?;
                 Ok(true)
             }
@@ -192,6 +193,7 @@ impl Run<'_> {
                 self.record(&Event::WaitSet {
                     until: Some(until),
                     reason: WAIT_RATE_LIMIT.to_owned(),
+                    iter: None,
                 })?;
                 Ok(true)
             }

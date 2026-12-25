@@ -39,6 +39,9 @@ use crate::lessons::{DEFAULT_LEARNINGS_MAX_BYTES, MAX_LEARNINGS_MAX_BYTES};
 /// configuration does not say.
 const DEFAULT_RUN_FILES_KEPT: u32 = 500;
 
+/// Most iterations a campaign may work on at the same time.
+const MAX_LANES: u32 = 16;
+
 /// The least `loop.run_files_kept` may be, short of 0 for "all". The
 /// planner is shown the summaries of the latest iterations, and a person
 /// looking into a failure wants more than the last one.
@@ -759,6 +762,7 @@ struct RawMerge {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLoop {
+    lanes: Option<i64>,
     max_agent_attempts: Option<i64>,
     max_phase_attempts: Option<i64>,
     breaker_threshold: Option<i64>,
@@ -1306,6 +1310,17 @@ impl RawLoop {
             problems,
         );
 
+        let lanes = match self.lanes {
+            None => defaults.lanes,
+            Some(lanes) => u32::try_from(lanes)
+                .ok()
+                .filter(|lanes| (1..=MAX_LANES).contains(lanes))
+                .unwrap_or_else(|| {
+                    problems.add("loop.lanes", format!("must be between 1 and {MAX_LANES}"));
+                    defaults.lanes
+                }),
+        };
+
         // Zero is allowed for the initial pause: it switches backoff off.
         let mut pause = |key: &str, text: Option<String>, default: Duration| match text {
             None => default,
@@ -1350,9 +1365,7 @@ impl RawLoop {
             max_phase_attempts,
             backoff: Backoff { initial, max },
             budget,
-            // The engine works on one thing at a time. The key for more
-            // comes with the engine that can.
-            lanes: defaults.lanes,
+            lanes,
         };
         (policy, no_progress)
     }
@@ -2923,6 +2936,18 @@ mod tests {
             "loop.max_phase_attempts",
             "at least 1",
         );
+        assert_eq!(parse(MINIMAL).policy.lanes, 1);
+        assert_eq!(
+            parse(&format!("{MINIMAL}[loop]\nlanes = 4\n")).policy.lanes,
+            4
+        );
+        for wrong in [-1, 0, 17] {
+            assert_problem(
+                &format!("[loop]\nlanes = {wrong}\n"),
+                "loop.lanes",
+                "between 1 and 16",
+            );
+        }
         assert_problem(
             "[loop]\nbreaker_threshold = -3\n",
             "loop.breaker_threshold",

@@ -272,7 +272,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(Alert::of(&Event::WaitCleared {}), None);
+        assert_eq!(Alert::of(&Event::WaitCleared { iter: None }), None);
     }
 
     #[test]

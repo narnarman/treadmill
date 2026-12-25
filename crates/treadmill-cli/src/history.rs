@@ -328,7 +328,7 @@ impl Chronicle {
                     });
                 }
             }
-            Event::WaitCleared {} => self.end_wait(at),
+            Event::WaitCleared { iter: None } => self.end_wait(at),
             _ => {}
         }
     }
@@ -1137,6 +1137,7 @@ mod tests {
             Event::WaitSet {
                 until: Some(at(52)),
                 reason: "rate_limited".into(),
+                iter: None,
             },
         );
         tell(
@@ -1144,9 +1145,10 @@ mod tests {
             Event::WaitSet {
                 until: Some(at(52)),
                 reason: "rate_limited".into(),
+                iter: None,
             },
         );
-        tell(52, Event::WaitCleared {});
+        tell(52, Event::WaitCleared { iter: None });
         tell(60, Event::IterationStarted { iter: 2 });
         tell(
             60,

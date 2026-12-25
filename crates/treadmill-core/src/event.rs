@@ -213,10 +213,31 @@ pub enum Event {
         until: Option<Timestamp>,
         /// What the campaign is waiting for, such as `rate_limit`.
         reason: String,
+        /// The iteration that waits, when it is one of them and not the
+        /// whole campaign. The iteration is open, or it has ended and a
+        /// person still has to decide about its change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iter: Option<u64>,
     },
     /// The wait is over.
     #[serde(rename = "wait.cleared")]
-    WaitCleared {},
+    WaitCleared {
+        /// The iteration that waited, when it was one of them and not the
+        /// whole campaign.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iter: Option<u64>,
+    },
+    /// The campaign works on this many iterations at a time from now on.
+    ///
+    /// The number comes from the configuration. It is on record so that a
+    /// campaign in which everything waits can be told from one with a free
+    /// lane without reading the configuration. A campaign that never had
+    /// more than one lane has no such record.
+    #[serde(rename = "lanes.set")]
+    LanesSet {
+        /// How many. At least 1.
+        lanes: u32,
+    },
     /// Resources were spent.
     ///
     /// Recorded after the step that spent them, because only then is the
@@ -456,7 +477,7 @@ pub enum EventCodecError {
 }
 
 /// Every kind string, in declaration order.
-const KINDS: [&str; 23] = [
+const KINDS: [&str; 24] = [
     "campaign.created",
     "campaign.paused",
     "campaign.resumed",
@@ -480,6 +501,7 @@ const KINDS: [&str; 23] = [
     "phase.suspended",
     "ledger.restored",
     "item.released",
+    "lanes.set",
 ];
 
 impl Event {
@@ -502,7 +524,7 @@ impl Event {
             Self::ChangeDisposed { .. } => KINDS[12],
             Self::IterationFinished { .. } => KINDS[13],
             Self::WaitSet { .. } => KINDS[14],
-            Self::WaitCleared {} => KINDS[15],
+            Self::WaitCleared { .. } => KINDS[15],
             Self::LedgerRepaired { .. } => KINDS[16],
             Self::LedgerRewound { .. } => KINDS[17],
             Self::BudgetCharged { .. } => KINDS[18],
@@ -510,6 +532,7 @@ impl Event {
             Self::PhaseSuspended { .. } => KINDS[20],
             Self::LedgerRestored { .. } => KINDS[21],
             Self::ItemReleased { .. } => KINDS[22],
+            Self::LanesSet { .. } => KINDS[23],
         }
     }
 
@@ -759,6 +782,7 @@ mod tests {
                 Event::WaitSet {
                     until: Some(Timestamp::UNIX_EPOCH),
                     reason: "rate_limit".into(),
+                    iter: None,
                 },
                 "wait.set",
                 json!({"until": "1970-01-01T00:00:00.000000Z", "reason": "rate_limit"}),
@@ -767,11 +791,31 @@ mod tests {
                 Event::WaitSet {
                     until: None,
                     reason: "human_review".into(),
+                    iter: None,
                 },
                 "wait.set",
                 json!({"until": null, "reason": "human_review"}),
             ),
-            (Event::WaitCleared {}, "wait.cleared", json!({})),
+            (
+                Event::WaitSet {
+                    until: None,
+                    reason: "human_review".into(),
+                    iter: Some(7),
+                },
+                "wait.set",
+                json!({"until": null, "reason": "human_review", "iter": 7}),
+            ),
+            (Event::WaitCleared { iter: None }, "wait.cleared", json!({})),
+            (
+                Event::WaitCleared { iter: Some(7) },
+                "wait.cleared",
+                json!({"iter": 7}),
+            ),
+            (
+                Event::LanesSet { lanes: 4 },
+                "lanes.set",
+                json!({"lanes": 4}),
+            ),
             (
                 Event::LedgerRepaired { dropped_bytes: 41 },
                 "ledger.repaired",

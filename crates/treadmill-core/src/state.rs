@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::budget::{BudgetState, Scope, Usage};
 use crate::event::{
     Disposition, Event, FailureKind, HaltReason, IterationOutcome, PhaseOutcome, WAIT_BACKOFF,
+    WAIT_REVERT, WAIT_REVIEW,
 };
 use crate::phase::Phase;
 use crate::plan::WorkKind;
@@ -29,7 +30,7 @@ pub const MAX_STEP_KEY_LEN: usize = 128;
 /// same state. **Raise this number with every change to `apply` or to the
 /// state's fields that makes it fold old records differently**, so that
 /// states written before the change are replayed and not trusted.
-pub const STATE_VERSION: u32 = 2;
+pub const STATE_VERSION: u32 = 3;
 
 /// Everything the engine knows about a campaign.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -44,12 +45,29 @@ pub struct CampaignState {
     pub next_iter: u64,
     /// The iterations in progress, by number. A campaign that works on one
     /// thing at a time has at most one; one with several lanes has at most
-    /// one for each lane. The state does not know how many lanes there
-    /// are: whoever starts iterations does ([`crate::decide()`]).
+    /// one for each lane. Whoever starts iterations sees to that
+    /// ([`crate::decide()`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub open: BTreeMap<u64, IterationState>,
-    /// What the campaign is waiting for, if anything.
+    /// What the whole campaign is waiting for, if anything. Nothing
+    /// starts in any lane meanwhile.
     pub wait: Option<Wait>,
+    /// What single iterations wait for, by number. The others go on.
+    ///
+    /// An iteration in here is open, or it has ended and a person still
+    /// has to decide about its change. Either way it holds its lane.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waits: BTreeMap<u64, Wait>,
+    /// Iterations that have ended and about whose change nobody has made
+    /// sure yet that it needs no decision, with the backlog item each had
+    /// planned. The start of an iteration says that all of them were
+    /// looked at: from then on only those that wait are in here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub undecided: BTreeMap<u64, Option<String>>,
+    /// How many iterations the campaign works on at a time, as far as the
+    /// ledger says. The configuration is what decides.
+    #[serde(default = "one_lane", skip_serializing_if = "is_one_lane")]
+    pub lanes: u32,
     /// Failure streak used by the circuit breaker.
     pub breaker: Breaker,
     /// Counts of finished iterations by outcome.
@@ -69,6 +87,18 @@ pub struct CampaignState {
     pub work: WorkHistory,
     /// Time of the last applied event.
     pub last_event_at: Option<Timestamp>,
+}
+
+const fn one_lane() -> u32 {
+    1
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde hands the field over by reference"
+)]
+const fn is_one_lane(lanes: &u32) -> bool {
+    *lanes == 1
 }
 
 /// The key of the step whose result is the plan an iteration was judged
@@ -252,6 +282,12 @@ pub struct IterationState {
     pub usage: Usage,
     /// What each phase has spent, indexed by [`Phase::index`].
     pub phase_usage: [Usage; 4],
+    /// Backlog items that other iterations finished with while this one was
+    /// open, with the iteration that had each. The base branch as this
+    /// iteration knows it may still have them open; they are not its to
+    /// plan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settled_elsewhere: BTreeMap<String, u64>,
 }
 
 impl WorkHistory {
@@ -345,6 +381,7 @@ impl IterationState {
             disposition: None,
             usage: Usage::ZERO,
             phase_usage: [Usage::ZERO; 4],
+            settled_elsewhere: BTreeMap::new(),
         }
     }
 
@@ -608,15 +645,23 @@ pub enum TransitionError {
         /// The iteration.
         iter: u64,
     },
-    /// A plan was accepted for an item that another open iteration works
-    /// on.
+    /// A plan was accepted for an item that belongs to another iteration.
     #[error("the item {item:?} is being worked on by iteration {by}")]
     ItemTaken {
         /// The backlog item.
         item: String,
-        /// The open iteration that has it.
+        /// The iteration that has it.
         by: u64,
     },
+    /// A wait names an iteration that never started.
+    #[error("iteration {iter} has not started and cannot wait")]
+    NothingToWait {
+        /// The number in the event.
+        iter: u64,
+    },
+    /// A campaign was given no lane to work in.
+    #[error("a campaign needs at least one lane")]
+    NoLanes,
     /// `wait.cleared` appeared without a wait.
     #[error("there is no wait to clear")]
     NoWait,
@@ -648,24 +693,22 @@ impl CampaignState {
         self.open.get(&iter)
     }
 
-    /// The open iteration that has an accepted plan for the backlog item
-    /// `item`, when there is one. No two open iterations have a plan for
-    /// the same item.
-    #[must_use]
-    pub fn works_on(&self, item: &str) -> Option<u64> {
-        self.open
-            .values()
-            .find(|iteration| iteration.item() == Some(item))
-            .map(|iteration| iteration.iter)
-    }
-
-    /// What the iteration `iter` may not plan because other open
-    /// iterations work on it: the argument of
-    /// [`crate::Candidates::beside`].
+    /// What the iteration `iter` may not plan because it is another
+    /// iteration's: the argument of [`crate::Candidates::beside`]. That is
+    /// what the other open iterations have accepted plans for, what lies
+    /// with a person ([`undecided`](Self::undecided)), and what others
+    /// finished with since this one started.
     #[must_use]
     pub fn taken_beside(&self, iter: u64) -> Vec<crate::select::Taken> {
-        self.taken_items()
-            .filter(|(_, by)| *by != iter)
+        let mut taken: BTreeMap<&str, u64> = self
+            .iteration(iter)
+            .into_iter()
+            .flat_map(|iteration| &iteration.settled_elsewhere)
+            .map(|(item, by)| (item.as_str(), *by))
+            .collect();
+        taken.extend(self.taken_items().filter(|(_, by)| *by != iter));
+        taken
+            .into_iter()
             .map(|(id, by)| crate::select::Taken {
                 id: id.to_owned(),
                 iter: by,
@@ -673,12 +716,44 @@ impl CampaignState {
             .collect()
     }
 
-    /// The backlog items the open iterations have accepted plans for, with
-    /// the iteration that has each.
+    /// The backlog items the open iterations have accepted plans for and
+    /// the ones whose change is not known to be decided, with the
+    /// iteration that has each.
     pub fn taken_items(&self) -> impl Iterator<Item = (&str, u64)> {
+        let undecided = self
+            .undecided
+            .iter()
+            .filter_map(|(iter, item)| Some((item.as_deref()?, *iter)));
         self.open
             .values()
             .filter_map(|iteration| Some((iteration.item()?, iteration.iter)))
+            .chain(undecided)
+    }
+
+    /// How many lanes are in use: one for every open iteration, and one for
+    /// every iteration that ended and waits for a person.
+    #[must_use]
+    pub fn lanes_in_use(&self) -> usize {
+        let waiting_after_the_end = self
+            .waits
+            .keys()
+            .filter(|iter| !self.open.contains_key(iter))
+            .count();
+        self.open.len() + waiting_after_the_end
+    }
+
+    /// The wait that says best what holds the campaign up: the one of the
+    /// whole campaign, or else the one of an iteration that ends first.
+    /// Waits without a deadline come last.
+    #[must_use]
+    pub fn nearest_wait(&self) -> Option<(Option<u64>, &Wait)> {
+        if let Some(wait) = &self.wait {
+            return Some((None, wait));
+        }
+        self.waits
+            .iter()
+            .min_by_key(|(_, wait)| wait.until.unwrap_or(Timestamp::MAX))
+            .map(|(iter, wait)| (Some(*iter), wait))
     }
 
     /// Folds one event into the state.
@@ -705,6 +780,7 @@ impl CampaignState {
                 });
                 self.status = CampaignStatus::Active;
                 self.next_iter = 1;
+                self.lanes = one_lane();
             }
             Event::LedgerRepaired { .. }
             | Event::LedgerRewound { .. }
@@ -784,6 +860,8 @@ impl CampaignState {
                     });
                 }
                 self.open.insert(*iter, IterationState::new(*iter, at));
+                self.undecided
+                    .retain(|ended, _| self.waits.contains_key(ended));
                 self.next_iter = self.next_iter.saturating_add(1);
                 self.breaker.backoff_due = false;
                 self.budget.charge(
@@ -983,11 +1061,14 @@ impl CampaignState {
                 // with a plan for it; the second one is not accepted.
                 if key == PLAN_ACCEPT_STEP
                     && let Some(item) = accepted_item(result)
-                    && let Some(by) = self.works_on(item)
+                    && let Some(taken) = self
+                        .taken_beside(*iter)
+                        .into_iter()
+                        .find(|taken| taken.id == item)
                 {
                     return Err(TransitionError::ItemTaken {
-                        item: item.to_owned(),
-                        by,
+                        item: taken.id,
+                        by: taken.iter,
                     });
                 }
                 self.set_step(
@@ -1052,7 +1133,16 @@ impl CampaignState {
                 let planned = iteration.planned();
                 let blames_the_item = iteration.failure_blames_the_item();
                 self.open.remove(iter);
+                self.waits.remove(iter);
                 self.totals.iterations += 1;
+                let item = planned.as_ref().map(|(item, _)| item.clone());
+                if matches!(
+                    outcome,
+                    IterationOutcome::Merged | IterationOutcome::Escalated
+                ) {
+                    self.settle_elsewhere(*iter, item.as_deref());
+                }
+                self.undecided.insert(*iter, item);
                 if let Some((item, kind)) = planned {
                     self.work.note(&item, kind, *outcome, blames_the_item);
                 }
@@ -1082,32 +1172,72 @@ impl CampaignState {
                 }
             }
 
-            Event::WaitSet { until, reason } => {
+            Event::WaitSet {
+                until,
+                reason,
+                iter,
+            } => {
+                if let Some(iter) = iter
+                    && !(1..self.next_iter).contains(iter)
+                {
+                    return Err(TransitionError::NothingToWait { iter: *iter });
+                }
+                let iter = iter.or_else(|| self.decided_by_a_person(reason));
                 if reason == WAIT_BACKOFF {
                     self.breaker.backoff_due = false;
                 }
                 // Waiting on for the same thing is one wait, however often
                 // the time of the next look is moved. Its beginning is
                 // what tells how long the campaign has waited.
-                let since = self
-                    .wait
-                    .as_ref()
+                let before = match iter {
+                    Some(iter) => self.waits.get(&iter),
+                    None => self.wait.as_ref(),
+                };
+                let since = before
                     .filter(|wait| wait.reason == *reason)
                     .map_or(at, |wait| wait.since);
-                self.wait = Some(Wait {
+                let wait = Wait {
                     until: *until,
                     reason: reason.clone(),
                     since,
-                });
+                };
+                match iter {
+                    Some(iter) => {
+                        self.waits.insert(iter, wait);
+                    }
+                    None => self.wait = Some(wait),
+                }
             }
             Event::ItemReleased { item } => {
                 self.work.item_failures.remove(item);
             }
-            Event::WaitCleared {} => {
-                if self.wait.is_none() {
-                    return Err(TransitionError::NoWait);
+            Event::WaitCleared { iter } => {
+                // A record without a number ends the wait of the campaign,
+                // or the one an engine wrote without saying whose it is.
+                let iter = match iter {
+                    Some(iter) => Some(*iter),
+                    None if self.wait.is_some() => None,
+                    None => self.next_iter.checked_sub(1),
+                };
+                match iter {
+                    None => self.wait = None,
+                    Some(iter) => {
+                        if self.waits.remove(&iter).is_none() {
+                            return Err(TransitionError::NoWait);
+                        }
+                        // The wait of an iteration that has ended was for
+                        // the person who decided about its change.
+                        if let Some(item) = self.undecided.remove(&iter) {
+                            self.settle_elsewhere(iter, item.as_deref());
+                        }
+                    }
                 }
-                self.wait = None;
+            }
+            Event::LanesSet { lanes } => {
+                if *lanes == 0 {
+                    return Err(TransitionError::NoLanes);
+                }
+                self.lanes = *lanes;
             }
 
             Event::BudgetCharged {
@@ -1153,19 +1283,37 @@ impl CampaignState {
         Ok(())
     }
 
-    /// What one budget scope has used as of `now`.
-    ///
-    /// The iteration and phase scopes refer to the open iteration and are
-    /// zero when none is open.
+    /// The iteration a wait belongs to whose record does not say. Engines
+    /// that worked on one thing at a time wrote the wait for the decision
+    /// about a change without a number, and it was the last iteration's.
+    fn decided_by_a_person(&self, reason: &str) -> Option<u64> {
+        (reason == WAIT_REVIEW || reason == WAIT_REVERT)
+            .then(|| self.next_iter.saturating_sub(1))
+            .filter(|iter| *iter > 0)
+    }
+
+    /// Notes with every open iteration that the iteration `by` has finished
+    /// with `item`.
+    fn settle_elsewhere(&mut self, by: u64, item: Option<&str>) {
+        let Some(item) = item else {
+            return;
+        };
+        for iteration in self.open.values_mut() {
+            iteration.settled_elsewhere.insert(item.to_owned(), by);
+        }
+    }
+
+    /// What one budget scope has used as of `now`. `iter` is the open
+    /// iteration that the scopes of an iteration and of a phase are about.
+    /// They are zero when there is none.
     #[must_use]
-    pub fn usage(&self, scope: Scope, now: Timestamp) -> Usage {
+    pub fn usage(&self, scope: Scope, iter: Option<u64>, now: Timestamp) -> Usage {
+        let iteration = iter.and_then(|iter| self.iteration(iter));
         match scope {
             Scope::Total => self.budget.total,
             Scope::Daily => self.budget.daily(now),
-            Scope::Iteration => self
-                .current()
-                .map_or(Usage::ZERO, |iteration| iteration.usage),
-            Scope::Phase(phase) => self.current().map_or(Usage::ZERO, |iteration| {
+            Scope::Iteration => iteration.map_or(Usage::ZERO, |iteration| iteration.usage),
+            Scope::Phase(phase) => iteration.map_or(Usage::ZERO, |iteration| {
                 iteration.phase_usage[phase.index()]
             }),
         }
@@ -1319,6 +1467,14 @@ mod tests {
     use crate::event::FailureKind;
 
     const T0: Timestamp = Timestamp::UNIX_EPOCH;
+
+    /// The iteration that has the item, if one does.
+    fn has(state: &CampaignState, item: &str) -> Option<u64> {
+        state
+            .taken_items()
+            .find(|(taken, _)| *taken == item)
+            .map(|(_, by)| by)
+    }
 
     fn created() -> CampaignState {
         let mut state = CampaignState::new();
@@ -1906,9 +2062,9 @@ mod tests {
                 started(2, Phase::Plan),
             ],
         );
-        assert_eq!(state.works_on("alpha"), None);
+        assert_eq!(has(&state, "alpha"), None);
         apply_all(&mut state, &accept(1, "alpha"));
-        assert_eq!(state.works_on("alpha"), Some(1));
+        assert_eq!(has(&state, "alpha"), Some(1));
         assert_eq!(state.iteration(1).unwrap().item(), Some("alpha"));
         assert_eq!(state.iteration(2).unwrap().item(), None);
 
@@ -1948,7 +2104,7 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(state.works_on("alpha"), Some(1));
+        assert_eq!(has(&state, "alpha"), Some(1));
 
         // Another item is fine.
         let [_, other] = accept(2, "beta");
@@ -1995,9 +2151,168 @@ mod tests {
                 started(3, Phase::Plan),
             ],
         );
-        assert_eq!(state.works_on("alpha"), None);
+        assert_eq!(has(&state, "alpha"), None);
         apply_all(&mut state, &accept(3, "alpha"));
-        assert_eq!(state.works_on("alpha"), Some(3));
+        assert_eq!(has(&state, "alpha"), Some(3));
+    }
+
+    /// The way to the end of an iteration whose plan was accepted.
+    fn to_the_end(iter: u64, outcome: IterationOutcome) -> Vec<Event> {
+        let mut events = vec![passed(iter, Phase::Plan)];
+        for phase in [Phase::Build, Phase::Experiment, Phase::Feedback] {
+            events.push(started(iter, phase));
+            events.push(passed(iter, phase));
+        }
+        events.push(Event::IterationFinished { iter, outcome });
+        events
+    }
+
+    #[test]
+    fn an_item_that_was_finished_beside_an_iteration_is_not_its_to_plan() {
+        let begin = |iter| [Event::IterationStarted { iter }, started(iter, Phase::Plan)];
+        let accept = |iter, item: &str| {
+            [
+                Event::StepIntent {
+                    iter,
+                    key: PLAN_ACCEPT_STEP.into(),
+                    detail: Value::Null,
+                },
+                Event::StepDone {
+                    iter,
+                    key: PLAN_ACCEPT_STEP.into(),
+                    result: serde_json::json!({ "item": item, "kind": "feature" }),
+                },
+            ]
+        };
+        for (outcome, free) in [
+            (IterationOutcome::Merged, false),
+            (IterationOutcome::Escalated, false),
+            (IterationOutcome::Rejected, true),
+        ] {
+            let mut state = created();
+            apply_all(&mut state, &begin(1));
+            apply_all(&mut state, &accept(1, "alpha"));
+            apply_all(&mut state, &begin(2));
+            apply_all(&mut state, &to_the_end(1, outcome));
+            // Until the change was looked at, nobody takes the item. The
+            // start of an iteration says that it was.
+            assert_eq!(has(&state, "alpha"), Some(1), "{outcome:?}");
+            apply_all(&mut state, &begin(3));
+            assert_eq!(has(&state, "alpha"), None, "{outcome:?}");
+            // Iteration 2 started from a base branch that did not have the
+            // work yet; iteration 3 sees for itself.
+            let [intent, done] = accept(2, "alpha");
+            apply_all(&mut state, &[intent]);
+            assert_eq!(state.apply(T0, &done).is_ok(), free, "{outcome:?}");
+            if !free {
+                apply_all(&mut state, &accept(3, "alpha"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_item_of_a_change_that_lies_with_a_person_is_taken() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[
+                Event::IterationStarted { iter: 1 },
+                started(1, Phase::Plan),
+                Event::StepIntent {
+                    iter: 1,
+                    key: PLAN_ACCEPT_STEP.into(),
+                    detail: Value::Null,
+                },
+                Event::StepDone {
+                    iter: 1,
+                    key: PLAN_ACCEPT_STEP.into(),
+                    result: serde_json::json!({ "item": "alpha", "kind": "feature" }),
+                },
+            ],
+        );
+        apply_all(&mut state, &to_the_end(1, IterationOutcome::Escalated));
+        apply_all(
+            &mut state,
+            &[
+                Event::WaitSet {
+                    until: None,
+                    reason: WAIT_REVIEW.into(),
+                    iter: Some(1),
+                },
+                Event::IterationStarted { iter: 2 },
+            ],
+        );
+        assert_eq!(state.lanes_in_use(), 2);
+        assert_eq!(has(&state, "alpha"), Some(1));
+        // The person decided. Iteration 2 began before that.
+        apply_all(&mut state, &[Event::WaitCleared { iter: Some(1) }]);
+        assert_eq!(state.lanes_in_use(), 1);
+        assert_eq!(has(&state, "alpha"), None);
+        assert_eq!(state.taken_beside(2).len(), 1);
+        assert!(state.taken_beside(3).is_empty());
+    }
+
+    #[test]
+    fn a_wait_for_a_decision_without_a_number_is_the_last_iterations() {
+        // As engines that knew one lane wrote it.
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+        );
+        apply_all(&mut state, &to_the_end(1, IterationOutcome::Escalated));
+        for reason in [WAIT_REVIEW, WAIT_REVERT] {
+            apply_all(
+                &mut state,
+                &[Event::WaitSet {
+                    until: None,
+                    reason: reason.into(),
+                    iter: None,
+                }],
+            );
+            assert_eq!(state.wait, None);
+            assert_eq!(state.waits[&1].reason, reason);
+        }
+        apply_all(&mut state, &[Event::WaitCleared { iter: None }]);
+        assert!(state.waits.is_empty());
+        assert_eq!(
+            state.apply(T0, &Event::WaitCleared { iter: None }),
+            Err(TransitionError::NoWait)
+        );
+        // Any other wait without a number is the campaign's.
+        apply_all(
+            &mut state,
+            &[Event::WaitSet {
+                until: None,
+                reason: "error".into(),
+                iter: None,
+            }],
+        );
+        assert!(state.wait.is_some() && state.waits.is_empty());
+    }
+
+    #[test]
+    fn only_iterations_that_started_wait_and_a_campaign_has_a_lane() {
+        let mut state = created();
+        apply_all(&mut state, &[Event::IterationStarted { iter: 1 }]);
+        for iter in [0, 2] {
+            let wait = Event::WaitSet {
+                until: None,
+                reason: "error".into(),
+                iter: Some(iter),
+            };
+            assert_eq!(
+                state.apply(T0, &wait),
+                Err(TransitionError::NothingToWait { iter })
+            );
+        }
+        assert_eq!(state.lanes, 1);
+        assert_eq!(
+            state.apply(T0, &Event::LanesSet { lanes: 0 }),
+            Err(TransitionError::NoLanes)
+        );
+        apply_all(&mut state, &[Event::LanesSet { lanes: 3 }]);
+        assert_eq!(state.lanes, 3);
     }
 
     #[test]
@@ -2455,6 +2770,7 @@ mod tests {
         let wait = |until: Option<Timestamp>, reason: &str| Event::WaitSet {
             until,
             reason: reason.into(),
+            iter: None,
         };
         let mut state = created();
         state.apply(later(10), &wait(None, "human_review")).unwrap();
@@ -2471,7 +2787,9 @@ mod tests {
         state.apply(later(80), &wait(None, "checks")).unwrap();
         assert_eq!(state.wait.as_ref().unwrap().since, later(80));
         // So is waiting for the same thing after the wait was over.
-        state.apply(later(90), &Event::WaitCleared {}).unwrap();
+        state
+            .apply(later(90), &Event::WaitCleared { iter: None })
+            .unwrap();
         state.apply(later(95), &wait(None, "checks")).unwrap();
         assert_eq!(state.wait.as_ref().unwrap().since, later(95));
     }
@@ -2491,8 +2809,9 @@ mod tests {
                 Event::WaitSet {
                     until: None,
                     reason: "rate_limit".into(),
+                    iter: None,
                 },
-                Event::WaitCleared {},
+                Event::WaitCleared { iter: None },
             ],
         );
         assert!(state.breaker.backoff_due);
@@ -2501,10 +2820,11 @@ mod tests {
             &[Event::WaitSet {
                 until: Some(T0),
                 reason: WAIT_BACKOFF.into(),
+                iter: None,
             }],
         );
         assert!(!state.breaker.backoff_due);
-        apply_all(&mut state, &[Event::WaitCleared {}]);
+        apply_all(&mut state, &[Event::WaitCleared { iter: None }]);
 
         // Starting the next iteration settles it too, and an escalation
         // neither asks for a pause nor cancels one.
@@ -2543,7 +2863,7 @@ mod tests {
                 charge(Some(1), Some(Phase::Build), 1000),
             ],
         );
-        let cost = |scope| state.usage(scope, T0).cost_micros;
+        let cost = |scope| state.usage(scope, Some(1), T0).cost_micros;
         assert_eq!(cost(Scope::Total), 1111);
         assert_eq!(cost(Scope::Daily), 1111);
         assert_eq!(cost(Scope::Iteration), 1110);
@@ -2551,8 +2871,8 @@ mod tests {
         assert_eq!(cost(Scope::Phase(Phase::Build)), 1000);
         assert_eq!(cost(Scope::Phase(Phase::Experiment)), 0);
         // The start of the iteration was counted without a charge record.
-        assert_eq!(state.usage(Scope::Total, T0).iterations, 1);
-        assert_eq!(state.usage(Scope::Daily, T0).iterations, 1);
+        assert_eq!(state.usage(Scope::Total, None, T0).iterations, 1);
+        assert_eq!(state.usage(Scope::Daily, None, T0).iterations, 1);
     }
 
     #[test]
@@ -2561,11 +2881,14 @@ mod tests {
         let mut events = full_iteration(1, Disposition::Merged);
         events.insert(2, charge(Some(1), Some(Phase::Plan), 500));
         apply_all(&mut state, &events);
-        assert_eq!(state.usage(Scope::Iteration, T0), Usage::ZERO);
+        assert_eq!(state.usage(Scope::Iteration, Some(1), T0), Usage::ZERO);
         apply_all(&mut state, &[Event::IterationStarted { iter: 2 }]);
-        assert_eq!(state.usage(Scope::Iteration, T0), Usage::ZERO);
-        assert_eq!(state.usage(Scope::Phase(Phase::Plan), T0), Usage::ZERO);
-        let total = state.usage(Scope::Total, T0);
+        assert_eq!(state.usage(Scope::Iteration, Some(1), T0), Usage::ZERO);
+        assert_eq!(
+            state.usage(Scope::Phase(Phase::Plan), Some(1), T0),
+            Usage::ZERO
+        );
+        let total = state.usage(Scope::Total, None, T0);
         assert_eq!((total.cost_micros, total.iterations), (500, 2));
     }
 
@@ -2629,7 +2952,7 @@ mod tests {
                 charge(Some(1), Some(Phase::Plan), 5),
             ],
         );
-        assert_eq!(state.usage(Scope::Iteration, T0).cost_micros, 10);
+        assert_eq!(state.usage(Scope::Iteration, Some(1), T0).cost_micros, 10);
         assert_eq!(
             CampaignState::new().apply(T0, &charge(None, None, 1)),
             Err(TransitionError::NotCreated)
@@ -2668,7 +2991,7 @@ mod tests {
     fn waits_are_set_replaced_and_cleared() {
         let mut state = created();
         assert_eq!(
-            state.apply(T0, &Event::WaitCleared {}),
+            state.apply(T0, &Event::WaitCleared { iter: None }),
             Err(TransitionError::NoWait)
         );
         let later = Timestamp::from_micros(60_000_000).unwrap();
@@ -2678,10 +3001,12 @@ mod tests {
                 Event::WaitSet {
                     until: None,
                     reason: "ci".into(),
+                    iter: None,
                 },
                 Event::WaitSet {
                     until: Some(later),
                     reason: "rate_limit".into(),
+                    iter: None,
                 },
             ],
         );
@@ -2693,7 +3018,7 @@ mod tests {
                 since: T0,
             })
         );
-        apply_all(&mut state, &[Event::WaitCleared {}]);
+        apply_all(&mut state, &[Event::WaitCleared { iter: None }]);
         assert_eq!(state.wait, None);
     }
 

@@ -1520,6 +1520,7 @@ fn waits(run: &Run, iter: u64, reason: &str) -> Vec<(Timestamp, Timestamp)> {
             Event::WaitSet {
                 until: Some(until),
                 reason: set,
+                iter: None,
             } if current == iter && set == reason => found.push((at, *until)),
             _ => {}
         }

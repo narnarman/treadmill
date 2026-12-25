@@ -268,9 +268,10 @@ impl Run<'_> {
                         self.record(&Event::WaitSet {
                             until: None,
                             reason,
+                            iter: None,
                         })?;
                     } else {
-                        self.record(&Event::WaitCleared {})?;
+                        self.record(&Event::WaitCleared { iter: None })?;
                     }
                     // Time has passed; the base branch may have moved, and
                     // somebody may have asked the campaign to rest.
@@ -293,7 +294,7 @@ impl Run<'_> {
                     };
                     match self.unless_limited(over)? {
                         Asked::Answer(true) => {
-                            self.record(&Event::WaitCleared {})?;
+                            self.record(&Event::WaitCleared { iter: None })?;
                             self.loaded = None;
                         }
                         Asked::Answer(false) => {
@@ -315,6 +316,7 @@ impl Run<'_> {
                         Asked::LimitedUntil(until) => self.record(&Event::WaitSet {
                             until: Some(until),
                             reason,
+                            iter: None,
                         })?,
                     }
                     continue;
@@ -361,6 +363,7 @@ impl Run<'_> {
                         Asked::Answer(Some(reason)) => self.record(&Event::WaitSet {
                             until: None,
                             reason: reason.to_owned(),
+                            iter: None,
                         })?,
                         Asked::Answer(None) if enough => return Ok(TickEnd::IterationLimit),
                         Asked::Answer(None) => {
@@ -371,6 +374,7 @@ impl Run<'_> {
                         Asked::LimitedUntil(until) => self.record(&Event::WaitSet {
                             until: Some(until),
                             reason: WAIT_RATE_LIMIT.to_owned(),
+                            iter: None,
                         })?,
                     }
                 }
@@ -603,6 +607,7 @@ impl Run<'_> {
                 self.record(&Event::WaitSet {
                     until,
                     reason: reason.to_owned(),
+                    iter: None,
                 })?;
                 if reason == WAIT_ERROR {
                     self.trouble = Some(note.clone());
