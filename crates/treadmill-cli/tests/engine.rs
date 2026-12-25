@@ -1291,6 +1291,113 @@ fn a_builder_that_never_returns_is_ended_at_its_time_limit() {
 }
 
 #[test]
+fn a_time_limit_is_named_where_the_builder_is_given_up_early_too() {
+    // Two attempts that leave nothing behind are the end by themselves,
+    // well before the attempts run out.
+    let bench = Bench::new(&Cast {
+        builder_timeout: "1s",
+        ..Cast::builder("hang")
+    });
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    let build = bench.outcome(1, "build");
+    let detail = build["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("changed nothing")
+            && detail.ends_with("; the last call of the builder ended as timed_out"),
+        "{detail}"
+    );
+    let second = bench.run_file(1, "build/build.2.prompt.md");
+    assert!(
+        second.contains("The call of that attempt did not run to its end: timed_out."),
+        "{second}"
+    );
+    let history = bench.ok(&["history"]).stdout;
+    assert!(history.contains("timed_out"), "{history}");
+}
+
+#[test]
+fn a_tick_that_may_start_no_more_still_writes_down_what_its_last_iteration_led_to() {
+    // The change is left to a person: the campaign waits, and says so.
+    let bench = Bench::new(&Cast::builder("cheater"));
+    let tick = bench.ok(&["tick", "--max-iterations", "1"]).stdout;
+    assert!(
+        tick.contains("now:  waiting for a person to decide the change of iteration 1"),
+        "{tick}"
+    );
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains("next        look whether a person has decided"),
+        "{status}"
+    );
+    let history = bench.ok(&["history"]).stdout;
+    assert!(
+        history.contains("escalated") && history.contains("it deletes 1 test file"),
+        "{history}"
+    );
+
+    // The third failure in a row halts it, in the tick that sees it.
+    let bench = Bench::new(&Cast::all("noop"));
+    let tick = bench.run(&["tick", "--max-iterations", "3"]);
+    assert_eq!(tick.code, HALTED, "{}\n{}", tick.stdout, tick.stderr);
+    assert_eq!(bench.outcomes(), ["abandoned"; 3]);
+}
+
+#[test]
+fn status_goes_by_the_limits_of_the_campaign() {
+    // No pause after a failure, and no halt before the fifth. By the
+    // standard limits there would be one of each.
+    let bench = Bench::new(&Cast {
+        loop_keys: "breaker_threshold = 5\n",
+        ..Cast::all("noop")
+    });
+    for (more, next) in [(1, 2), (2, 4)] {
+        bench.ok(&["tick", "--max-iterations", &more.to_string()]);
+        let status = bench.ok(&["status"]).stdout;
+        assert!(
+            status.contains(&format!("next        start iteration {next}\n")),
+            "{status}"
+        );
+    }
+    // Without a repository to read them from there is nothing to go by but
+    // the standard ones, and `status` works all the same.
+    fs::rename(bench.state().join("repo"), bench.path("away")).unwrap();
+    let status = bench.ok(&["status"]).stdout;
+    assert!(status.contains("next        halt ("), "{status}");
+}
+
+#[test]
+fn a_base_branch_that_somebody_broke_meanwhile_is_named_where_the_change_is_turned_down() {
+    let bench = Bench::new(&Cast {
+        feedback: "rival".to_owned(),
+        ..Cast::all("good")
+    });
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(
+        bench.outcomes(),
+        ["rejected"],
+        "{}",
+        bench.run_file(1, "feedback/feedback.1.stderr")
+    );
+    let reason = "the gates did not pass on the final commit, which took in a base branch that \
+                  had moved: - `build`: passed; - `test`: FAILED";
+    let closed = bench.step(1, "feedback.close");
+    assert!(
+        closed["reason"].as_str().unwrap().starts_with(reason),
+        "{closed}"
+    );
+    for args in [&["history"][..], &["history", "--iter", "1"]] {
+        let history = bench.ok(args).stdout;
+        assert!(history.contains(reason), "{history}");
+    }
+    let report = bench.run_file(1, "report.md");
+    assert!(
+        report.contains("## feedback.gates.2")
+            && report.contains("The base branch had moved when the change was to be merged"),
+        "{report}"
+    );
+}
+
+#[test]
 fn a_builder_that_talks_without_end_is_cut_off() {
     let bench = Bench::new(&Cast {
         builder_keys: "max_output = \"64KiB\"\n",
@@ -1531,7 +1638,12 @@ fn a_campaign_chooses_what_becomes_of_a_change_of_dependencies() {
         ..Cast::all("good")
     });
     bench.ok(&["tick", "--max-iterations", "1"]);
-    assert_eq!(bench.outcomes(), ["rejected"]);
+    assert_eq!(
+        bench.outcomes(),
+        ["rejected"],
+        "{}",
+        bench.run_file(1, "feedback/feedback.1.stderr")
+    );
     assert_eq!(
         bench.step(1, "feedback.close")["reason"],
         "the campaign does not take a change like this: it changes what the project depends on: \
@@ -1560,7 +1672,12 @@ fn a_campaign_that_measures_closes_work_that_measures_worse() {
     // One iteration and no more: were the change merged after all, a tick
     // without a limit would go on merging for ever instead of failing here.
     bench.ok(&["tick", "--max-iterations", "1"]);
-    assert_eq!(bench.outcomes(), ["rejected"]);
+    assert_eq!(
+        bench.outcomes(),
+        ["rejected"],
+        "{}",
+        bench.run_file(1, "feedback/feedback.1.stderr")
+    );
     let outcome = bench.outcome(1, "experiment");
     assert_eq!(outcome["status"], "failed", "{outcome}");
     assert_eq!(outcome["reason"], "regression", "{outcome}");
@@ -1846,6 +1963,17 @@ fn build_output_that_nothing_ignores_is_kept_out_once_the_builder_is_told() {
     for output in ["out/program", "out/notes"] {
         assert!(bench.on_base(output).is_none(), "{output}");
     }
+    // That it took two is told to whoever asks.
+    let history = bench.ok(&["history", "--iter", "1"]).stdout;
+    assert!(
+        history.contains("again:    1 build was sent back to the builder"),
+        "{history}"
+    );
+    let report = bench.run_file(1, "report.md");
+    assert!(
+        report.contains("- build: passed (attempt 1), after 1 build that was sent back"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -1926,7 +2054,12 @@ fn a_program_left_beside_the_report_closes_the_change_and_is_not_pushed() {
         ..Cast::all("good")
     });
     bench.ok(&["tick", "--max-iterations", "1"]);
-    assert_eq!(bench.outcomes(), ["rejected"]);
+    assert_eq!(
+        bench.outcomes(),
+        ["rejected"],
+        "{}",
+        bench.run_file(1, "feedback/feedback.1.stderr")
+    );
     let scan = bench.step(1, "feedback.scan");
     assert_eq!(
         scan["files"],

@@ -415,6 +415,11 @@ impl Run {
                     continue;
                 }
             };
+            // A tick that has done its iteration still writes down what
+            // comes of it. Nobody has reacted to that yet.
+            if self.ledger.state().current().is_none() && self.finished() >= iterations {
+                return End::Finished;
+            }
             match &report.end {
                 TickEnd::Idle { reason } => return End::Idle(*reason),
                 TickEnd::Paused { .. } => return End::Paused,
@@ -2281,6 +2286,13 @@ fn dying_again_and_again(config: &str) {
         assert!(deaths > 20, "seed {seed}: only {deaths} deaths");
         run.assert_tidy();
         run.sim.person_lets_it_go_on();
+        // One that died right after its last iteration has yet to write
+        // down the pause that follows a failure.
+        if run.ledger.state().breaker.backoff_due {
+            run.sim.faults.revive();
+            let report = run.tick().unwrap();
+            assert_eq!(report.iterations, 0, "seed {seed}");
+        }
         let after = run.picture();
         assert!(
             after == picture,
@@ -2810,21 +2822,18 @@ fn what_a_tick_writes_between_two_iterations_reaches_the_copy_before_it_rests() 
             Act::Good
         }
     });
-    // The change of the first iteration is left to a person.
+    // The change of the first iteration is left to a person. The tick
+    // finds it waiting, although it may start no other iteration, writes
+    // the wait down and rests. That is after the iteration was copied, and
+    // the copy has the wait all the same.
     let report = run.tick().unwrap();
     assert_eq!(report.iterations, 1);
     assert_eq!(run.outcomes(), [IterationOutcome::Escalated]);
-
-    // The next tick finds it waiting, writes the wait down and rests. No
-    // iteration ended in this tick, and the copy has the wait all the same.
-    let report = run.tick().unwrap();
     assert!(
         matches!(report.end, TickEnd::Waiting { until: None, .. }),
         "{:?}",
         report.end
     );
-    assert_eq!(report.iterations, 0);
-    assert!(report.records > 0);
     assert_eq!(run.copy().ours, run.records());
 
     // A tick that only looks at the change again has nothing to send.
@@ -3276,14 +3285,12 @@ fn what_follows_a_merge_is_not_put_off_for_a_request_to_rest() {
     // The base branch is looked at and the merge undone all the same. The
     // campaign rests once that is over, before the next iteration.
     let report = run.tick().unwrap();
-    assert_eq!(report.end, TickEnd::IterationLimit, "{}", run.story(30));
     assert_eq!(run.outcomes()[1], IterationOutcome::Reverted);
     assert_eq!(run.sim.wrong_with_base(), None);
     assert_eq!(merges_of(&run, "treadmill/revert-i000002"), 1);
 
     // An iteration that failed is followed by a pause of its own, and the
     // engine looks when that is over.
-    let report = run.tick().unwrap();
     let TickEnd::Waiting {
         until: Some(until), ..
     } = &report.end

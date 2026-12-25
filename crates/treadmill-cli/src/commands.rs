@@ -494,7 +494,16 @@ fn status(
             )
         });
     }
-    let next = decide(&state, now, &Policy::default());
+    let policy = match engine::policy_on_disk(layout, &state) {
+        Ok(policy) => policy.unwrap_or_default(),
+        Err(why) => {
+            warnings.push(format!(
+                "the configuration cannot be read ({why}); `next` goes by the standard limits"
+            ));
+            Policy::default()
+        }
+    };
+    let next = decide(&state, now, &policy);
     let request = control::read_request(layout.root());
 
     if as_json {

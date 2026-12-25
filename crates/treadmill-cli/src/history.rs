@@ -35,6 +35,17 @@ const PLAN_STEP: &str = "plan.accept";
 /// The step whose result names the change an iteration opened.
 const CHANGE_STEP: &str = "build.change";
 
+/// The steps whose result says why a change was not simply merged.
+const DECIDING_STEPS: [&str; 4] = [
+    "feedback.close",
+    "feedback.comment",
+    "feedback.revert.merge",
+    "feedback.gave_up",
+];
+
+/// What the steps are called that judge one build each.
+const CHECK_STEPS: &str = "build.check.";
+
 /// One run of a phase within an iteration.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct PhaseRow {
@@ -89,6 +100,12 @@ pub(crate) struct Row {
     /// merged, when a later attempt passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<Failure>,
+    /// Why the change was closed or left to a person, in the engine's
+    /// words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) decided: Option<String>,
+    /// How many builds were sent back to the builder.
+    pub(crate) sent_back: u32,
     pub(crate) spent: Usage,
     /// True when part of the spending is an estimate.
     pub(crate) estimated: bool,
@@ -172,6 +189,8 @@ impl Chronicle {
                 item: None,
                 title: None,
                 failure: None,
+                decided: None,
+                sent_back: 0,
                 spent: Usage::ZERO,
                 estimated: false,
                 phases: Vec::new(),
@@ -240,6 +259,12 @@ impl Chronicle {
                         row.title = text("title");
                     } else if key == CHANGE_STEP {
                         row.change_url = text("url");
+                    } else if DECIDING_STEPS.contains(&key.as_str()) {
+                        row.decided = text("reason").or(row.decided.take());
+                    } else if key.starts_with(CHECK_STEPS)
+                        && text("verdict").is_some_and(|verdict| verdict != "pass")
+                    {
+                        row.sent_back = row.sent_back.saturating_add(1);
                     }
                 }
             }
@@ -399,10 +424,12 @@ fn snake(value: &impl Serialize) -> String {
 
 /// One line saying why the iteration did not end merged, or nothing.
 fn why(row: &Row) -> Option<String> {
-    let failure = row.failure.as_ref()?;
     if row.outcome == Some(IterationOutcome::Merged) {
         return None;
     }
+    let Some(failure) = &row.failure else {
+        return row.decided.clone();
+    };
     let first_line = failure.detail.lines().next().unwrap_or("").trim();
     let detail = if first_line.is_empty() {
         String::new()
@@ -548,6 +575,19 @@ fn render_one(row: &Row, io: &mut Io<'_>) -> Result<(), CliError> {
         {
             io.say(format_args!("            {line}"))?;
         }
+    }
+    // Where a phase failed the change was closed for that, and the reason
+    // is the same.
+    if row.failure.is_none()
+        && let Some(decided) = &row.decided
+    {
+        io.say(format_args!("  decided:  {decided}"))?;
+    }
+    if row.sent_back > 0 {
+        io.say(format_args!(
+            "  again:    {} sent back to the builder",
+            plural(u64::from(row.sent_back), "build was", "builds were")
+        ))?;
     }
     io.say(format_args!(
         "  spent:    {}",

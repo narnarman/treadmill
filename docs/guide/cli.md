@@ -180,7 +180,7 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 
 - **타이머에 걸어 쓴다.** 5분마다 부르든 1분마다 부르든 같다. 앞의 틱이 아직 일하고 있으면 뒤의 틱은 아무것도 하지 않고 0으로 끝난다. 기다리는 캠페인의 틱은 기한을 확인하고 바로 끝난다. systemd 타이머와 cron의 예는 [타이머로 굴리기](#타이머로-굴리기)에 있다.
 - **`--time-limit`은 새 스텝을 시작하지 않는 시각이다.** 돌고 있는 스텝을 자르지 않는다. 에이전트 호출을 자르는 것은 실행기의 `timeout`과 예산이다.
-- **`--max-iterations`는 이터레이션을 이만큼 끝내면 틱을 끝낸다.** 하나씩 보면서 돌리고 싶을 때 쓴다.
+- **`--max-iterations`는 이터레이션을 이만큼 끝내면 틱을 끝낸다.** 하나씩 보면서 돌리고 싶을 때 쓴다. 마지막 이터레이션이 부른 것은 적고 끝낸다. 변경이 사람을 기다리거나 실패 뒤에 쉬어야 하면 `waiting`으로, 차단기가 서면 정지로(종료 코드 4) 끝난다.
 - **신호.** `SIGTERM`, `SIGINT`, `SIGHUP`을 받으면 돌던 에이전트나 게이트를 끝내고(먼저 `SIGTERM`, 10초 뒤 `SIGKILL`) 틱이 끝난다. 캠페인은 `active`로 남고 다음 틱이 그 스텝부터 이어 간다. 캠페인을 멈추려면 신호가 아니라 `pause`나 `stop`을 쓴다.
 - **죽은 엔진.** 틱이 `SIGKILL`이나 전원 손실로 죽어도 다음 틱이 원장을 읽고 이어받는다. 같은 브랜치, 같은 변경, 같은 병합을 두 번 만들지 않는다. 같은 단계에서 거듭 죽으면 단계의 시도 상한(`loop.max_phase_attempts`)에 닿아 그 이터레이션이 실패로 끝난다.
 - 레포에 붙지 않은 캠페인의 틱은 종료 코드 6이다. base 브랜치의 `treadmill.toml`을 쓸 수 없으면 2다.
@@ -234,6 +234,7 @@ next        look whether a person has decided the change that is waiting
 - `heartbeat`는 틱이 일하는 동안에만 나온다. 엔진이 마지막으로 살아 있다고 적은 시각, 지금 스텝과 그 시작 시각, 마지막으로 기록을 더한 시각이다. `heartbeat 2026-12-24T05:40:10.120000Z; in the step build.agent.1 since …; last record at …`처럼 보인다. 첫 시각은 10초 안쪽이어야 한다. `--json`의 `heartbeat`는 파일 내용 그대로이고, 끝난 틱의 것에는 `ended_at`이 있다.
 - `request`는 일하는 엔진이 아직 읽지 않은 멈춤 요청이 있을 때 나온다.
 - `waiting`이 `for the stop signal to be taken off the place the campaign is steered from`이면 GitHub의 제어 이슈에 정지 라벨이 붙어 있는 것이다. 라벨을 떼면 이어 간다([GitHub에서 캠페인 쉬게 하기](#github에서-캠페인-쉬게-하기)).
+- `next`는 캠페인의 설정으로 계산한다. 엔진의 저장소가 아는 base의 `treadmill.toml`을 읽고, 네트워크로 나가지 않는다. 첫 틱 전에는 표준값으로 계산한다. 포지에는 묻지 않으므로, 틱이 도중에 죽었으면 열린 변경이 있어도 다음 이터레이션을 말할 수 있다.
 - `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
 - 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못했거나 병합 뒤의 base를 검증하지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
 - `failing` 줄은 이터레이션이 실패한 작업 항목이 있을 때 항목마다 나온다. 횟수가 `loop.item_max_attempts`(기본 2)에 닿은 항목은 제쳐 둔 것이다([backlog release](#backlog-release)). `--json`에서는 `state.work.item_failures`다.
@@ -264,10 +265,10 @@ the last 3 of 14 iterations (--last 0 shows all), times in UTC
 - 오래된 것이 위, 새것이 아래다. 기본은 마지막 20개이고 `--last N`으로 바꾼다.
 - **걸린 시간은 시작부터 끝까지다.** 일시 정지, 대기, 엔진이 없던 시간이 들어 있다. 프로세스가 실제로 돈 시간은 쓴 것 쪽에 있다(`--json`의 `spent.wall_clock_ms`).
 - 끝은 `merged`, `rejected`(검증에서 떨어져 닫음), `abandoned`(변경을 열기 전에 그만둠), `escalated`(사람에게 넘김), `reverted`, `broken`, 그리고 아직 열려 있으면 `open`이다.
-- 실패한 이유는 마지막으로 실패한 단계와 그 종류, 설명의 첫 줄이다. 단계가 실패했다가 다시 해서 병합된 이터레이션에는 적지 않는다.
-- `--iter N`은 이터레이션 하나를 단계별로 보여 준다. 단계마다 몇 번째 시도인지, 걸린 시간, 끊겼다가 이어받은 횟수, 쓴 것이 나오고, 실패의 설명 전체와 변경의 주소가 나온다.
+- 실패한 이유는 마지막으로 실패한 단계와 그 종류, 설명의 첫 줄이다. 단계는 다 지났는데 병합 앞에서 닫혔거나 사람에게 넘어갔으면 엔진이 적은 그 이유가 나온다. 단계가 실패했다가 다시 해서 병합된 이터레이션에는 적지 않는다.
+- `--iter N`은 이터레이션 하나를 단계별로 보여 준다. 단계마다 몇 번째 시도인지, 걸린 시간, 끊겼다가 이어받은 횟수, 쓴 것이 나오고, 실패의 설명 전체와 변경의 주소가 나온다. `attempt`는 단계를 맡은 엔진의 수이고(엔진이 죽어 이어받으면 는다), 게이트에 걸려 에이전트를 다시 부른 횟수는 `again:` 줄에 나온다.
 - **기록이 유실된 저널.** 상태 사본이 아는 마지막 기록이 저널에 없으면 `status`와 같은 경고가 표준 오류에 나오고(`--json`에서는 `warnings`), 남은 기록으로 만든 것을 보여 준다. 그때 보이는 것은 캠페인이 한 일의 전부가 아니다. `report`도 같다.
-- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `spent`, `estimated`, `phases[]`.
+- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `decided`(병합하지 않은 이유), `sent_back`(돌려보낸 빌드 수), `spent`, `estimated`, `phases[]`.
 
 ### report
 
@@ -642,6 +643,12 @@ dependency_paths = ["deps/**"]        # 기본 목록에 더할 패턴
 - 계획과 빌드 에이전트는 프롬프트에서 이 규칙을 미리 듣는다. 그래도 건드리면 정책이 막는다.
 - 새 프로젝트의 첫 이터레이션은 대개 매니페스트를 만든다. 기본값에서는 그 변경이 사람에게 넘어온다. 뼈대를 먼저 만들어 base에 넣어 두면 그 뒤로는 의존성을 바꾸는 이터레이션만 넘어온다.
 - `allow`로 둘 때는 게이트에 의존성 감사(`cargo deny check`, `npm audit` 같은 것)를 넣어 두는 편이 좋다. 엔진은 패키지가 무엇인지 보지 않는다.
+
+## 남이 base를 깨뜨렸을 때
+
+이터레이션이 도는 동안 base가 움직이면 엔진은 병합 앞에서 새 base를 받아들이고 게이트를 다시 돌린다. 그때 떨어지면 변경을 닫고, 이유에 `on the final commit, which took in a base branch that had moved`라고 적는다. 이 말이 보이면 변경보다 base를 먼저 본다.
+
+엔진은 base만 따로 게이트에 돌려 보지 않는다. base가 깨진 채로 남아 있으면 뒤의 이터레이션도 만들기에서 실패하고, 차단기의 문턱(기본 3회)에서 캠페인이 정지한다. `doctor`가 게이트를 base에서 돌려 보는 것은 아니므로, 체크아웃한 base에서 `treadmill gate run`으로 확인하고 고친 뒤 `resume`한다.
 
 ## 병합한 뒤에 base가 깨졌을 때
 

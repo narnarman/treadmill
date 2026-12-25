@@ -12,9 +12,9 @@ use serde::Serialize;
 use serde_json::json;
 use treadmill_core::{
     CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, DependencyPolicy, Event,
-    ForgeConfig, GithubConfig, IdleReason, MergeMode, SandboxKind, Source, Timestamp, WAIT_CHECKS,
-    WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, address_holds_credential, is_valid_mirror_branch,
-    parse_duration,
+    ForgeConfig, GithubConfig, IdleReason, MergeMode, Policy, SandboxKind, Source, StepState,
+    Timestamp, WAIT_CHECKS, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, address_holds_credential,
+    is_valid_mirror_branch, parse_duration,
 };
 use treadmill_engine::mirror::{MirrorError, Mirrored};
 use treadmill_engine::ports::{
@@ -280,6 +280,53 @@ fn engine_git(root: &Path, remote: &str, cancel: Cancel) -> Arc<Git> {
         .collect();
     options.credential = git_credential(remote);
     Arc::new(Git::new(options, cancel))
+}
+
+/// The limits the engine goes by, as the last tick found them: from the
+/// configuration at the commit of the base branch that the engine's
+/// repository knows, or at the one the open iteration started from. Reaches
+/// for nothing outside this machine. `None` before the first tick.
+pub(crate) fn policy_on_disk(
+    layout: &Layout,
+    state: &CampaignState,
+) -> Result<Option<Policy>, String> {
+    let root = layout.root();
+    let Some(source) = state
+        .campaign
+        .as_ref()
+        .and_then(|info| info.source.as_ref())
+    else {
+        return Ok(None);
+    };
+    let repo = root.join(REPO_DIR);
+    if !repo.is_dir() {
+        return Ok(None);
+    }
+    let git = engine_git(root, &source.repo, Cancel::new());
+    let pinned = state
+        .current()
+        .and_then(|iteration| match iteration.steps.get("plan.tree") {
+            Some(StepState::Done { result }) => result.get("base")?.as_str()?.parse().ok(),
+            _ => None,
+        });
+    let known = match pinned {
+        Some(pinned) => Some(pinned),
+        None => git
+            .tracking_head(&repo, names::REMOTE, &source.base)
+            .map_err(|error| error.to_string())?,
+    };
+    let Some(commit) = known else {
+        return Ok(None);
+    };
+    let Some(bytes) = git
+        .read_file(&repo, &commit, names::CONFIG_FILE)
+        .map_err(|error| error.to_string())?
+    else {
+        return Err(format!("no {} on the base branch", names::CONFIG_FILE));
+    };
+    Config::from_toml_str(&String::from_utf8_lossy(&bytes))
+        .map(|config| Some(config.policy))
+        .map_err(|error| error.to_string())
 }
 
 /// The real world of one campaign: its repository, its forges, its machine.
