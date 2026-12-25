@@ -35,6 +35,20 @@ const PLAN_STEP: &str = "plan.accept";
 /// The step whose result names the change an iteration opened.
 const CHANGE_STEP: &str = "build.change";
 
+/// The steps whose result says why a change was not simply merged.
+const DECIDING_STEPS: [&str; 4] = [
+    "feedback.close",
+    "feedback.comment",
+    "feedback.revert.merge",
+    "feedback.gave_up",
+];
+
+/// What the steps are called that judge one build each.
+const CHECK_STEPS: &str = "build.check.";
+
+/// What the steps are called that hold one call of the builder each.
+const BUILDER_STEPS: &str = "build.agent.";
+
 /// One run of a phase within an iteration.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct PhaseRow {
@@ -89,6 +103,16 @@ pub(crate) struct Row {
     /// merged, when a later attempt passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<Failure>,
+    /// Why the change was closed or left to a person, in the engine's
+    /// words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) decided: Option<String>,
+    /// How many builds were sent back to the builder.
+    pub(crate) sent_back: u32,
+    /// How the builder's last call ended, when it did not run to its end.
+    /// What such a call left is judged like any other work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cut_short: Option<String>,
     pub(crate) spent: Usage,
     /// True when part of the spending is an estimate.
     pub(crate) estimated: bool,
@@ -172,6 +196,9 @@ impl Chronicle {
                 item: None,
                 title: None,
                 failure: None,
+                decided: None,
+                sent_back: 0,
+                cut_short: None,
                 spent: Usage::ZERO,
                 estimated: false,
                 phases: Vec::new(),
@@ -240,6 +267,14 @@ impl Chronicle {
                         row.title = text("title");
                     } else if key == CHANGE_STEP {
                         row.change_url = text("url");
+                    } else if DECIDING_STEPS.contains(&key.as_str()) {
+                        row.decided = text("reason").or(row.decided.take());
+                    } else if key.starts_with(CHECK_STEPS)
+                        && text("verdict").is_some_and(|verdict| verdict != "pass")
+                    {
+                        row.sent_back = row.sent_back.saturating_add(1);
+                    } else if key.starts_with(BUILDER_STEPS) {
+                        row.cut_short = text("status").filter(|status| status != "completed");
                     }
                 }
             }
@@ -361,14 +396,50 @@ fn minute(at: Timestamp) -> String {
 fn count(value: u64) -> String {
     match value {
         0..1_000 => value.to_string(),
-        1_000..10_000 => format!("{}.{}k", value / 1_000, value % 1_000 / 100),
-        10_000..1_000_000 => format!("{}k", value / 1_000),
-        _ => format!("{}.{}M", value / 1_000_000, value % 1_000_000 / 100_000),
+        // Rounded, and so is the place where the next form begins.
+        1_000..9_950 => {
+            let tenths = value.saturating_add(50) / 100;
+            format!("{}.{}k", tenths / 10, tenths % 10)
+        }
+        9_950..999_500 => format!("{}k", value.saturating_add(500) / 1_000),
+        _ => {
+            let tenths = value.saturating_add(50_000) / 100_000;
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
     }
 }
 
+/// The smallest unit [`roughly`] shows for a length, in milliseconds.
+const fn shown_unit(millis: u64) -> u64 {
+    match millis {
+        0..60_000 => 1_000,
+        60_000..86_400_000 => 60_000,
+        _ => 3_600_000,
+    }
+}
+
+/// A length, rounded to what is shown of it.
 fn took(millis: u64) -> String {
-    roughly(Duration::from_millis(millis))
+    let unit = shown_unit(millis);
+    let units = millis.saturating_add(unit / 2) / unit;
+    roughly(Duration::from_millis(units.saturating_mul(unit)))
+}
+
+/// A length for a sentence that says "within": never less than it was.
+fn took_at_most(millis: u64) -> String {
+    let unit = shown_unit(millis);
+    roughly(Duration::from_millis(
+        millis.div_ceil(unit).saturating_mul(unit),
+    ))
+}
+
+/// What the calls cost. A model that nobody named a price for is not free.
+fn cost(usage: &Usage, micros: u64) -> String {
+    if usage.cost_micros == 0 && usage.tokens() > 0 {
+        "no cost reported".to_owned()
+    } else {
+        dollars(micros)
+    }
 }
 
 /// What was spent, shortest form: only what is not zero.
@@ -399,10 +470,12 @@ fn snake(value: &impl Serialize) -> String {
 
 /// One line saying why the iteration did not end merged, or nothing.
 fn why(row: &Row) -> Option<String> {
-    let failure = row.failure.as_ref()?;
     if row.outcome == Some(IterationOutcome::Merged) {
         return None;
     }
+    let Some(failure) = &row.failure else {
+        return row.decided.clone();
+    };
     let first_line = failure.detail.lines().next().unwrap_or("").trim();
     let detail = if first_line.is_empty() {
         String::new()
@@ -505,6 +578,22 @@ pub(crate) fn history(
         if let Some(why) = why(row) {
             second.push(why);
         }
+        // Where the build failed, the reason says it already.
+        if let Some(status) = &row.cut_short
+            && row
+                .failure
+                .as_ref()
+                .is_none_or(|it| it.phase != Phase::Build)
+        {
+            second.push(format!("the builder's last call ended as {status}"));
+        }
+        let resumed: u32 = row.phases.iter().map(|run| run.resumed).sum();
+        if resumed > 0 {
+            second.push(format!(
+                "picked up again {}",
+                plural(u64::from(resumed), "time", "times")
+            ));
+        }
         if !row.spent.is_zero() {
             second.push(format!("spent {}", spent(&row.spent, row.estimated)));
         }
@@ -548,6 +637,24 @@ fn render_one(row: &Row, io: &mut Io<'_>) -> Result<(), CliError> {
         {
             io.say(format_args!("            {line}"))?;
         }
+    }
+    // Where a phase failed the change was closed for that, and the reason
+    // is the same.
+    if row.failure.is_none()
+        && let Some(decided) = &row.decided
+    {
+        io.say(format_args!("  decided:  {decided}"))?;
+    }
+    if row.sent_back > 0 {
+        io.say(format_args!(
+            "  again:    {} sent back to the builder",
+            plural(u64::from(row.sent_back), "build was", "builds were")
+        ))?;
+    }
+    if let Some(status) = &row.cut_short {
+        io.say(format_args!(
+            "  cut off:  the builder's last call ended as {status}; what it left was judged"
+        ))?;
     }
     io.say(format_args!(
         "  spent:    {}",
@@ -613,7 +720,7 @@ impl Spread {
         format!(
             "median {}, nine in ten within {}, shortest {}, longest {}",
             took(self.median_ms),
-            took(self.p90_ms),
+            took_at_most(self.p90_ms),
             took(self.shortest_ms),
             took(self.longest_ms)
         )
@@ -774,7 +881,7 @@ fn usage_line(usage: &Usage, estimated: bool) -> String {
         took(usage.wall_clock_ms),
         count(usage.tokens_in),
         count(usage.tokens_out),
-        dollars(usage.cost_micros),
+        cost(usage, usage.cost_micros),
         plural(usage.agent_runs, "agent run", "agent runs"),
     )
 }
@@ -881,7 +988,7 @@ pub(crate) fn report(
             "  for each merged change: {} of process time, {} tokens, {}",
             took(report.spent.wall_clock_ms / merged),
             count(report.spent.tokens() / merged),
-            dollars(report.spent.cost_micros / merged),
+            cost(&report.spent, report.spent.cost_micros / merged),
         ))?;
     }
     for (phase, usage) in &report.spent_by_phase {
@@ -1268,9 +1375,36 @@ mod tests {
     #[test]
     fn counts_and_minutes_read_short() {
         assert_eq!(count(980), "980");
-        assert_eq!(count(1_250), "1.2k");
-        assert_eq!(count(15_900), "15k");
-        assert_eq!(count(1_260_000), "1.2M");
+        for (value, short) in [
+            (1_240, "1.2k"),
+            (1_250, "1.3k"),
+            (9_949, "9.9k"),
+            (9_950, "10k"),
+            (15_900, "16k"),
+            (999_499, "999k"),
+            (999_500, "1.0M"),
+            (1_072_447, "1.1M"),
+        ] {
+            assert_eq!(count(value), short, "{value}");
+        }
+        for (millis, near, bound) in [
+            (400, "0s", "1s"),
+            (59_600, "1m", "1m"),
+            (61_000, "1m", "2m"),
+            (833_000, "14m", "14m"),
+            (3_600_000, "1h", "1h"),
+            (86_399_000, "1d", "1d"),
+            (88_000_000, "1d", "1d 1h"),
+        ] {
+            assert_eq!(took(millis), near, "{millis}");
+            assert_eq!(took_at_most(millis), bound, "{millis}");
+        }
+        let free = Usage {
+            tokens_in: 5,
+            ..Usage::ZERO
+        };
+        assert_eq!(cost(&free, 0), "no cost reported");
+        assert_eq!(cost(&Usage::ZERO, 0), "$0.00");
         assert_eq!(minute(at(0)), "2027-01-15 08:00");
     }
 

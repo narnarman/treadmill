@@ -80,11 +80,17 @@ const RESOLVER_DIRECTORY: &str = "/run/systemd/resolve";
 const SESSION_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
 /// The files of a control group that say what it is held to.
-pub const KEPT_FILES: [&str; 4] = ["memory.max", "memory.swap.max", "pids.max", "cpu.max"];
+pub const KEPT_FILES: [&str; 5] = [
+    "memory.max",
+    "memory.swap.max",
+    "memory.oom.group",
+    "pids.max",
+    "cpu.max",
+];
 
 /// Says what is in each of [`KEPT_FILES`] for the group the shell is in.
 const PROBE: &str = "dir=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
-for file in memory.max memory.swap.max pids.max cpu.max; do\n\
+for file in memory.max memory.swap.max memory.oom.group pids.max cpu.max; do\n\
   printf '%s ' \"$file\"\n\
   cat \"$dir/$file\" 2>/dev/null || echo missing\n\
 done\n";
@@ -102,8 +108,8 @@ pub struct Bounds {
     /// The program that asks for the group. Looked up in the child's
     /// `PATH` if it has no slash.
     pub program: OsString,
-    /// Most bytes of memory. Past it the kernel ends processes of the
-    /// group; nothing is moved to swap instead.
+    /// Most bytes of memory. Past it the kernel ends everything in
+    /// the group; nothing is moved to swap instead.
     pub memory_max: Option<u64>,
     /// Most processor time, in hundredths of one processor: 250 is two
     /// and a half.
@@ -166,7 +172,7 @@ impl Bounds {
             );
             format!(
                 "the bound on {what} is not kept: {found}. The service manager of this user \
-                 has to be handed the {controller} controller"
+                 has to be handed the {controller} controller (`Delegate=` of user@.service)"
             )
         };
         if let Some(bytes) = self.memory_max {
@@ -181,6 +187,13 @@ impl Bounds {
             // file, and nothing to keep.
             if held("memory.swap.max").is_some_and(|value| value != "0") {
                 return Err(not_kept("memory", "memory.swap.max", "memory"));
+            }
+            if held("memory.oom.group") != Some("1") {
+                return Err(
+                    "the bound on memory is not kept: memory.oom.group of the group is not 1, \
+                     so a command could lose one process to the bound and still end well"
+                        .to_owned(),
+                );
             }
         }
         if let Some(tasks) = self.tasks_max
@@ -222,6 +235,10 @@ impl Bounds {
         if let Some(bytes) = self.memory_max {
             property(format!("MemoryMax={bytes}"));
             property("MemorySwapMax=0".to_owned());
+            // The kernel ends everything in the group at once. Without this
+            // it ends one process, and whether the rest is stopped before
+            // it can say that all went well is a race.
+            property("OOMPolicy=kill".to_owned());
         }
         if let Some(percent) = self.cpu_percent {
             property(format!("CPUQuota={percent}%"));
@@ -791,6 +808,8 @@ mod tests {
                 "--property",
                 "MemorySwapMax=0",
                 "--property",
+                "OOMPolicy=kill",
+                "--property",
                 "CPUQuota=250%",
                 "--property",
                 "TasksMax=512",
@@ -850,7 +869,10 @@ mod tests {
             .into_iter()
             .filter(|word| word.contains('='))
             .collect();
-        assert_eq!(said, ["MemoryMax=1048576", "MemorySwapMax=0"]);
+        assert_eq!(
+            said,
+            ["MemoryMax=1048576", "MemorySwapMax=0", "OOMPolicy=kill"]
+        );
 
         // Bounds stay when a confinement is opened further.
         let bounds = Bounds {
@@ -874,7 +896,10 @@ mod tests {
             ..Bounds::default()
         };
         let said = |memory: &str, swap: &str, pids: &str, cpu: &str| {
-            format!("memory.max {memory}\nmemory.swap.max {swap}\npids.max {pids}\ncpu.max {cpu}\n")
+            format!(
+                "memory.max {memory}\nmemory.swap.max {swap}\nmemory.oom.group 1\n\
+                 pids.max {pids}\ncpu.max {cpu}\n"
+            )
         };
         assert_eq!(
             bounds.kept(&said("67108864", "0", "300", "150000 100000")),
@@ -921,6 +946,13 @@ mod tests {
             let why = bounds.kept(&answer).unwrap_err();
             assert!(why.contains(what), "{answer:?}: {why}");
             assert!(why.contains("controller"), "{why}");
+        }
+        // The bound is there, and the kernel would end only one process.
+        for group in ["memory.oom.group 0", "memory.oom.group missing", ""] {
+            let answer =
+                said("67108864", "0", "300", "150000 100000").replace("memory.oom.group 1", group);
+            let why = bounds.kept(&answer).unwrap_err();
+            assert!(why.contains("memory.oom.group"), "{answer:?}: {why}");
         }
         // What was not asked for is not looked at.
         let tasks = Bounds {

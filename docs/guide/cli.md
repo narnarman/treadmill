@@ -74,7 +74,7 @@ runs/i000007/
   plan/plan.1.prompt.md                 계획 에이전트의 1번째 호출이 받은 프롬프트
   plan/plan.1.stdout, plan.1.stderr     그 호출의 출력
   build/build.1.prompt.md, ...          빌더의 호출. 다시 부르면 build.2, build.3
-  build/check.1/                        1번째 호출 뒤에 돈 게이트의 출력
+  build/check.1/                        1번째 호출 뒤에 돈 게이트의 출력. gates.json에 종료 코드까지 전체
   experiment/gates.json                 실험 단계의 게이트 결과 전체
   experiment/<게이트>.<시도>.stdout     게이트별 출력
   feedback/feedback.1.prompt.md, ...    보고 에이전트의 호출
@@ -180,7 +180,7 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 
 - **타이머에 걸어 쓴다.** 5분마다 부르든 1분마다 부르든 같다. 앞의 틱이 아직 일하고 있으면 뒤의 틱은 아무것도 하지 않고 0으로 끝난다. 기다리는 캠페인의 틱은 기한을 확인하고 바로 끝난다. systemd 타이머와 cron의 예는 [타이머로 굴리기](#타이머로-굴리기)에 있다.
 - **`--time-limit`은 새 스텝을 시작하지 않는 시각이다.** 돌고 있는 스텝을 자르지 않는다. 에이전트 호출을 자르는 것은 실행기의 `timeout`과 예산이다.
-- **`--max-iterations`는 이터레이션을 이만큼 끝내면 틱을 끝낸다.** 하나씩 보면서 돌리고 싶을 때 쓴다.
+- **`--max-iterations`는 이터레이션을 이만큼 끝내면 틱을 끝낸다.** 하나씩 보면서 돌리고 싶을 때 쓴다. 마지막 이터레이션이 부른 것은 적고 끝낸다. 변경이 사람을 기다리거나 실패 뒤에 쉬어야 하면 `waiting`으로, 차단기가 서면 정지로(종료 코드 4) 끝난다.
 - **신호.** `SIGTERM`, `SIGINT`, `SIGHUP`을 받으면 돌던 에이전트나 게이트를 끝내고(먼저 `SIGTERM`, 10초 뒤 `SIGKILL`) 틱이 끝난다. 캠페인은 `active`로 남고 다음 틱이 그 스텝부터 이어 간다. 캠페인을 멈추려면 신호가 아니라 `pause`나 `stop`을 쓴다.
 - **죽은 엔진.** 틱이 `SIGKILL`이나 전원 손실로 죽어도 다음 틱이 원장을 읽고 이어받는다. 같은 브랜치, 같은 변경, 같은 병합을 두 번 만들지 않는다. 같은 단계에서 거듭 죽으면 단계의 시도 상한(`loop.max_phase_attempts`)에 닿아 그 이터레이션이 실패로 끝난다.
 - 레포에 붙지 않은 캠페인의 틱은 종료 코드 6이다. base 브랜치의 `treadmill.toml`을 쓸 수 없으면 2다.
@@ -234,6 +234,7 @@ next        look whether a person has decided the change that is waiting
 - `heartbeat`는 틱이 일하는 동안에만 나온다. 엔진이 마지막으로 살아 있다고 적은 시각, 지금 스텝과 그 시작 시각, 마지막으로 기록을 더한 시각이다. `heartbeat 2026-12-24T05:40:10.120000Z; in the step build.agent.1 since …; last record at …`처럼 보인다. 첫 시각은 10초 안쪽이어야 한다. `--json`의 `heartbeat`는 파일 내용 그대로이고, 끝난 틱의 것에는 `ended_at`이 있다.
 - `request`는 일하는 엔진이 아직 읽지 않은 멈춤 요청이 있을 때 나온다.
 - `waiting`이 `for the stop signal to be taken off the place the campaign is steered from`이면 GitHub의 제어 이슈에 정지 라벨이 붙어 있는 것이다. 라벨을 떼면 이어 간다([GitHub에서 캠페인 쉬게 하기](#github에서-캠페인-쉬게-하기)).
+- `next`는 캠페인의 설정으로 계산한다. 엔진의 저장소가 아는 base의 `treadmill.toml`을 읽고, 네트워크로 나가지 않는다. 첫 틱 전에는 표준값으로 계산한다. 포지에는 묻지 않으므로, 틱이 도중에 죽었으면 열린 변경이 있어도 다음 이터레이션을 말할 수 있다.
 - `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
 - 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못했거나 병합 뒤의 base를 검증하지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
 - `failing` 줄은 이터레이션이 실패한 작업 항목이 있을 때 항목마다 나온다. 횟수가 `loop.item_max_attempts`(기본 2)에 닿은 항목은 제쳐 둔 것이다([backlog release](#backlog-release)). `--json`에서는 `state.work.item_failures`다.
@@ -264,10 +265,11 @@ the last 3 of 14 iterations (--last 0 shows all), times in UTC
 - 오래된 것이 위, 새것이 아래다. 기본은 마지막 20개이고 `--last N`으로 바꾼다.
 - **걸린 시간은 시작부터 끝까지다.** 일시 정지, 대기, 엔진이 없던 시간이 들어 있다. 프로세스가 실제로 돈 시간은 쓴 것 쪽에 있다(`--json`의 `spent.wall_clock_ms`).
 - 끝은 `merged`, `rejected`(검증에서 떨어져 닫음), `abandoned`(변경을 열기 전에 그만둠), `escalated`(사람에게 넘김), `reverted`, `broken`, 그리고 아직 열려 있으면 `open`이다.
-- 실패한 이유는 마지막으로 실패한 단계와 그 종류, 설명의 첫 줄이다. 단계가 실패했다가 다시 해서 병합된 이터레이션에는 적지 않는다.
-- `--iter N`은 이터레이션 하나를 단계별로 보여 준다. 단계마다 몇 번째 시도인지, 걸린 시간, 끊겼다가 이어받은 횟수, 쓴 것이 나오고, 실패의 설명 전체와 변경의 주소가 나온다.
+- 실패한 이유는 마지막으로 실패한 단계와 그 종류, 설명의 첫 줄이다. 단계는 다 지났는데 병합 앞에서 닫혔거나 사람에게 넘어갔으면 엔진이 적은 그 이유가 나온다. 단계가 실패했다가 다시 해서 병합된 이터레이션에는 적지 않는다.
+- `--iter N`은 이터레이션 하나를 단계별로 보여 준다. 단계마다 몇 번째 시도인지, 걸린 시간, 끊겼다가 이어받은 횟수, 쓴 것이 나오고, 실패의 설명 전체와 변경의 주소가 나온다. `attempt`는 단계를 맡은 엔진의 수이고(엔진이 죽어 이어받으면 는다), 게이트에 걸려 에이전트를 다시 부른 횟수는 `again:` 줄에 나온다.
+- 빌더의 마지막 호출이 시간 초과처럼 끝까지 가지 못했는데 남긴 것이 게이트를 통과하면 그대로 판정받고 병합될 수 있다. 그때 목록과 `cut off:` 줄, 이터레이션의 `report.md`가 그 사실을 말한다.
 - **기록이 유실된 저널.** 상태 사본이 아는 마지막 기록이 저널에 없으면 `status`와 같은 경고가 표준 오류에 나오고(`--json`에서는 `warnings`), 남은 기록으로 만든 것을 보여 준다. 그때 보이는 것은 캠페인이 한 일의 전부가 아니다. `report`도 같다.
-- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `spent`, `estimated`, `phases[]`.
+- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `decided`(병합하지 않은 이유), `sent_back`(돌려보낸 빌드 수), `cut_short`(빌더의 마지막 호출이 끝까지 가지 못했으면 그 끝), `spent`, `estimated`, `phases[]`.
 
 ### report
 
@@ -312,6 +314,7 @@ waited:
 - **걸린 시간의 분포**는 중앙값, 열에 아홉이 들어온 값, 가장 짧은 것과 긴 것이다. 모두 실제로 잰 값 가운데 하나다(보간하지 않는다). `timeouts`와 `budget`의 한도를 정할 때 이 값을 본다.
 - **대기**는 기간과 겹친 만큼만 더한다. 사유는 원장에 적힌 그대로다.
 - 엔진이 캠페인을 세운 횟수는 마지막 줄에 나온다. 사람이 세운 것은 세지 않는다.
+- 숫자는 보이는 자리에서 반올림한다. "nine in ten within"만 올린다. 토큰은 썼는데 비용이 잡히지 않은 모델(로컬 서버가 그렇다)은 `$0.00`이 아니라 `no cost reported`로 나온다.
 - `--json`은 `finished`, `open`, `outcomes{}`, `failures[[단계, 종류, 횟수]]`, `spent`, `estimated`, `spent_by_phase{}`, `iteration_took{count, shortest_ms, median_ms, p90_ms, longest_ms}`, `phase_took{}`, `waits[[사유, 횟수, ms]]`, `halts`를 낸다.
 
 ### pause, stop, resume
@@ -643,6 +646,12 @@ dependency_paths = ["deps/**"]        # 기본 목록에 더할 패턴
 - 새 프로젝트의 첫 이터레이션은 대개 매니페스트를 만든다. 기본값에서는 그 변경이 사람에게 넘어온다. 뼈대를 먼저 만들어 base에 넣어 두면 그 뒤로는 의존성을 바꾸는 이터레이션만 넘어온다.
 - `allow`로 둘 때는 게이트에 의존성 감사(`cargo deny check`, `npm audit` 같은 것)를 넣어 두는 편이 좋다. 엔진은 패키지가 무엇인지 보지 않는다.
 
+## 남이 base를 깨뜨렸을 때
+
+이터레이션이 도는 동안 base가 움직이면 엔진은 병합 앞에서 새 base를 받아들이고 게이트를 다시 돌린다. 그때 떨어지면 변경을 닫고, 이유에 `on the final commit, which took in a base branch that had moved`라고 적는다. 이 말이 보이면 변경보다 base를 먼저 본다.
+
+엔진은 base만 따로 게이트에 돌려 보지 않는다. base가 깨진 채로 남아 있으면 뒤의 이터레이션도 만들기에서 실패하고, 차단기의 문턱(기본 3회)에서 캠페인이 정지한다. `doctor`가 게이트를 base에서 돌려 보는 것은 아니므로, 체크아웃한 base에서 `treadmill gate run`으로 확인하고 고친 뒤 `resume`한다.
+
 ## 병합한 뒤에 base가 깨졌을 때
 
 `auto` 모드에서 엔진이 병합한 변경에만 해당한다. 사람이 병합한 변경은 엔진이 다시 검증하지 않는다. `local` 포지에서는 일어나지 않는다. base로 올리는 푸시가 빨리감기가 아니면 실패하므로, 들어간 내용이 언제나 판정한 내용이다. 아래는 `github` 포지의 이야기다.
@@ -960,7 +969,7 @@ now:  resting, because a person asked for it at the forge: the stop signal is on
 
 가짜 에이전트 다음 단계다. **이 시연은 운영자의 에이전트 계정과 한도를 쓴다.** 개발 과정에서는 실제 CLI를 돌리지 않았고, 프리셋의 옵션과 출력 형식은 공식 문서로만 확인했다([계획서 06](../plan/06-executors.md) 2.1절). 그래서 첫 실행은 작게, 지켜보면서 한다.
 
-1. **버려도 되는 레포를 고른다.** 엔진은 그 레포에 `treadmill/`로 시작하는 브랜치를 푸시한다. 샌드박스는 아직 없다(M6). 에이전트는 운영자의 권한으로 돌고 홈 디렉터리를 읽을 수 있다. 중요한 자격 증명이 있는 계정에서는 돌리지 않는다.
+1. **버려도 되는 레포를 고른다.** 엔진은 그 레포에 `treadmill/`로 시작하는 브랜치를 푸시한다. 샌드박스는 켜야 돈다("게이트와 실험 가두기"). 켜지 않으면 에이전트는 운영자의 권한으로 돌고 홈 디렉터리를 읽을 수 있으니, 중요한 자격 증명이 있는 계정에서는 돌리지 않는다.
 2. **레포의 base 브랜치에 설정과 임무를 넣는다.** 병합 모드는 적지 않는다. 기본값 `review`가 첫 실행에 맞다.
 
    ```toml
@@ -985,7 +994,7 @@ now:  resting, because a person asked for it at the forge: the stop signal is on
    timeout = "20m"
    ```
 
-   임무는 `.treadmill/MISSION.md`에 한 문장으로 적는다. 백로그(`.treadmill/backlog/`)는 비워 둬도 된다. 계획 에이전트가 첫 항목을 만든다.
+   임무는 `.treadmill/MISSION.md`에 한 문장으로 적는다. base에 이 파일이 있으면 `init --mission`에 준 문장 대신 이것을 쓴다. 백로그(`.treadmill/backlog/`)는 비워 둬도 된다. 계획 에이전트가 첫 항목을 만든다.
 3. **확인한다.** `treadmill config check`가 실행기의 최종 명령줄을 보여 준다. 그 명령이 셸에서 손으로도 도는지 본다. 그다음 `treadmill doctor`.
 4. **한 바퀴만 돌린다.** `treadmill tick --max-iterations 1`. 다른 터미널에서 `treadmill status`로 어느 단계인지 본다. 이상하면 `treadmill stop`.
 5. **결과를 본다.** `runs/i000001/` 아래의 프롬프트와 출력, `report.md`, 넘어온 변경. 그리고 `treadmill status --json`의 `state.budget.total`에서 걸린 시간, 토큰, 비용, 호출 수를 읽는다.
@@ -1006,22 +1015,28 @@ model = "서버가 아는 모델 이름"
 context_window = 32768                   # 서버에 올린 크기와 같게
 timeout = "60m"
 run_allow = ["cargo"]                    # 모델이 띄워도 되는 프로그램. 없으면 파일만 읽고 쓴다
+
+[sandbox]
+kind = "bwrap"                           # 모델이 쓴 코드를 돌리므로 가둔다. 아래 "게이트와 실험 가두기"
+read_only = ["~/.cargo", "~/.rustup"]
 ```
 
 순서는 이렇다.
 
-1. **서버를 띄우고 도구 호출이 되는지 본다.** 도구 호출을 하도록 학습된 모델이어야 한다. llama.cpp는 `--jinja`를 줘야 도구 호출을 한다. vLLM은 `--enable-auto-tool-choice`와 모델에 맞는 `--tool-call-parser`가 있어야 한다. 컨텍스트 크기는 서버를 띄울 때 정한다. Ollama는 기계의 메모리를 보고 고르고(VRAM 24GiB 아래에서는 4k) `OLLAMA_CONTEXT_LENGTH`로 바꾼다. 지금 값은 `ollama ps`의 CONTEXT 열에 있다. 프리셋이 무엇을 주고 무엇을 당부하는지는 `crates/treadmill-core/presets/`의 파일에 주석으로 있다.
+1. **서버를 띄우고 도구 호출이 되는지 본다.** 엔진은 시스템의 `curl`로 묻는다. 없으면 `doctor`가 말한다. 도구 호출을 하도록 학습된 모델이어야 한다. llama.cpp는 `--jinja`를 줘야 도구 호출을 한다. vLLM은 `--enable-auto-tool-choice`와 모델에 맞는 `--tool-call-parser`가 있어야 한다. 컨텍스트 크기는 서버를 띄울 때 정한다. Ollama는 기계의 메모리를 보고 고르고(VRAM 24GiB 아래에서는 4k) `OLLAMA_CONTEXT_LENGTH`로 바꾼다. 지금 값은 `ollama ps`의 CONTEXT 열에 있다. 프리셋이 무엇을 주고 무엇을 당부하는지는 `crates/treadmill-core/presets/`의 파일에 주석으로 있다.
 2. **`context_window`를 그 크기로 적는다.** 엔진은 서버가 센 토큰이 이 값의 70%에 닿으면 오래된 도구 출력을 대화에서 뺀다. Ollama는 넘치는 대화를 오류 없이 잘라 내서, 엔진은 이 값으로만 그것을 안다. 적지 않으면 `doctor`가 경고한다.
 3. **`treadmill config check`와 `treadmill doctor`.** `doctor`는 서버에 모델 목록을 한 번 묻는다. 서버가 없거나 목록에 그 모델이 없으면 실패로 말한다.
 4. **`treadmill tick --max-iterations 1`.** 도는 중에는 `runs/i000001/build/build.1.stderr`에 질문마다 한 줄씩 적힌다. 끝나면 `build.1.stdout`에 대화 전체가 메시지 하나에 JSON 한 줄로 남는다.
 
 알아 둘 것이 있다.
 
-- **모델이 띄운 프로그램은 운영자의 권한으로 돈다.** `run_allow`는 샌드박스가 아니다(M6). 셸은 없다. `cargo test`는 되고 `cargo test | tail`은 안 된다. 허용한 프로그램이 할 수 있는 일은 모델도 시킬 수 있으니 `sh`, `python`, `git`처럼 무엇이든 되는 것은 넣지 않는다.
+- **모델이 띄운 프로그램은 운영자의 권한으로 돈다.** `run_allow`는 샌드박스가 아니다. `cargo`만 허용해도 빌드 스크립트로 무엇이든 할 수 있으니 `[sandbox]`와 함께 쓴다. 셸은 없다. `cargo test`는 되고 `cargo test | tail`은 안 된다. 허용한 프로그램이 할 수 있는 일은 모델도 시킬 수 있으니 `sh`, `python`, `git`처럼 무엇이든 되는 것은 넣지 않는다. `[sandbox]`를 켜면 이 프로그램들도 가둔 채 돈다.
+- **모델이 띄운 프로그램의 환경은 게이트의 것과 따로 정한다.** 기본으로 `PATH`와 `HOME` 같은 기본 변수만 보고 5분 뒤에 멈춘다. 게이트에 `[sandbox] env_allow`로 준 변수(`CARGO_HOME` 같은 것)와 긴 `timeout`은 따라오지 않는다. 게이트는 통과하는데 모델은 빌드를 못 하면, 실행기 표에 `env_allow`와 `run_timeout`을 적는다.
 - **작은 모델은 한 바퀴를 못 끝낼 수 있다.** 호출은 `max_turns`(기본 60), `max_tokens`, `timeout` 가운데 먼저 닿는 것에서 끝나고, 제자리를 돌면 한 번 말해 준 뒤 끝낸다. 대화가 컨텍스트를 채워 가면 엔진이 오래된 도구 출력부터 빼고(길이만 적은 표시가 남는다), 더 뺄 것이 없을 때 그 호출이 실패로 끝난다. 모델이 순서를 잃고 헤매면 `instructions = "detailed"`를 써 본다. 기획은 큰 모델에, 빌드는 로컬 모델에 맡기는 식으로 단계마다 실행기를 달리할 수 있다(`[phase.plan] executor = …`).
 - **생각하는 모델.** `max_answer_tokens`에는 보이지 않는 생각도 든다. 작게 잡으면 생각만 하다 잘린다. `build.1.stderr`에 `cut off at the limit on one answer`가 보이면 늘리거나 서버에서 생각의 분량을 줄인다. 잘린 답은 모델에게 잘렸다고 알려 주고 다시 묻는다.
 - **토큰 상한.** `max_tokens`(기본 200만)는 호출 하나의 새 토큰을 센다. 서버가 캐시된 토큰을 알려 주지 않으면 질문마다 다시 보내는 대화까지 세므로, 레포가 커지면 늘려야 할 수 있다. 하루와 이터레이션의 토큰 예산은 다시 보낸 것까지 모두 센다.
 - **느린 서버.** 서버가 `idle_timeout`(기본 10분) 동안 한 바이트도 보내지 않으면 그 질문을 끝내고 다시 묻는다. CPU에서 큰 컨텍스트를 읽는 모델이면 늘린다.
+- **서버가 꺼져 있거나 모델이 바뀌었을 때.** 1분쯤 다시 묻고도 답이 없으면 틱이 종료 코드 1로 끝나고 5분 뒤의 틱이 같은 호출을 다시 한다. 만들기의 시도도 차단기의 실패도 쓰지 않으니, 서버를 다시 띄우면 그대로 이어진다. 키가 틀렸거나 그 이름의 모델이 없다는 답도 같다. 답을 받다가 끊기는 일이 한 호출에서 다섯 번 되풀이되면 이터레이션이 실패한다.
 - **다른 기계의 서버.** `https://`는 그대로 된다. 평문 `http://`는 이 기계의 주소만 받는다. 자기 네트워크의 다른 기계라면 `allow_plain_http = true`를 적는다. 프롬프트와 코드와 키가 그대로 지나간다는 뜻이다.
 - **키.** 키를 받는 서버는 `api_key_env = "변수 이름"`으로 적고, 엔진을 띄우는 환경에 그 변수를 둔다. 설정 파일에 키를 적지 않는다.
 - **비용.** 토큰은 서버가 센 대로 기록된다. 비용은 기록되지 않으니 비용 예산은 이 실행기를 세지 못한다. 시간, 호출 수, 토큰 예산은 그대로 듣는다.
@@ -1103,15 +1118,17 @@ allow = ["api.anthropic.com"]          # sandbox.allow가 더해지지 않는다
 ```toml
 [sandbox]
 kind = "bwrap"
-memory_max = "4G"     # 넘으면 커널이 프로세스를 끝낸다. 스왑으로 밀지 않는다
+memory_max = "4G"     # 넘으면 커널이 명령 전체를 끝낸다. 스왑으로 밀지 않는다
 cpu_max = "200%"      # 프로세서 둘만큼. 넘지 못하게 늦춰질 뿐 끝나지는 않는다
 tasks_max = 512       # 프로세스와 스레드를 합친 수. 넘으면 새로 띄우지 못한다
 ```
 
 - **사용자의 systemd가 필요하다.** 상한은 `systemd-run --user --scope`가 만드는 cgroup이 지킨다. 로그인한 사용자의 터미널과 사용자 유닛에서는 그대로 된다. 로그인하지 않는 사용자로 돌린다면 `loginctl enable-linger <사용자>`로 그 사용자의 systemd를 띄워 두고, 엔진의 환경에 `XDG_RUNTIME_DIR=/run/user/<uid>`를 준다. cgroup v2가 아닌 기계와 systemd가 없는 컨테이너에서는 걸 수 없다.
 - **`treadmill doctor`가 실제로 걸어 본다.** scope를 띄우고 그 cgroup이 지키는 값을 읽어서 적은 값과 견준다. scope는 뜨는데 상한이 빠지는 기계가 있어서다(사용자의 systemd가 `cpu` 같은 컨트롤러를 넘겨받지 못한 경우. 그때는 `the bound on processor time is not kept`라고 말한다). 되면 `each confined command is bounded: memory 4 GiB, processor time 200%, 512 tasks`라고 말한다. 안 되면 `systemd-run`이 한 말을 그대로 보여 준다. bubblewrap은 되는데 상한만 안 되는 경우를 가려서 말한다.
+- **메모리 상한에는 scope의 `OOMPolicy=`를 아는 systemd가 필요하다.** 253부터이고, RHEL 9 계열의 252에는 업데이트로 들어 있다. 더 오래된 systemd에서는 메모리 상한을 적으면 `doctor`와 틱이 거절한다.
+- **`cpu_max`는 `cpu` 컨트롤러를 넘겨받은 사용자에게만 걸린다.** RHEL 9 계열은 사용자의 systemd에 `memory`와 `pids`만 넘긴다. 루트로 `/etc/systemd/system/user@.service.d/delegate.conf`에 `[Service]`와 `Delegate=cpu cpuset io memory pids`를 적고 `systemctl daemon-reload`를 한 뒤, 그 사용자의 세션을 모두 끝내고 다시 로그인한다. `config check`는 파일만 보므로 이것을 알아채지 못한다. `doctor`가 알아챈다.
 - **걸 수 없게 되면 틱이 곤란으로 끝난다.** 상한 없이 대신 돌리지 않는다.
-- **메모리 상한에 걸린 게이트는 실패한 게이트다.** 판정에는 끝난 모양(신호나 종료 코드)만 남고 "메모리 때문"이라는 말은 없다. 상한을 처음 둘 때는 `treadmill gate run`으로 게이트가 그 안에서 통과하는지 먼저 본다.
+- **메모리 상한에 걸린 게이트는 실패한 게이트다.** 커널이 명령 하나에 딸린 프로세스를 한꺼번에 끝내므로, 스크립트가 죽은 프로세스를 못 본 체하고 성공으로 끝날 수 없다. 판정에는 끝난 모양(신호 9)만 남고 "메모리 때문"이라는 말은 없다. 상한을 처음 둘 때는 `treadmill gate run`으로 게이트가 그 안에서 통과하는지 먼저 본다.
 - 적지 않은 상한은 걸리지 않는다. 셋 다 적지 않으면 `systemd-run`을 거치지 않는다.
 - 디스크에 쓰는 양의 상한은 없다.
 

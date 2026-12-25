@@ -415,6 +415,11 @@ impl Run {
                     continue;
                 }
             };
+            // A tick that has done its iteration still writes down what
+            // comes of it. Nobody has reacted to that yet.
+            if self.ledger.state().current().is_none() && self.finished() >= iterations {
+                return End::Finished;
+            }
             match &report.end {
                 TickEnd::Idle { reason } => return End::Idle(*reason),
                 TickEnd::Paused { .. } => return End::Paused,
@@ -733,6 +738,19 @@ fn a_criterion_that_is_not_met_rejects_the_change() {
 }
 
 #[test]
+fn a_criterion_that_is_met_before_the_work_is_sent_back_to_the_planner() {
+    let run = around(Act::PlanPromisesWhatIsThere);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(run.calls(2, Phase::Plan), 2);
+    let inner = run.sim.inner.borrow();
+    let told = &inner.audit.prompts[&(2, "plan")];
+    assert!(
+        told.contains("which exists already; name a gate, or a file that the work will add"),
+        "{told}"
+    );
+}
+
+#[test]
 fn a_builder_that_changes_nothing_is_stopped_early() {
     let run = around(Act::BuildNothing);
     assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
@@ -925,6 +943,39 @@ fn a_usage_limit_is_waited_out_and_the_same_call_made_again() {
     // Waiting is not a new attempt of the phase.
     assert_eq!(run.ledger.checker().highest_attempt, 1);
     assert_eq!(run.ledger.checker().suspensions, 1);
+}
+
+#[test]
+fn a_model_server_that_is_away_is_waited_for_and_costs_nothing_but_time() {
+    let run = around(Act::BuildServerAway);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    // Eight calls found nobody and the ninth did the work, as the first
+    // attempt at it.
+    assert_eq!(run.calls(2, Phase::Build), 9);
+    assert!(run.step_result(2, "build.agent.2").is_none());
+    assert_eq!(run.ledger.checker().highest_attempt, 1);
+    let events = run.ledger.events.as_ref().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::StepFailed { .. }))
+    );
+    let waits = events
+        .iter()
+        .filter(|event| matches!(event, Event::WaitSet { reason, .. } if reason == WAIT_ERROR))
+        .count();
+    assert_eq!(waits, 8);
+}
+
+#[test]
+fn a_model_server_that_keeps_breaking_off_is_given_up_after_a_while() {
+    let run = around(Act::BuildServerBreaksOff);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Abandoned);
+    assert_eq!(
+        run.failure(2, Phase::Build),
+        Some(FailureKind::ExecutorError)
+    );
+    assert_eq!(run.calls(2, Phase::Build), 5);
 }
 
 #[test]
@@ -2109,9 +2160,11 @@ die_everywhere! {
     dying_anywhere_while_a_plan_is_sent_back_changes_nothing: PlanFixedOnSecondTry,
     dying_anywhere_while_planning_fails_changes_nothing: PlanHopeless,
     dying_anywhere_while_a_criterion_is_unmet_changes_nothing: PlanWantsTheImpossible,
+    dying_anywhere_while_a_criterion_is_met_already_changes_nothing: PlanPromisesWhatIsThere,
     dying_anywhere_while_nothing_is_built_changes_nothing: BuildNothing,
     dying_anywhere_while_the_builder_goes_back_and_forth_changes_nothing: BuildFlipFlop,
     dying_anywhere_in_a_second_build_attempt_changes_nothing: BuildFixedOnSecondTry,
+    dying_anywhere_while_the_model_server_breaks_off_changes_nothing: BuildServerBreaksOff,
     dying_anywhere_while_the_slow_gate_fails_changes_nothing: BuildFailsExperiment,
     dying_anywhere_while_a_change_is_left_to_a_person_changes_nothing: BuildTouchesProtected,
     dying_anywhere_while_a_person_merges_changes_nothing: BuildDeletesTest,
@@ -2281,6 +2334,13 @@ fn dying_again_and_again(config: &str) {
         assert!(deaths > 20, "seed {seed}: only {deaths} deaths");
         run.assert_tidy();
         run.sim.person_lets_it_go_on();
+        // One that died right after its last iteration has yet to write
+        // down the pause that follows a failure.
+        if run.ledger.state().breaker.backoff_due {
+            run.sim.faults.revive();
+            let report = run.tick().unwrap();
+            assert_eq!(report.iterations, 0, "seed {seed}");
+        }
         let after = run.picture();
         assert!(
             after == picture,
@@ -2810,21 +2870,18 @@ fn what_a_tick_writes_between_two_iterations_reaches_the_copy_before_it_rests() 
             Act::Good
         }
     });
-    // The change of the first iteration is left to a person.
+    // The change of the first iteration is left to a person. The tick
+    // finds it waiting, although it may start no other iteration, writes
+    // the wait down and rests. That is after the iteration was copied, and
+    // the copy has the wait all the same.
     let report = run.tick().unwrap();
     assert_eq!(report.iterations, 1);
     assert_eq!(run.outcomes(), [IterationOutcome::Escalated]);
-
-    // The next tick finds it waiting, writes the wait down and rests. No
-    // iteration ended in this tick, and the copy has the wait all the same.
-    let report = run.tick().unwrap();
     assert!(
         matches!(report.end, TickEnd::Waiting { until: None, .. }),
         "{:?}",
         report.end
     );
-    assert_eq!(report.iterations, 0);
-    assert!(report.records > 0);
     assert_eq!(run.copy().ours, run.records());
 
     // A tick that only looks at the change again has nothing to send.
@@ -3276,14 +3333,12 @@ fn what_follows_a_merge_is_not_put_off_for_a_request_to_rest() {
     // The base branch is looked at and the merge undone all the same. The
     // campaign rests once that is over, before the next iteration.
     let report = run.tick().unwrap();
-    assert_eq!(report.end, TickEnd::IterationLimit, "{}", run.story(30));
     assert_eq!(run.outcomes()[1], IterationOutcome::Reverted);
     assert_eq!(run.sim.wrong_with_base(), None);
     assert_eq!(merges_of(&run, "treadmill/revert-i000002"), 1);
 
     // An iteration that failed is followed by a pause of its own, and the
     // engine looks when that is over.
-    let report = run.tick().unwrap();
     let TickEnd::Waiting {
         until: Some(until), ..
     } = &report.end

@@ -327,15 +327,6 @@ impl Run<'_> {
             if self.out_of_time() {
                 return Ok(TickEnd::TimeLimit);
             }
-            if self.state().current().is_none()
-                && self
-                    .options
-                    .max_iterations
-                    .is_some_and(|max| self.iterations >= max)
-            {
-                return Ok(TickEnd::IterationLimit);
-            }
-
             match self.ready()? {
                 Readied::Already => {}
                 // A forge that cannot be set up is found out now, and not
@@ -355,8 +346,15 @@ impl Run<'_> {
                 // `rest` has the first word on these at the top of the loop.
                 Action::Idle { .. } | Action::Wait { .. } | Action::ClearWait => {}
                 Action::StartIteration { iter } => {
+                    // The limit is on iterations. What the last one leads
+                    // to, a halt or a wait, is still put on record: whoever
+                    // looks at the campaign next sees where it stands.
+                    let enough = self
+                        .options
+                        .max_iterations
+                        .is_some_and(|max| self.iterations >= max);
                     // The top of the loop finds the wait and ends the tick.
-                    if self.held_back()? {
+                    if !enough && self.held_back()? {
                         continue;
                     }
                     match self.unless_limited(self.previous_change_is_open(*iter))? {
@@ -364,6 +362,7 @@ impl Run<'_> {
                             until: None,
                             reason: reason.to_owned(),
                         })?,
+                        Asked::Answer(None) if enough => return Ok(TickEnd::IterationLimit),
                         Asked::Answer(None) => {
                             self.record(&Event::IterationStarted { iter: *iter })?;
                         }

@@ -291,7 +291,10 @@ impl Candidates {
         if self.allowed.is_empty() {
             text.push_str(
                 "No item on the base branch can be planned. Write a new item file and plan \
-                 that one.\n",
+                 that one. Take what the mission still lacks. When it lacks nothing, take the \
+                 smallest thing that makes what is there more reliable: a defect you have \
+                 seen, a case without a test, a wrong sentence in the documents. Do not \
+                 invent features that the mission does not ask for.\n",
             );
         } else {
             text.push_str("You may plan one of these items, and no other:\n\n");

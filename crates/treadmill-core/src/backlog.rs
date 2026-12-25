@@ -409,11 +409,14 @@ pub fn set_status(text: &str, status: ItemStatus) -> Result<String, BacklogError
 /// The text of an item file with its source changed and nothing else. An
 /// item that does not state one gets the line at the start of its head.
 ///
+/// Where an item comes from decides what is done first, so an unusual
+/// spelling must not keep it from being set. When no edit of one line does
+/// it (the key may stand in quotes, for one), the head is written anew from
+/// what was read of it. Its comments and unknown keys are lost then.
+///
 /// # Errors
 ///
-/// Returns [`BacklogError::Invalid`] when the file is not a valid item and
-/// [`BacklogError::NoStatusLine`] when the source cannot be set by editing
-/// one line.
+/// Returns [`BacklogError::Invalid`] when the file is not a valid item.
 pub fn set_source(text: &str, source: ItemSource) -> Result<String, BacklogError> {
     let (before, _) = BacklogItem::parse(text).map_err(BacklogError::Invalid)?;
     if before.source == source {
@@ -438,10 +441,36 @@ pub fn set_source(text: &str, source: ItemSource) -> Result<String, BacklogError
         source.as_str(),
         &text[at..]
     );
+    if matches!(BacklogItem::parse(&edited), Ok((after, _)) if after == expected) {
+        return Ok(edited);
+    }
+    let edited = format!(
+        "{}{}{}",
+        &text[..at],
+        plain_head(&expected).replace('\n', ending),
+        &text[at + parts.head.len()..]
+    );
     match BacklogItem::parse(&edited) {
         Ok((after, _)) if after == expected => Ok(edited),
         _ => Err(BacklogError::NoStatusLine),
     }
+}
+
+/// The head of an item with every key in its plainest form.
+fn plain_head(item: &BacklogItem) -> String {
+    // A JSON string is a TOML string: the escapes it uses mean the same.
+    let title = serde_json::Value::from(item.title.as_str());
+    format!(
+        "id = \"{}\"\ntitle = {title}\nkind = \"{}\"\nstatus = \"{}\"\npriority = {}\n\
+         source = \"{}\"\nattempts = {}\ncreated_iter = {}\n",
+        item.id,
+        item.kind.as_str(),
+        item.status.as_str(),
+        item.priority,
+        item.source.as_str(),
+        item.attempts,
+        item.created_iter
+    )
 }
 
 /// `text` with the one line of its head that sets `key` set to `value`,
@@ -664,6 +693,37 @@ mod tests {
         // Without a line it is a person's already.
         assert_eq!(set_source(short, ItemSource::Human).unwrap(), short);
         assert!(set_source("no item", ItemSource::Human).is_err());
+    }
+
+    #[test]
+    fn no_spelling_of_the_source_keeps_it_from_being_set() {
+        for ending in ["\n", "\r\n"] {
+            for line in [
+                "\"source\" = \"human\"",
+                "'source' = 'human'",
+                "\"\\u0073ource\" = \"human\"",
+                "source = \"\"\"\nhuman\"\"\"",
+                "\"source\" = \"human\"\nsource_of = \"x\"",
+            ] {
+                let text = format!(
+                    "+++\nid = \"a\"\n{line}\ntitle = 'Say \"\\hi\"'\nkind = \"bug\"\nstatus = \
+                     \"open\"\n+++\nBody\n"
+                )
+                .replace('\n', ending);
+                let (before, body) = BacklogItem::parse(&text).unwrap();
+                assert_eq!(before.source, ItemSource::Human, "{text}");
+                let edited = set_source(&text, ItemSource::Ideation).unwrap();
+                let (after, same) = BacklogItem::parse(&edited).unwrap();
+                assert_eq!(
+                    after,
+                    BacklogItem {
+                        source: ItemSource::Ideation,
+                        ..before
+                    }
+                );
+                assert_eq!(body, same);
+            }
+        }
     }
 
     #[test]

@@ -528,24 +528,27 @@ fn a_bounded_child_is_started_through_the_program_that_asks_for_its_group() {
     assert_eq!(fs::read_to_string(tree.join("kept.txt")).unwrap(), "kept\n");
 }
 
-/// Whether a trivial confined child runs here in a control group of its
-/// own. Says why not, once per test.
-fn scope_runs() -> bool {
+/// Whether a confined child runs here in a control group that holds
+/// `bounds`. Says why not, once per test. Asks as the engine does before it
+/// runs anything: a machine may give the group and not the bound, as where
+/// the service manager of a user is not handed the `cpu` controller.
+fn scope_holds(bounds: &Bounds) -> bool {
     if !bwrap_runs() {
         return false;
     }
     let out = plain_dir();
-    let sandbox = bounded(Bounds {
-        tasks_max: Some(64),
-        ..Bounds::default()
-    });
-    let why = match run(&sandbox.wrap(sh(out.path(), "exit 0"), &[]), &Cancel::new()) {
-        Ok(outcome) if outcome.end == (End::Exited { code: 0 }) => return true,
-        Ok(outcome) => format!(
-            "{:?}: {}",
-            outcome.end,
-            String::from_utf8_lossy(&fs::read(out.path().join("stderr")).unwrap_or_default())
-        ),
+    let read = |name: &str| {
+        String::from_utf8_lossy(&fs::read(out.path().join(name)).unwrap_or_default()).into_owned()
+    };
+    let probe = bounds.probe(sh(out.path(), "exit 0"));
+    let why = match run(&probe, &Cancel::new()) {
+        Ok(outcome) if outcome.end == (End::Exited { code: 0 }) => {
+            match bounds.kept(&read("stdout")) {
+                Ok(()) => return true,
+                Err(why) => why,
+            }
+        }
+        Ok(outcome) => format!("{:?}: {}", outcome.end, read("stderr")),
         Err(error) => error.to_string(),
     };
     assert!(
@@ -558,7 +561,10 @@ fn scope_runs() -> bool {
 
 #[test]
 fn a_bounded_child_cannot_start_more_tasks_than_it_was_given() {
-    if !scope_runs() {
+    if !scope_holds(&Bounds {
+        tasks_max: Some(20),
+        ..Bounds::default()
+    }) {
         return;
     }
     let tree = plain_dir();
@@ -581,12 +587,16 @@ fn a_bounded_child_cannot_start_more_tasks_than_it_was_given() {
     assert_ne!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stdout);
     assert_ne!(run.stdout, "started\n");
     assert!(run.stderr.to_lowercase().contains("fork"), "{}", run.stderr);
-    assert!(started.elapsed() < Duration::from_secs(15));
+    // A bash tries for fifteen seconds before it gives up on a fork.
+    assert!(started.elapsed() < Duration::from_secs(60));
 }
 
 #[test]
 fn a_bounded_child_is_ended_when_it_takes_more_memory_than_it_was_given() {
-    if !scope_runs() {
+    if !scope_holds(&Bounds {
+        memory_max: Some(48 << 20),
+        ..Bounds::default()
+    }) {
         return;
     }
     let tree = plain_dir();
@@ -606,13 +616,34 @@ fn a_bounded_child_is_ended_when_it_takes_more_memory_than_it_was_given() {
         ..Bounds::default()
     });
     let run = confined(&tight, hungry, &[tree.path()]);
-    // The kernel ended `tail`; nothing came out of it.
-    assert_eq!(run.stdout.trim(), "0", "{}", run.stderr);
+    assert_eq!(
+        run.outcome.end,
+        End::Signaled { signal: 9 },
+        "{}",
+        run.stderr
+    );
+
+    // Nor does it end well where the script does not look at how the
+    // hungry one ended. Several times, for what this is about is a race.
+    let careless = format!("{hungry} >/dev/null; echo went on; exit 0");
+    for _ in 0..5 {
+        let run = confined(&tight, &careless, &[tree.path()]);
+        assert_eq!(
+            run.outcome.end,
+            End::Signaled { signal: 9 },
+            "{}",
+            run.stderr
+        );
+        assert_eq!(run.stdout, "");
+    }
 }
 
 #[test]
 fn a_bounded_child_gets_no_more_processor_time_than_it_was_given() {
-    if !scope_runs() {
+    if !scope_holds(&Bounds {
+        cpu_percent: Some(20),
+        ..Bounds::default()
+    }) {
         return;
     }
     let tree = plain_dir();

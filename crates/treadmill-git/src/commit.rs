@@ -176,6 +176,37 @@ impl Git {
                 commit: String::from_utf8_lossy(commit).into_owned(),
             });
         }
+        // One that the last commit has and the index does not was taken out
+        // by a look at the tree that did not get to its end: `git add`
+        // failed, or the engine died. It is still there, so it goes back.
+        let committed = self.run(
+            worktree,
+            &["ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+            Reach::Local,
+        )?;
+        let in_index: HashSet<&[u8]> = listed
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(path_of_entry)
+            .collect();
+        let lost: Vec<Nested> = committed
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|_| committed.code == 0)
+            .filter_map(|entry| {
+                let path = path_of_entry(entry)?;
+                let commit = entry
+                    .strip_prefix(b"160000 commit ")?
+                    .split(|byte| *byte == b'\t')
+                    .next()?;
+                let path = (!in_index.contains(path)).then(|| OsStr::from_bytes(path))?;
+                fs::symlink_metadata(worktree.join(path).join(".git")).ok()?;
+                Some(Nested {
+                    path: path.to_owned(),
+                    commit: String::from_utf8_lossy(commit).into_owned(),
+                })
+            })
+            .collect();
         for one in &nested {
             let args: [&OsStr; 4] = [
                 "update-index".as_ref(),
@@ -185,6 +216,7 @@ impl Git {
             ];
             self.run_ok(worktree, &args, Reach::Local)?;
         }
+        nested.extend(lost);
         Ok(nested)
     }
 

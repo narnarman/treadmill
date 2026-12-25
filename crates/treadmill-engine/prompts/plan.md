@@ -59,14 +59,16 @@ Plan work that can be merged under these rules.
          "rationale": "<why this, why now>",
          "acceptance": [
            {"text": "<what must be true>", "gate": "<name of a gate above>"},
-           {"text": "<what must exist>", "file": "<path from the repository root>"}
+           {"text": "<what must exist>", "file": "<path of a file the work will add>"}
          ],
          "scope": ["<path or directory the work will touch>"],
          "risk": "low | medium | high"
        }
 
    Every acceptance criterion names exactly one check: a gate that must
-   pass, or a file that must exist afterwards. Give at least one.
+   pass, or a file that does not exist yet and must exist afterwards, as a
+   path from the repository root. For work that only changes files that are
+   already there, name a gate. Give at least one.
 
 ## Backlog items
 

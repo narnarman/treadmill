@@ -506,6 +506,34 @@ pub fn compact(messages: &mut [Message], keep: usize) -> usize {
     saved
 }
 
+/// How many results came after the last answer of the model: what it has
+/// not seen yet.
+fn unread(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .rev()
+        .take_while(|message| !matches!(message, Message::Assistant { .. }))
+        .filter(|message| matches!(message, Message::Tool { .. }))
+        .count()
+}
+
+/// [`compact`], and results the model has not seen stay as well: to take
+/// one out would only have it call again.
+fn compact_read(messages: &mut [Message], keep: usize) -> usize {
+    let keep = keep.max(unread(messages));
+    compact(messages, keep)
+}
+
+/// Makes room in a conversation that is too long to be answered. What the
+/// model has seen goes first. When that is not enough to go on, all but
+/// the last result goes.
+fn compact_hard(messages: &mut [Message]) -> usize {
+    match compact_read(messages, 1) {
+        0 => compact(messages, 1),
+        saved => saved,
+    }
+}
+
 /// Replaces the long texts in the arguments of a call by a note of their
 /// length. Arguments that are not a JSON object are left alone: the model
 /// was told about them when it wrote them.
@@ -573,7 +601,8 @@ pub fn run(
         if cancel.is_cancelled() {
             break Stop::Cancelled;
         }
-        if std::mem::take(&mut make_room) && compact(&mut request.messages, limits.keep_results) > 0
+        if std::mem::take(&mut make_room)
+            && compact_read(&mut request.messages, limits.keep_results) > 0
         {
             session.compactions = session.compactions.saturating_add(1);
         }
@@ -598,7 +627,7 @@ pub fn run(
                 // something can be taken out, it is asked again; that
                 // counts as a failed attempt, so it cannot go on for ever.
                 failures = failures.saturating_add(1);
-                if failures > limits.max_failures || compact(&mut request.messages, 1) == 0 {
+                if failures > limits.max_failures || compact_hard(&mut request.messages) == 0 {
                     break Stop::ContextFull;
                 }
                 session.compactions = session.compactions.saturating_add(1);
@@ -654,7 +683,7 @@ pub fn run(
                 // was given without all of it. It is thrown away. With
                 // room made, the model is asked again; the turn stays
                 // counted, so this cannot go on for ever either.
-                if compact(&mut request.messages, 1) == 0 {
+                if compact_hard(&mut request.messages) == 0 {
                     request.messages.push(reply.to_message());
                     break Stop::ContextFull;
                 }

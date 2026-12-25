@@ -15,7 +15,7 @@
 
 use serde_json::json;
 use treadmill_core::{
-    BacklogItem, Candidates, FailureKind, MAX_ITEM_BYTES, MAX_PLAN_BYTES, PLAN_ACCEPT_STEP,
+    BacklogItem, Candidates, Check, FailureKind, MAX_ITEM_BYTES, MAX_PLAN_BYTES, PLAN_ACCEPT_STEP,
     PathChange, Phase, PhaseOutcome, Plan, is_item_file,
 };
 use treadmill_git::Oid;
@@ -23,7 +23,7 @@ use treadmill_git::Oid;
 use super::{Accepted, MAX_DOC_BYTES};
 use crate::names::{self, BACKLOG_DIR};
 use crate::report::{bullet_list, section};
-use crate::run::{Flow, Run};
+use crate::run::{Flow, Run, clip};
 
 impl Run<'_> {
     pub(crate) fn plan(&mut self, iter: u64) -> Result<PhaseOutcome, Flow> {
@@ -201,6 +201,23 @@ impl Run<'_> {
                     );
                 }
             },
+        }
+
+        // A file that is already there says nothing about the work: the
+        // criterion would be met before anything was done.
+        if let Some((plan, _)) = &plan {
+            let base = self.base()?;
+            for criterion in &plan.acceptance {
+                if let Check::File(path) = &criterion.check
+                    && workspace.file_at(&base, path)?.is_some()
+                {
+                    problems.push(format!(
+                        "{plan_path}: the criterion {:?} names the file {path}, which exists \
+                         already; name a gate, or a file that the work will add",
+                        clip(&criterion.text, 120)
+                    ));
+                }
+            }
         }
 
         let doc_path = names::plan_doc(iter);

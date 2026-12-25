@@ -485,6 +485,7 @@ impl Run<'_> {
             };
             if within_budget {
                 let mut values = self.values(iter, 1)?;
+                values.build = self.build_story();
                 values.plan = accepted.text.trim().to_owned();
                 values.experiment = self
                     .done("experiment.gates")
@@ -814,7 +815,13 @@ impl Run<'_> {
                         iter,
                         id,
                         &format!(
-                            "the gates did not pass on the final commit: {}",
+                            "the gates did not pass on the final commit{}: {}",
+                            // Then the base branch may be what fails them.
+                            if round > 1 {
+                                ", which took in a base branch that had moved"
+                            } else {
+                                ""
+                            },
                             judged["gates"].as_str().unwrap_or("").replace('\n', "; ")
                         ),
                     );
@@ -1282,10 +1289,6 @@ impl Run<'_> {
         // What the gates left lying around goes with the tree; until then
         // the tree is the branch again.
         workspace.restore(iter)?;
-        if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
-            let path = format!("{}/gates.json", names::run_dir(iter, part));
-            let _ = self.world.host.write_record(&path, &bytes);
-        }
 
         let passed = report.verdict.passed();
         let (failed, not_run): (Vec<String>, Vec<String>) = match &report.verdict {
@@ -1626,6 +1629,21 @@ impl Run<'_> {
             report.push_str(&format!("{}\n\n", summary.detail));
         }
         report.push_str("## Phases\n\n");
+        // The attempts of a phase count the engines that worked on it. How
+        // often the builder was called again is another number.
+        let sent_back = |phase: Phase| {
+            let builds = (1u32..)
+                .map_while(|attempt| self.done(&format!("build.check.{attempt}")))
+                .filter(|check| check["verdict"].as_str() != Some("pass"))
+                .count();
+            match builds {
+                1 if phase == Phase::Build => ", after 1 build that was sent back".to_owned(),
+                2.. if phase == Phase::Build => {
+                    format!(", after {builds} builds that were sent back")
+                }
+                _ => String::new(),
+            }
+        };
         for phase in Phase::ALL {
             let state = match iteration.phase(phase) {
                 PhaseState::Pending => "pending".to_owned(),
@@ -1637,7 +1655,7 @@ impl Run<'_> {
                 PhaseState::Finished {
                     outcome: PhaseOutcome::Passed,
                     attempts,
-                } => format!("passed (attempt {attempts})"),
+                } => format!("passed (attempt {attempts}){}", sent_back(phase)),
                 PhaseState::Finished {
                     outcome: PhaseOutcome::Failed { reason, detail },
                     ..
@@ -1648,12 +1666,44 @@ impl Run<'_> {
                 } => format!("failed: {} ({detail})", snake(reason)),
             };
             report.push_str(&format!("- {phase}: {state}\n"));
+            if phase == Phase::Build
+                && matches!(
+                    iteration.phase(phase),
+                    PhaseState::Finished {
+                        outcome: PhaseOutcome::Passed,
+                        ..
+                    }
+                )
+                && let Some(status) = self.last_call_cut_short()
+            {
+                report.push_str(&format!(
+                    "  The builder's last call did not run to its end ({status}). What it had \
+                     left by then is what was judged.\n"
+                ));
+            }
         }
-        for key in ["experiment.gates", "feedback.gates.1", "feedback.verify"] {
+        let mut told = |key: &str| {
             if let Some(judged) = self.done(key)
                 && judged["gates"].is_string()
             {
                 report.push_str(&format!("\n## {key}\n\n{}\n", judgement_text(judged)));
+            }
+        };
+        told("experiment.gates");
+        for round in 1..=MAX_MERGE_ROUNDS {
+            told(&format!("feedback.gates.{round}"));
+        }
+        told("feedback.verify");
+        for round in 1..=MAX_MERGE_ROUNDS {
+            if let Some(base) = self
+                .done(&format!("feedback.merge.{round}"))
+                .and_then(|merged| oid_of(merged, "base"))
+            {
+                report.push_str(&format!(
+                    "\nThe base branch had moved when the change was to be merged (round \
+                     {round}): it is at {}.\n",
+                    base.short(12)
+                ));
             }
         }
         let _ = host.write_record(&names::run_report_file(iter), report.as_bytes());

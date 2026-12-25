@@ -139,6 +139,7 @@ pub struct Toolbox {
     scratch: PathBuf,
     limits: ToolLimits,
     run_allow: Vec<String>,
+    env_allow: Vec<String>,
     sandbox: Sandbox,
     serial: AtomicU64,
 }
@@ -181,6 +182,7 @@ impl Toolbox {
             scratch,
             limits,
             run_allow,
+            env_allow: Vec::new(),
             sandbox: Sandbox::None,
             serial: AtomicU64::new(0),
         })
@@ -193,6 +195,14 @@ impl Toolbox {
     #[must_use]
     pub fn confined(mut self, sandbox: Sandbox) -> Self {
         self.sandbox = sandbox;
+        self
+    }
+
+    /// The same functions with these variables of the engine's environment
+    /// given to what `run` starts, on top of the basic ones.
+    #[must_use]
+    pub fn seeing(mut self, env_allow: Vec<String>) -> Self {
+        self.env_allow = env_allow;
         self
     }
 
@@ -272,8 +282,10 @@ impl Toolbox {
                 &format!(
                     "Run a program in the repository root and get what it printed. \
                      There is no shell: no pipes, no redirection, no wildcards. \
-                     These programs may be run: {}.",
-                    self.run_allow.join(", ")
+                     These programs may be run: {}. One that runs longer than {} seconds is \
+                     stopped.",
+                    self.run_allow.join(", "),
+                    self.limits.run_timeout.as_secs()
                 ),
                 json!({"command": {"type": "string",
                                    "description": "The program and its arguments, as on a command line."}}),
@@ -423,6 +435,11 @@ impl Toolbox {
         if meta.is_dir() {
             return Err(format!("`{raw}` is a directory; use list_dir"));
         }
+        // To open a named pipe is to wait for somebody to write into it,
+        // and nothing would end the wait.
+        if !meta.is_file() {
+            return Err(format!("`{raw}` is not a regular file"));
+        }
         if meta.len() > self.limits.max_file_bytes {
             return Err(format!(
                 "`{raw}` has {} bytes, and files over {} bytes are not opened here; it is \
@@ -432,7 +449,7 @@ impl Toolbox {
             ));
         }
         // The size is asked again while reading: a file can grow, and some
-        // files (in /proc, or a pipe behind a link) report no size at all.
+        // files (in /proc) report no size at all.
         let mut bytes = Vec::new();
         fs::File::open(path)
             .and_then(|file| {
@@ -897,7 +914,12 @@ impl Toolbox {
             cwd: Some(self.root.clone()),
             stdin: Stdin::Empty,
             env: Env {
-                inherit: BASE_ENVIRONMENT.iter().map(OsString::from).collect(),
+                inherit: BASE_ENVIRONMENT
+                    .iter()
+                    .copied()
+                    .chain(self.env_allow.iter().map(String::as_str))
+                    .map(OsString::from)
+                    .collect(),
                 set: Vec::new(),
             },
             limits: Limits {
@@ -947,12 +969,13 @@ impl Toolbox {
             }
         }
         let answer = self.capped(answer);
-        if outcome.end.success() {
-            ToolOutcome::Done(answer)
-        } else {
-            // The program ran and failed: that is what the model asked to
-            // learn, and still not what it hoped for.
-            ToolOutcome::Failed(answer)
+        // A program that ran to its end did what was asked, whatever it
+        // found: a test that fails is an answer, and `grep` ends with 1
+        // when there is nothing to find. The call failed only when the
+        // program did not get to its end.
+        match outcome.end {
+            End::Exited { .. } => ToolOutcome::Done(answer),
+            _ => ToolOutcome::Failed(answer),
         }
     }
 }

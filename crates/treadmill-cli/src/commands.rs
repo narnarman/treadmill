@@ -400,16 +400,16 @@ enum Engine {
     Unknown,
 }
 
-/// Probes the run lock by taking it for an instant.
+/// Asks whether an engine holds the run lock. Nothing is written: a
+/// command that only reads leaves the state directory as it was.
 ///
-/// A tick that starts in that instant finds the lock busy and leaves the
-/// work to the next tick, which is harmless. The heartbeat file will replace
-/// this probe.
+/// A tick that starts in the instant of the question finds the lock busy
+/// and leaves the work to the next tick, which is harmless.
 fn probe_engine(layout: &Layout) -> (Engine, Option<u32>) {
-    match RunLock::try_acquire(layout.root()) {
-        Ok(Some(_released_at_once)) => (Engine::NotRunning, None),
-        Ok(None) => (Engine::Running, RunLock::holder_hint(layout.root())),
-        // For example a state directory we may read but not write.
+    match RunLock::is_held(layout.root()) {
+        Ok(false) => (Engine::NotRunning, None),
+        Ok(true) => (Engine::Running, RunLock::holder_hint(layout.root())),
+        // For example a lock file we may not read.
         Err(_) => (Engine::Unknown, None),
     }
 }
@@ -494,7 +494,16 @@ fn status(
             )
         });
     }
-    let next = decide(&state, now, &Policy::default());
+    let policy = match engine::policy_on_disk(layout, &state) {
+        Ok(policy) => policy.unwrap_or_default(),
+        Err(why) => {
+            warnings.push(format!(
+                "the configuration cannot be read ({why}); `next` goes by the standard limits"
+            ));
+            Policy::default()
+        }
+    };
+    let next = decide(&state, now, &policy);
     let request = control::read_request(layout.root());
 
     if as_json {

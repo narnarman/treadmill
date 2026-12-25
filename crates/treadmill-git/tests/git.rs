@@ -2166,3 +2166,26 @@ fn a_commit_that_holds_more_than_plain_files_is_not_read_as_kept_files() {
         );
     }
 }
+
+#[test]
+fn a_look_that_failed_does_not_lose_a_tracked_repository() {
+    let fixture = Fixture::new();
+    let (tree, _) = fixture.worktree();
+    let commit = strangers_repository(&fixture, &tree.join("target/lib"));
+    fixture.raw(&tree, &["update-index", "--add", "--", "target/lib"]);
+    fixture.raw(&tree, &["commit", "--quiet", "-m", "Track it"]);
+    let whole = fixture.git.stage_all(&tree).unwrap();
+
+    // A repository without a commit cannot be added, and the look fails.
+    fixture.raw(&tree, &["init", "--quiet", "empty"]);
+    fixture.git.stage_all(&tree).unwrap_err();
+    fs::remove_dir_all(tree.join("empty")).unwrap();
+    assert_eq!(fixture.git.stage_all(&tree).unwrap(), whole);
+    let listed = fixture.raw(&tree, &["ls-files", "--stage", "target/lib"]);
+    assert!(listed.contains(&commit), "{listed}");
+
+    // One that was really removed is gone.
+    fs::remove_dir_all(tree.join("target/lib")).unwrap();
+    assert_ne!(fixture.git.stage_all(&tree).unwrap(), whole);
+    assert_eq!(fixture.raw(&tree, &["ls-files", "target"]), "");
+}

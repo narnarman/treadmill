@@ -56,6 +56,30 @@ impl RunLock {
         Ok(Some(Self { _file: file, path }))
     }
 
+    /// Whether somebody holds the lock of `state_dir`. Creates and writes
+    /// nothing; where there is no lock file, nobody holds it.
+    ///
+    /// The question takes a shared lock for an instant. Two that ask at
+    /// the same time do not see each other, but an engine that starts in
+    /// that instant finds the lock busy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lock file cannot be opened for reading or
+    /// locking fails for a reason other than contention.
+    pub fn is_held(state_dir: &Path) -> io::Result<bool> {
+        let file = match File::open(state_dir.join(LOCK_FILE)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
     /// The lock file.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -97,6 +121,23 @@ mod tests {
         drop(first);
         let again = RunLock::try_acquire(&state).unwrap();
         assert!(again.is_some());
+    }
+
+    #[test]
+    fn asking_whether_the_lock_is_held_leaves_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lock");
+        assert!(!RunLock::is_held(dir.path()).unwrap());
+        assert!(!file.exists());
+
+        let held = RunLock::try_acquire(dir.path()).unwrap().expect("free");
+        assert!(RunLock::is_held(dir.path()).unwrap());
+        drop(held);
+        fs::write(&file, "7\n").unwrap();
+        assert!(!RunLock::is_held(dir.path()).unwrap());
+        assert_eq!(RunLock::holder_hint(dir.path()), Some(7));
+        // And the question does not keep it.
+        assert!(RunLock::try_acquire(dir.path()).unwrap().is_some());
     }
 
     #[test]

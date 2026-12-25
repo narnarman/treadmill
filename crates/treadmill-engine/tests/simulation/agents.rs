@@ -37,6 +37,9 @@ pub(crate) enum Act {
     PlanTouchesCode,
     /// The plan promises a file nobody writes.
     PlanWantsTheImpossible,
+    /// The first plan promises a file that is there already; the second
+    /// promises the work.
+    PlanPromisesWhatIsThere,
     /// The builder changes nothing.
     BuildNothing,
     /// The builder goes back and forth between two broken states.
@@ -71,6 +74,11 @@ pub(crate) enum Act {
     BuildLimitedOnce,
     /// The builder cannot be started the first time.
     BuildCannotStartOnce,
+    /// The model server of the builder is away for the first eight calls,
+    /// which is longer than a step may fail.
+    BuildServerAway,
+    /// The model server breaks off in the middle of every call.
+    BuildServerBreaksOff,
     /// The builder's call kills the engine, every time.
     BuildKillsEngine,
     /// An operator asks for a pause while the builder is at work.
@@ -181,7 +189,7 @@ impl Act {
 
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 47] = [
+    pub(crate) const ORDINARY: [Self; 48] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -190,6 +198,7 @@ impl Act {
         Self::PlanClearsTheWay,
         Self::PlanTouchesCode,
         Self::PlanWantsTheImpossible,
+        Self::PlanPromisesWhatIsThere,
         Self::BuildNothing,
         Self::BuildFlipFlop,
         Self::BuildAlwaysBroken,
@@ -368,6 +377,13 @@ fn plan(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, 
         json!({"text": "the fast gate passes", "gate": "build"}),
         json!({"text": "the work is there", "file": work_file(&id)}),
     ];
+    if act == Act::PlanPromisesWhatIsThere && request.attempt == 1 {
+        let there = files
+            .keys()
+            .find(|path| !path.starts_with(".treadmill/"))
+            .map(|path| path.to_string());
+        acceptance[1] = json!({"text": "the work is there", "file": there});
+    }
     if act == Act::PlanWantsTheImpossible {
         acceptance.push(json!({"text": "a manual exists", "file": "docs/never-written.md"}));
     }
@@ -464,6 +480,23 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
         Act::BuildLimitedOnce if first_time("limited") => {
             return Ok(AgentStatus::RateLimited {
                 until: sim.now().checked_add(Duration::from_secs(600)),
+            });
+        }
+        Act::BuildServerAway => {
+            let calls = sim.inner.borrow().audit.agent_calls[&(iter, "build")];
+            if calls <= 8 {
+                return Ok(AgentStatus::Unavailable {
+                    reason: "the server gave no answer: connection refused".to_owned(),
+                    answered: false,
+                });
+            }
+            write(&path, &good)?;
+        }
+        Act::BuildServerBreaksOff => {
+            write(&path, "half a line")?;
+            return Ok(AgentStatus::Unavailable {
+                reason: "the server gave no answer: the connection was reset".to_owned(),
+                answered: true,
             });
         }
         Act::BuildCannotStartOnce if first_time("could not start") => {

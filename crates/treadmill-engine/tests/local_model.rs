@@ -288,6 +288,14 @@ fn failure(outcome: &AgentOutcome) -> &str {
     }
 }
 
+/// Why the server was no use, and whether it had answered before.
+fn unavailable(outcome: &AgentOutcome) -> (&str, bool) {
+    match &outcome.status {
+        AgentStatus::Unavailable { reason, answered } => (reason, *answered),
+        other => panic!("expected no server, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_model_that_works_changes_the_tree_and_the_call_is_on_record() {
     let server = Server::start(vec![
@@ -432,7 +440,7 @@ fn a_key_that_the_server_repeats_is_not_written_down() {
     )
     .run(&desk.request(&tree, &out), &Cancel::new())
     .unwrap();
-    let reason = failure(&outcome);
+    let reason = unavailable(&outcome).0;
     assert!(
         reason.contains("the key <the key> is not known"),
         "{reason}"
@@ -445,8 +453,8 @@ fn a_key_that_the_server_repeats_is_not_written_down() {
 #[test]
 fn an_answer_cut_off_at_its_limit_is_on_record_as_that() {
     let body = json!({
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""},
-                     "finish_reason": "length"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "",
+                     "reasoning_content": "Hmm, let me see."}, "finish_reason": "length"}],
         "usage": {"prompt_tokens": 400, "completion_tokens": 64, "total_tokens": 464,
                   "prompt_tokens_details": {"cached_tokens": 300}}
     });
@@ -468,8 +476,8 @@ fn an_answer_cut_off_at_its_limit_is_on_record_as_that() {
     let log = desk.record("stderr");
     assert!(
         log.contains(
-            "an answer without a call, 400 tokens in (300 cached) and 64 out, cut off at the \
-             limit on one answer"
+            "an answer without a call, 400 tokens in (300 cached) and 64 out, 16 bytes of \
+             thinking, cut off at the limit on one answer"
         ),
         "{log}"
     );
@@ -610,6 +618,35 @@ fn a_server_that_falls_silent_is_given_up_and_asked_again() {
 }
 
 #[test]
+fn an_answer_in_one_piece_may_take_longer_than_a_silence() {
+    // (curl averages over some seconds, so it takes more than one.)
+    // Nothing comes before the answer is whole, so the silence says
+    // nothing about the server.
+    let whole = json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": null,
+        "tool_calls": [{"id": "call_1", "type": "function",
+            "function": {"name": "finish", "arguments": "{\"summary\": \"Done.\"}"}}]}}]});
+    let server = Server::start(vec![Play::Late(
+        Duration::from_secs(9),
+        http(
+            "200 OK",
+            &["Content-Type: application/json"],
+            &whole.to_string(),
+        ),
+    )]);
+    let desk = Desk::new();
+    let outcome = desk.call(
+        Desk::executor(
+            &server.base_url,
+            "stream = false\nidle_timeout = \"1s\"\ntimeout = \"40s\"\n",
+        ),
+        &Cancel::new(),
+    );
+    assert_eq!(outcome.status, AgentStatus::Completed);
+    assert_eq!(server.bodies().len(), 1);
+}
+
+#[test]
 fn a_server_that_is_too_slow_for_the_call_ends_it_as_timed_out() {
     let late = |seconds| {
         Play::Late(
@@ -733,7 +770,8 @@ fn a_server_that_refuses_for_good_is_not_asked_twice() {
 
         let outcome = desk.call(Desk::executor(&server.base_url, ""), &Cancel::new());
 
-        let reason = failure(&outcome);
+        let (reason, answered) = unavailable(&outcome);
+        assert!(!answered);
         assert!(reason.starts_with("the server refused"), "{reason}");
         assert!(reason.contains(needle), "{reason}");
         assert_eq!(server.bodies().len(), 1);
@@ -756,11 +794,30 @@ fn a_server_that_is_not_there_is_tried_a_few_times_and_then_given_up() {
         &Cancel::new(),
     );
 
-    let reason = failure(&outcome);
+    let (reason, answered) = unavailable(&outcome);
+    assert!(!answered);
     assert!(reason.starts_with("the server gave no answer"), "{reason}");
     let log = desk.record("stderr");
     assert!(log.contains("question 6:"), "{log}");
     assert!(!log.contains("question 7:"), "{log}");
+}
+
+#[test]
+fn a_server_that_goes_away_in_the_middle_is_told_apart() {
+    // It answers once and then does not have the model any more.
+    let server = Server::start(vec![
+        calls("read_file", &json!({"path": "notes.txt"})),
+        refuses(
+            "404 Not Found",
+            &[],
+            &json!({"message": "model 'stand-in' not found", "type": "not_found_error"}),
+        ),
+    ]);
+    let desk = Desk::new();
+    let outcome = desk.call(Desk::executor(&server.base_url, ""), &Cancel::new());
+    let (reason, answered) = unavailable(&outcome);
+    assert!(answered, "{reason}");
+    assert!(reason.contains("not found"), "{reason}");
 }
 
 #[test]
@@ -974,4 +1031,49 @@ fn what_a_model_asks_to_run_is_run_inside_the_confinement_of_the_call() {
     assert!(said.contains("one\\ntwo"), "{said}");
     // And nothing of it is in the record of the call either.
     assert!(!desk.record("stdout").contains("the key of the user"));
+}
+
+#[test]
+fn what_a_model_asks_to_run_gets_the_time_and_the_variables_the_campaign_gives_it() {
+    let desk = Desk::new();
+    let server = Server::start(vec![
+        // Cargo sets both for its tests.
+        calls("run", &json!({"command": "printenv CARGO_PKG_NAME"})),
+        calls("run", &json!({"command": "printenv CARGO_PKG_VERSION"})),
+        calls("run", &json!({"command": "sleep 30"})),
+        finishes("Looked around."),
+    ]);
+    let executor = Desk::executor(
+        &server.base_url,
+        "run_allow = [\"printenv\", \"sleep\"]\nrun_timeout = \"1s\"\n\
+         env_allow = [\"CARGO_PKG_NAME\"]\n",
+    );
+    let started = Instant::now();
+    let outcome = desk.call(executor, &Cancel::new());
+    assert_eq!(outcome.status, AgentStatus::Completed, "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    let bodies = server.bodies();
+    let answer = |question: usize| {
+        let messages = bodies[question]["messages"].as_array().unwrap();
+        messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(answer(1).contains("treadmill-engine"), "{}", answer(1));
+    assert!(answer(2).contains("exit code 1"), "{}", answer(2));
+    assert!(
+        answer(3).contains("it ran longer than 1 seconds"),
+        "{}",
+        answer(3)
+    );
+    // The model knows beforehand how long it has.
+    assert!(
+        bodies[0]["tools"]
+            .to_string()
+            .contains("runs longer than 1 seconds is stopped"),
+        "{}",
+        bodies[0]["tools"]
+    );
 }

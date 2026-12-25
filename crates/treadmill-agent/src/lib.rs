@@ -187,6 +187,17 @@ pub enum AgentStatus {
         /// print the time for people, in local time and without a date.
         until: Option<Timestamp>,
     },
+    /// The server that has the model did not do its part: it could not be
+    /// reached, kept failing, or does not know the key or the model. That
+    /// says nothing about the work either.
+    Unavailable {
+        /// What happened, in one line.
+        reason: String,
+        /// Whether the server had given at least one answer in this call
+        /// before that. Then something was done, and the same conversation
+        /// may be what brings the server down.
+        answered: bool,
+    },
     /// It ended in any other way that is not success.
     Failed {
         /// What happened, in one line: the exit code or signal, and the
@@ -199,7 +210,7 @@ pub enum AgentStatus {
 
 impl AgentStatus {
     /// A stable lowercase name: `completed`, `timed_out`, `stalled`,
-    /// `rate_limited`, `failed` or `cancelled`.
+    /// `rate_limited`, `unavailable`, `failed` or `cancelled`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
@@ -207,6 +218,7 @@ impl AgentStatus {
             Self::TimedOut => "timed_out",
             Self::Stalled => "stalled",
             Self::RateLimited { .. } => "rate_limited",
+            Self::Unavailable { .. } => "unavailable",
             Self::Failed { .. } => "failed",
             Self::Cancelled => "cancelled",
         }
@@ -352,6 +364,10 @@ mod tests {
             AgentStatus::TimedOut,
             AgentStatus::Stalled,
             AgentStatus::RateLimited { until: None },
+            AgentStatus::Unavailable {
+                reason: String::new(),
+                answered: false,
+            },
             AgentStatus::Failed {
                 reason: String::new(),
             },
@@ -367,6 +383,7 @@ mod tests {
                 "timed_out",
                 "stalled",
                 "rate_limited",
+                "unavailable",
                 "failed",
                 "cancelled"
             ]

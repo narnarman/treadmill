@@ -863,6 +863,16 @@ fn status_names_the_next_step_of_an_interrupted_iteration() {
         // The engine dies here: a start without an end.
     ]);
 
+    // To look is not to touch: the note of whoever held the lock last
+    // stays as it was.
+    let lock = sandbox.state().join("lock");
+    fs::write(&lock, "4711\n").unwrap();
+    sandbox.ok(&["status"]);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "4711\n");
+    fs::remove_file(&lock).unwrap();
+    sandbox.ok(&["status"]);
+    assert!(!lock.exists());
+
     let status = sandbox.ok(&["status"]).stdout;
     for expected in [
         "iteration   1, started 2026-12-11T00:00:00.000000Z\n",
@@ -899,6 +909,8 @@ fn status_names_the_next_step_of_an_interrupted_iteration() {
         status["next"],
         json!({"action": "fail_phase", "iter": 1, "phase": "build", "reason": "resume_limit"})
     );
+    let history = sandbox.ok(&["history"]).stdout;
+    assert!(history.contains("picked up again 2 times"), "{history}");
 
     // Close the iteration as the engine would, three times over, and the
     // circuit breaker asks for a halt.

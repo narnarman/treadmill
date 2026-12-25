@@ -25,9 +25,11 @@
 //! little about the work as an exit code of 0. The time of the call running
 //! out is [`AgentStatus::TimedOut`]. A server that keeps answering "too
 //! many requests" is [`AgentStatus::RateLimited`], with the time it named.
-//! Everything else (the turns or tokens used up, a model going in circles,
-//! a conversation that outgrew the context, a server that is not there or
-//! refuses) is [`AgentStatus::Failed`] with the reason in one line.
+//! A server that is not there, keeps failing, or knows neither the key nor
+//! the model is [`AgentStatus::Unavailable`]. Everything else (the turns or
+//! tokens used up, a model going in circles, a conversation that outgrew
+//! the context or that the server rejects) is [`AgentStatus::Failed`]. Both
+//! carry the reason in one line.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -249,15 +251,23 @@ impl Model for WireModel<'_> {
                         usage.prompt, usage.completion
                     )
                 });
-                let cut = if reply.finish == Finish::Length {
-                    ", cut off at the limit on one answer"
+                // What it thought is not kept. That it did explains where
+                // the time and the tokens went.
+                let thought = if reply.thinking_bytes == 0 {
+                    String::new()
                 } else {
-                    ""
+                    format!(", {} bytes of thinking", reply.thinking_bytes)
+                };
+                let ended = match &reply.finish {
+                    Finish::Length => ", cut off at the limit on one answer".to_owned(),
+                    Finish::Other(reason) => format!(", ended as {reason:?}"),
+                    Finish::Missing => ", ended without a reason".to_owned(),
+                    Finish::Stop | Finish::ToolCalls => String::new(),
                 };
                 if calls.is_empty() {
-                    format!("an answer without a call{tokens}{cut}")
+                    format!("an answer without a call{tokens}{thought}{ended}")
                 } else {
-                    format!("calls {}{tokens}{cut}", calls.join(", "))
+                    format!("calls {}{tokens}{thought}{ended}", calls.join(", "))
                 }
             }
             Asked::Cut => "the answer stopped before it was finished".to_owned(),
@@ -322,11 +332,25 @@ impl<'a> ApiExecutor<'a> {
 }
 
 /// How a session's end reads as the end of a call.
-fn status_of(stop: &Stop, api: &ApiConfig, invalid: Option<&str>) -> (AgentStatus, End) {
+fn status_of(
+    stop: &Stop,
+    turns: u32,
+    api: &ApiConfig,
+    invalid: Option<&str>,
+) -> (AgentStatus, End) {
     let failed = |reason: String| {
         (
             AgentStatus::Failed {
                 reason: one_line(&reason, 300),
+            },
+            End::Exited { code: 1 },
+        )
+    };
+    let unavailable = |reason: String| {
+        (
+            AgentStatus::Unavailable {
+                reason: one_line(&reason, 300),
+                answered: turns > 0,
             },
             End::Exited { code: 1 },
         )
@@ -371,7 +395,15 @@ fn status_of(stop: &Stop, api: &ApiConfig, invalid: Option<&str>) -> (AgentStatu
              context_window on the server, or a smaller task, is needed"
                 .to_owned(),
         ),
-        Stop::Unreachable(reason) => failed(format!("the server gave no answer: {reason}")),
+        Stop::Unreachable(reason) => unavailable(format!("the server gave no answer: {reason}")),
+        Stop::Refused(error)
+            if matches!(
+                error.kind,
+                ApiErrorKind::Unauthorized | ApiErrorKind::NotFound
+            ) =>
+        {
+            unavailable(format!("the server refused: {error}"))
+        }
         Stop::Refused(error) => failed(format!("the server refused: {error}")),
     }
 }
@@ -419,10 +451,14 @@ impl Executor for ApiExecutor<'_> {
         let hands = Toolbox::new(
             &workdir,
             &tool_scratch,
-            ToolLimits::default(),
+            ToolLimits {
+                run_timeout: api.run_timeout,
+                ..ToolLimits::default()
+            },
             api.run_allow.clone(),
         )
         .map_err(io_error("cannot prepare the tools in", &workdir))?
+        .seeing(config.env_allow.clone())
         .confined(request.sandbox.clone());
 
         let log = OpenOptions::new()
@@ -434,7 +470,8 @@ impl Executor for ApiExecutor<'_> {
             wire: self.wire,
             url: api.chat_url(),
             key: self.key.as_deref(),
-            stall: config.idle_timeout,
+            // An answer in one piece is silent until it is whole.
+            stall: config.idle_timeout.filter(|_| api.stream),
             plain_http: api.allow_plain_http,
             scratch: &wire_scratch,
             log: Log(log),
@@ -476,7 +513,7 @@ impl Executor for ApiExecutor<'_> {
 
         // From here on the call has happened and has to be accounted for:
         // nothing below returns an error.
-        let (status, end) = status_of(&session.stop, api, model.invalid.as_deref());
+        let (status, end) = status_of(&session.stop, session.turns, api, model.invalid.as_deref());
         model.log.line(&format!(
             "ended as {} after {} turns, {} calls and {} questions, with room made {} times: {}",
             session.stop.name(),

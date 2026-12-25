@@ -251,6 +251,20 @@ pub struct Reply {
     pub finish: Finish,
     /// The tokens, when the server reported them.
     pub usage: Option<TokenUsage>,
+    /// How much the model wrote as its thinking, in bytes, when the server
+    /// sends that apart from the answer. The text itself is not kept.
+    pub thinking_bytes: usize,
+}
+
+/// The thinking in a message or a piece of one. Servers disagree about the
+/// name of the field, and some send both with the same text.
+fn thinking_bytes(message: &Value) -> usize {
+    ["reasoning_content", "reasoning"]
+        .iter()
+        .filter_map(|field| message.get(field)?.as_str())
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
 }
 
 impl Reply {
@@ -598,6 +612,7 @@ pub fn parse_reply(body: &[u8]) -> Result<Reply, ReplyError> {
             .and_then(Finish::parse)
             .unwrap_or(Finish::Missing),
         usage: value.get("usage").and_then(TokenUsage::parse),
+        thinking_bytes: thinking_bytes(message),
     })
 }
 
@@ -619,6 +634,7 @@ pub fn parse_stream(body: &[u8]) -> Result<Reply, ReplyError> {
     let mut calls = Calls::default();
     let mut finish = None;
     let mut usage = None;
+    let mut thought = 0_usize;
     let mut done = false;
     let mut events = 0_u64;
 
@@ -667,6 +683,7 @@ pub fn parse_stream(body: &[u8]) -> Result<Reply, ReplyError> {
             continue;
         };
         if let Some(delta) = choice.get("delta") {
+            thought = thought.saturating_add(thinking_bytes(delta));
             content.push_str(&content_text(delta.get("content")));
             if let Some(entries) = delta.get("tool_calls").and_then(Value::as_array) {
                 for entry in entries {
@@ -686,6 +703,7 @@ pub fn parse_stream(body: &[u8]) -> Result<Reply, ReplyError> {
                 tool_calls: Vec::new(),
                 finish: Finish::Missing,
                 usage: None,
+                thinking_bytes: 0,
             }),
         };
         let start = text.trim_start();
@@ -709,6 +727,7 @@ pub fn parse_stream(body: &[u8]) -> Result<Reply, ReplyError> {
         tool_calls: calls.finish(),
         finish: finish.unwrap_or(Finish::Missing),
         usage,
+        thinking_bytes: thought,
     };
     if finished {
         Ok(reply)
@@ -1172,6 +1191,16 @@ mod tests {
         ] {
             let message = parse_arguments(raw).unwrap_err();
             assert!(message.contains(needle), "{raw}: {message}");
+        }
+    }
+
+    #[test]
+    fn thinking_is_counted_once_and_not_taken_for_the_answer() {
+        let whole = br#"{"choices":[{"message":{"content":"Done.","reasoning_content":"abcd","reasoning":"abcd"},"finish_reason":"stop"}]}"#;
+        let stream = b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"ab\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning\":\"cd\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n";
+        for reply in [parse_reply(whole), parse_stream(stream)] {
+            let reply = reply.unwrap();
+            assert_eq!((reply.content.as_str(), reply.thinking_bytes), ("Done.", 4));
         }
     }
 }

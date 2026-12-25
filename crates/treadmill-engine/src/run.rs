@@ -56,6 +56,10 @@ pub const MAX_STEP_FAILURES: u32 = 5;
 /// not say when it resets.
 pub const DEFAULT_RATE_LIMIT_WAIT: Duration = Duration::from_secs(15 * 60);
 
+/// How long the engine waits before it asks a model server again that gave
+/// no answer at all.
+pub const UNAVAILABLE_WAIT: Duration = Duration::from_secs(5 * 60);
+
 /// The longest wait for a usage limit the engine takes an agent's word for.
 pub const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -483,7 +487,9 @@ impl Run<'_> {
                 if failures >= MAX_STEP_FAILURES {
                     Err(Flow::failed(
                         kind,
-                        format!("the step {key} failed {failures} times, last with: {error}"),
+                        // Without the number: an engine that died right after
+                        // the last of them tries once more.
+                        format!("the step {key} kept failing, last with: {error}"),
                     ))
                 } else {
                     let until = self
@@ -617,6 +623,32 @@ impl Run<'_> {
                     note: format!("the executor {name} reached its usage limit"),
                 })
             }
+            // Nothing was done, so nothing is counted: not an attempt at
+            // the work, and not a failure of the step. A server can be away
+            // for a night, and the campaign goes on when it is back.
+            AgentStatus::Unavailable {
+                reason,
+                answered: false,
+            } => Err(Flow::Wait {
+                until: self.now().checked_add(UNAVAILABLE_WAIT),
+                reason: WAIT_ERROR,
+                note: clip(
+                    &format!("the executor {name} cannot work: {reason}"),
+                    MAX_NOTE_BYTES,
+                ),
+            }),
+            // It broke off in the middle. That is tried again a limited
+            // number of times: the conversation itself may be the cause.
+            AgentStatus::Unavailable {
+                reason,
+                answered: true,
+            } => Err(Flow::Trouble {
+                kind: FailureKind::ExecutorError,
+                error: clip(
+                    &format!("the executor {name} broke off: {reason}"),
+                    MAX_NOTE_BYTES,
+                ),
+            }),
             AgentStatus::Failed { reason } => {
                 result["reason"] = Value::String(clip(&reason, 200));
                 Ok(result)
@@ -666,6 +698,11 @@ impl Run<'_> {
             return Err(Flow::Interrupted(
                 "the gates were stopped because the engine was asked to stop".to_owned(),
             ));
+        }
+        // The whole report is kept next to the output of the gates.
+        if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
+            let path = format!("{}/gates.json", names::run_dir(iter, part));
+            let _ = self.world.host.write_record(&path, &bytes);
         }
         Ok(report)
     }

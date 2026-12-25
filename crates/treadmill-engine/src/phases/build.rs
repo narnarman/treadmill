@@ -171,12 +171,19 @@ impl Run<'_> {
                     self.require_budget(Phase::Build)?;
                     let mut values = self.values(iter, attempt)?;
                     values.plan = accepted.text.trim().to_owned();
-                    values.problems = section(
-                        "What was wrong after the previous attempt",
-                        last.as_ref()
-                            .and_then(|check| check["summary"].as_str())
-                            .unwrap_or_default(),
-                    );
+                    let mut wrong = last
+                        .as_ref()
+                        .and_then(|check| check["summary"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if let Some(status) = self.cut_short(attempt - 1) {
+                        wrong.push_str(&format!(
+                            "\n\nThe call of that attempt did not run to its end: {status}. \
+                             Whatever it was in the middle of is unfinished."
+                        ));
+                    }
+                    values.problems =
+                        section("What was wrong after the previous attempt", wrong.trim());
                     let prompt = self.render(Phase::Build, &values)?;
                     self.step(iter, &agent_key, json!({"attempt": attempt}), |run| {
                         let mut result =
@@ -244,7 +251,11 @@ impl Run<'_> {
                 }
                 return Err(Flow::failed(
                     FailureKind::NoProgress,
-                    format!("after {}: {stall}", counted(attempt)),
+                    format!(
+                        "after {}: {stall}{}",
+                        counted(attempt),
+                        self.call_ended(attempt)
+                    ),
                 ));
             }
             last = Some(check);
@@ -259,13 +270,7 @@ impl Run<'_> {
         let empty = last
             .as_ref()
             .is_some_and(|check| check["verdict"].as_str() == Some("empty"));
-        // A builder that was cut short explains an attempt that got
-        // nowhere better than the gates do.
-        let ended = self
-            .done_text(&format!("build.agent.{attempts}"), "status")
-            .filter(|status| *status != "completed")
-            .map(|status| format!("; the last call of the builder ended as {status}"))
-            .unwrap_or_default();
+        let ended = self.call_ended(attempts);
         Err(if empty {
             Flow::failed(
                 FailureKind::NoProgress,
@@ -287,6 +292,55 @@ impl Run<'_> {
                 ),
             )
         })
+    }
+
+    /// How the builder's call of this attempt ended, for the end of a
+    /// sentence, or nothing when it ran to its end. A builder that was cut
+    /// short explains an attempt that got nowhere better than the gates do.
+    fn call_ended(&self, attempt: u32) -> String {
+        self.cut_short(attempt)
+            .map(|status| format!("; the last call of the builder ended as {status}"))
+            .unwrap_or_default()
+    }
+
+    /// What became of the builder's call of this attempt, when it did not
+    /// run to its end.
+    fn cut_short(&self, attempt: u32) -> Option<&str> {
+        self.done_text(&format!("build.agent.{attempt}"), "status")
+            .filter(|status| *status != "completed")
+    }
+
+    /// The same for the last call of the builder there was.
+    pub(crate) fn last_call_cut_short(&self) -> Option<&str> {
+        let last = (1u32..)
+            .take_while(|attempt| self.done(&format!("build.agent.{attempt}")).is_some())
+            .last()?;
+        self.cut_short(last)
+    }
+
+    /// What it took to build the change, for the agent that looks back on
+    /// it and was not there: one entry for each call of the builder.
+    pub(crate) fn build_story(&self) -> String {
+        let mut story = String::new();
+        for attempt in 1u32.. {
+            let Some(check) = self.done(&format!("build.check.{attempt}")) else {
+                break;
+            };
+            let ended = self
+                .cut_short(attempt)
+                .map(|status| format!(" (the call ended as {status})"))
+                .unwrap_or_default();
+            let what = if check["verdict"].as_str() == Some("pass") {
+                "passed the build gates.".to_owned()
+            } else {
+                format!(
+                    "sent back.\n\n{}\n",
+                    clip(check["summary"].as_str().unwrap_or_default().trim(), 1500)
+                )
+            };
+            story.push_str(&format!("- Call {attempt}{ended}: {what}\n"));
+        }
+        story.trim_end().to_owned()
     }
 
     /// Judges what one call of the builder left. The action of a check
