@@ -532,39 +532,33 @@ impl Bench {
     /// themselves: a phase that started has finished before the next one
     /// starts, an iteration finishes once, a step is done once.
     fn assert_ledger_is_sound(&self) {
-        let mut open_phase: Option<(u64, String)> = None;
-        let mut open_iteration: Option<u64> = None;
+        // The open iterations, each with its open phase.
+        let mut open: BTreeMap<u64, Option<String>> = BTreeMap::new();
+        let mut lanes = 1;
         let mut done = BTreeMap::new();
         for record in self.records() {
             let (kind, data) = (record["kind"].as_str().unwrap(), &record["data"]);
-            let phase = || {
-                (
-                    data["iter"].as_u64().unwrap(),
-                    data["phase"].as_str().unwrap().to_owned(),
-                )
-            };
+            let iter = data["iter"].as_u64().unwrap_or(0);
+            let phase = data["phase"].as_str().map(str::to_owned);
             match kind {
+                "lanes.set" => lanes = data["lanes"].as_u64().unwrap(),
                 "iteration.started" => {
-                    assert_eq!(open_iteration, None, "{record}");
-                    open_iteration = data["iter"].as_u64();
+                    assert_eq!(open.insert(iter, None), None, "{record}");
+                    assert!(open.len() as u64 <= lanes, "{record}");
                 }
                 "iteration.finished" => {
-                    assert_eq!(open_iteration, data["iter"].as_u64(), "{record}");
-                    assert_eq!(open_phase, None, "{record}");
-                    open_iteration = None;
+                    assert_eq!(open.remove(&iter), Some(None), "{record}");
                 }
                 "phase.started" => {
-                    assert_eq!(open_phase, None, "{record}");
-                    open_phase = Some(phase());
+                    assert_eq!(open.insert(iter, phase), Some(None), "{record}");
                 }
                 // Going on with a phase, or taking it over from an engine
                 // that died: the phase must be the one that is open.
                 "phase.resumed" | "phase.suspended" => {
-                    assert_eq!(open_phase, Some(phase()), "{record}");
+                    assert_eq!(open.get(&iter), Some(&phase), "{record}");
                 }
                 "phase.finished" => {
-                    assert_eq!(open_phase, Some(phase()), "{record}");
-                    open_phase = None;
+                    assert_eq!(open.insert(iter, None), Some(phase), "{record}");
                 }
                 "step.done" => {
                     let key = (
@@ -2136,7 +2130,7 @@ fn a_builder_at_its_usage_limit_makes_the_campaign_wait() {
     // and waits.
     let status = bench.status();
     let state = &status["state"];
-    assert_eq!(state["wait"]["reason"], "rate_limit", "{state}");
+    assert_eq!(state["waits"]["1"]["reason"], "rate_limit", "{state}");
     assert_eq!(state["status"]["state"], "active");
     let build = &state["open"]["1"]["phases"][BUILD];
     assert_eq!(build["attempt"], 1, "{build}");
@@ -2146,7 +2140,11 @@ fn a_builder_at_its_usage_limit_makes_the_campaign_wait() {
     );
     assert_eq!(bench.events("phase.finished").len(), 1, "only the plan");
     // The wait has an end, and it is not far off or already over.
-    let until: Timestamp = state["wait"]["until"].as_str().unwrap().parse().unwrap();
+    let until: Timestamp = state["waits"]["1"]["until"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     let after = |seconds: u64| before.checked_add(Duration::from_secs(seconds)).unwrap();
     assert!(until > after(30) && until < after(6 * 3600), "{until}");
 
@@ -2190,8 +2188,13 @@ fn patient_builder(bench: &Bench) -> String {
 /// script inside the bench, so the bench is made first and its
 /// configuration pushed afterwards.
 fn patient_bench() -> Bench {
+    bench_with(|bench| Cast::builder(&patient_builder(bench)))
+}
+
+/// A bench whose cast is chosen once its directory is there.
+fn bench_with(cast: impl Fn(&Bench) -> Cast) -> Bench {
     let bench = Bench::unattached(&Cast::all("good"));
-    let cast = Cast::builder(&patient_builder(&bench));
+    let cast = cast(&bench);
     let seed = bench.path("seed");
     fs::write(seed.join("treadmill.toml"), cast.config()).unwrap();
     bench.git(
@@ -2201,7 +2204,7 @@ fn patient_bench() -> Bench {
             "--quiet",
             "--all",
             "--message",
-            "a patient builder",
+            "a builder of this bench",
         ],
     );
     bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
@@ -2972,6 +2975,118 @@ fn an_engine_that_is_killed_is_taken_over_by_the_next_tick() {
 }
 
 // ---------------------------------------------------------------------------
+// Several lanes
+// ---------------------------------------------------------------------------
+
+/// A bench with three lanes whose builders wait for each other: none does
+/// its work before `together` of them have been called.
+fn bench_of_builders_who_meet(together: u32) -> Bench {
+    bench_with(|bench| {
+        let path = bench.path("sociable.sh");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n. {:?}\nwell_outside_build\nif [ \"$phase\" = build ]; then\n    \
+                 : >\"$HOME/building-$number\"\n    \
+                 while [ \"$(ls \"$HOME\" | grep -c building-)\" -lt {together} ]; do\n        \
+                 sleep 0.05\n    done\n    build_well\nfi\n",
+                script("lib").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        Cast {
+            loop_keys: "lanes = 3",
+            ..Cast::builder(path.to_str().unwrap())
+        }
+    })
+}
+
+#[test]
+fn three_lanes_build_at_the_same_time_and_merge_one_after_the_other() {
+    // A tick that built one thing after the other would never end here:
+    // the first builder waits until two others are at work.
+    let bench = bench_of_builders_who_meet(3);
+    let tick: Value = serde_json::from_str(
+        &bench
+            .ok(&["tick", "--max-iterations", "6", "--json"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(tick["end"]["end"], "iteration_limit", "{tick}");
+    assert_eq!(bench.outcomes(), ["merged"; 6]);
+    bench.assert_ledger_is_sound();
+    bench.assert_tidy(&[], &[]);
+    // The seed, the builder, and one commit for each iteration.
+    let remote = bench.remote();
+    assert_eq!(bench.git(&remote, &["rev-list", "--count", "main"]), "8");
+    for iter in 1..=6 {
+        assert_eq!(
+            bench.on_base(&format!("src/task-{iter:06}.txt")).unwrap(),
+            format!("the work of task-{iter:06}, done in iteration {iter:06}\n")
+        );
+    }
+}
+
+#[test]
+fn an_engine_that_is_killed_with_every_lane_at_work_is_taken_over() {
+    // The fourth builder never comes, so three wait until the engine dies.
+    let bench = bench_of_builders_who_meet(4);
+    let tick = bench.spawn(&["tick", "--max-iterations", "5"]);
+    let at_work = wait_for("three builders to be at work", || {
+        let status = bench.status();
+        let beside = status["heartbeat"]["beside"].as_array()?;
+        let building = |lane: &Value| lane["step"] == "build.agent.1";
+        (building(&status["heartbeat"]) && beside.len() == 2 && beside.iter().all(building))
+            .then_some(status)
+    });
+    assert_eq!(at_work["state"]["lanes"], 3);
+    let shown = bench.ok(&["status"]).stdout;
+    assert!(shown.contains("lanes       3 of 3 in use"), "{shown}");
+    assert!(
+        shown.contains("build.agent.1 of iteration 3 since "),
+        "{shown}"
+    );
+    signal("KILL", tick.id());
+    finish(tick);
+
+    // The next engine takes all three over.
+    fs::write(bench.home().join("building-go"), "").unwrap();
+    bench.ok(&["tick", "--max-iterations", "5"]);
+    assert_eq!(bench.outcomes(), ["merged"; 5]);
+    let taken_over = bench
+        .events("phase.resumed")
+        .iter()
+        .filter(|data| data["attempt"] == 2)
+        .count();
+    assert_eq!(taken_over, 3);
+    bench.assert_ledger_is_sound();
+    bench.assert_tidy(&[], &[]);
+}
+
+#[test]
+fn a_signal_reaches_every_lane() {
+    let bench = bench_of_builders_who_meet(4);
+    let tick = bench.spawn(&["tick"]);
+    wait_for("three builders to be at work", || {
+        let homes = fs::read_dir(bench.home()).ok()?;
+        let building = homes
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("building-"));
+        (building.count() == 3).then_some(())
+    });
+    signal("TERM", tick.id());
+    let tick = finish(tick);
+    assert_eq!(tick.code, OK, "{}", tick.stderr);
+    // Every phase was let go of on purpose, and none counts as an attempt.
+    let state = bench.status()["state"].clone();
+    for iter in ["1", "2", "3"] {
+        let build = &state["open"][iter]["phases"][BUILD];
+        assert_eq!(build["attempt"], 1, "{build}");
+        assert!(build["suspended"].is_string(), "{build}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dying at chosen places
 // ---------------------------------------------------------------------------
 
@@ -3260,7 +3375,10 @@ fn a_campaign_on_github_waits_for_the_checks_and_merges_through_the_forge() {
         "{tick}"
     );
     let status = bench.status();
-    assert_eq!(status["state"]["wait"]["reason"], "checks", "{status}");
+    assert_eq!(
+        status["state"]["waits"]["1"]["reason"], "checks",
+        "{status}"
+    );
     {
         let state = hub.state();
         assert_eq!(state.pulls.len(), 1);
@@ -3280,7 +3398,7 @@ fn a_campaign_on_github_waits_for_the_checks_and_merges_through_the_forge() {
 
     // The wait has an end, half a minute off at most. After it the checks
     // have passed, and the change is merged where GitHub merges.
-    let until: Timestamp = status["state"]["wait"]["until"]
+    let until: Timestamp = status["state"]["waits"]["1"]["until"]
         .as_str()
         .unwrap()
         .parse()
@@ -3366,7 +3484,10 @@ fn a_base_branch_that_moved_on_github_is_fetched_and_taken_in() {
     hub.state().checks = ["pending", "success"].into();
     tick();
     let status = bench.status();
-    assert_eq!(status["state"]["wait"]["reason"], "checks", "{status}");
+    assert_eq!(
+        status["state"]["waits"]["1"]["reason"], "checks",
+        "{status}"
+    );
     let seed = bench.path("seed");
     fs::create_dir_all(seed.join("docs")).unwrap();
     fs::write(seed.join("docs/elsewhere.md"), "written by somebody else\n").unwrap();
@@ -3378,7 +3499,7 @@ fn a_base_branch_that_moved_on_github_is_fetched_and_taken_in() {
     bench.git(&seed, &["push", "--quiet", "../remote.git", "main"]);
     let theirs = bench.git(&seed, &["rev-parse", "HEAD"]);
 
-    let until: Timestamp = status["state"]["wait"]["until"]
+    let until: Timestamp = status["state"]["waits"]["1"]["until"]
         .as_str()
         .unwrap()
         .parse()
@@ -3619,7 +3740,7 @@ fn an_undoing_the_engine_may_not_merge_waits_for_a_person_on_github() {
     );
     let status = bench.status();
     assert_eq!(
-        status["state"]["wait"]["reason"], "revert_review",
+        status["state"]["waits"]["1"]["reason"], "revert_review",
         "{status}"
     );
     let text = bench.ok(&["status"]).stdout;

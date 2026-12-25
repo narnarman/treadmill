@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use treadmill_core::{Event, FailureKind, IdleReason, IterationOutcome, Phase, WAIT_REVIEW};
 use treadmill_engine::TickEnd;
-use treadmill_engine::ports::Ledger;
+use treadmill_engine::ports::{Host, Ledger};
 
 use crate::agents::{self, Act};
 use crate::{Dice, End, Run, config, drawn, steered, with_metrics, with_mirror};
@@ -150,6 +150,25 @@ fn a_campaign_with_lanes_that_measures_is_steered_and_copied_keeps_the_rules() {
             run.assert_tidy();
         }
     }
+}
+
+#[test]
+fn lanes_that_never_rest_still_leave_a_copy_of_the_journal_now_and_then() {
+    let mut run = taking_turns(&with_lanes(&with_mirror(), 3), 8, |_| Act::Good);
+    run.options.max_iterations = Some(140);
+    let started = run.sim.now();
+    let report = run.tick().unwrap();
+    assert_eq!(report.iterations, 140);
+    let hours = (run.sim.now().as_micros() - started.as_micros()) / 3_600_000_000;
+    assert!(hours >= 3, "{hours} hours are too few to say");
+    // The first look, the last word, and one for about every hour between.
+    let pushes = i64::try_from(run.sim.inner.borrow().mirror_pushes).unwrap();
+    assert!(
+        (hours..=hours + 3).contains(&pushes),
+        "{pushes} copies in {hours} hours"
+    );
+    assert!(run.ledger.checker().most_open == 3);
+    all_merged_once(&run, 140);
 }
 
 #[test]

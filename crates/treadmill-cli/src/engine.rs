@@ -1,10 +1,10 @@
 //! The commands that set the engine to work: `attach`, `tick`, `doctor`.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -185,12 +185,16 @@ fn git_credential(remote: &str) -> Option<Credential> {
     Credential::new(&origin, TOKEN_USERNAME, token.trim())
 }
 
+/// How many different `[forge]` tables one tick works with.
+const MAX_FORGES: usize = 4;
+
 /// The forges of one campaign.
 struct CliForges {
     local: LocalForge,
-    /// The GitHub forge, made when a configuration first asks for it, and
-    /// the table it was made from.
-    github: OnceCell<(GithubConfig, GithubForge)>,
+    /// The GitHub forges, each made when a configuration first asks for it,
+    /// with the table it was made from. Iterations that are open at the
+    /// same time can have started from different tables.
+    github: [OnceLock<(GithubConfig, GithubForge)>; MAX_FORGES],
     /// The address of the campaign's repository.
     remote: String,
     scratch: PathBuf,
@@ -242,19 +246,22 @@ impl CliForges {
 
     /// The GitHub forge for `config`.
     fn github(&self, config: &GithubConfig) -> Result<&GithubForge, PortError> {
-        if self.github.get().is_none() {
-            let forge = self.make_github(config)?;
-            let _ = self.github.set((config.clone(), forge));
+        for slot in &self.github {
+            if slot.get().is_none() {
+                let forge = self.make_github(config)?;
+                let _ = slot.set((config.clone(), forge));
+            }
+            if let Some((made_for, forge)) = slot.get()
+                && made_for == config
+            {
+                return Ok(forge);
+            }
         }
-        match self.github.get() {
-            Some((made_for, forge)) if made_for == config => Ok(forge),
-            // One process, one GitHub: the next tick starts with the new
-            // table.
-            _ => Err(PortError::new(
-                "the [forge] table changed from one iteration to the next; the next tick works \
-                 with the new one",
-            )),
-        }
+        Err(PortError::new(format!(
+            "the [forge] table changed more than {} times while the engine ran; the next tick \
+             works with the new one",
+            MAX_FORGES - 1
+        )))
     }
 }
 
@@ -365,7 +372,7 @@ impl Parts {
         Ok(Self {
             forges: CliForges {
                 local,
-                github: OnceCell::new(),
+                github: [const { OnceLock::new() }; MAX_FORGES],
                 remote: source.repo.clone(),
                 scratch,
                 cancel,
@@ -456,6 +463,17 @@ impl Drop for Watcher {
 
 /// Where the campaign stands after a tick, in a sentence.
 fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
+    // The iteration that waits for `reason`: the one whose wait ended the
+    // tick, when there are several.
+    let waiting = |reason: &str| {
+        let nearest = state.nearest_wait().into_iter();
+        let all = state.waits.iter().map(|(iter, wait)| (Some(*iter), wait));
+        nearest
+            .chain(all)
+            .filter(|(_, wait)| wait.reason == reason)
+            .find_map(|(iter, _)| iter)
+            .unwrap_or_else(|| state.next_iter.saturating_sub(1))
+    };
     match end {
         TickEnd::Idle {
             reason: IdleReason::Halted,
@@ -482,15 +500,13 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
         } if reason == WAIT_CHECKS => format!(
             "waiting for the forge's checks on the change of iteration {}; the next look is due \
              at {until}",
-            state
-                .current()
-                .map_or(state.next_iter, |iteration| iteration.iter)
+            waiting(reason)
         ),
         TickEnd::Waiting {
             until: Some(until),
             reason,
         } if reason == WAIT_REVIEW => {
-            let iter = state.next_iter.saturating_sub(1);
+            let iter = waiting(reason);
             format!(
                 "waiting for a person to decide the change of iteration {iter} (branch {}); the \
                  forge takes no more requests for now, and the next look at the change is due \
@@ -502,7 +518,7 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
             until: Some(until),
             reason,
         } if reason == WAIT_REVERT => {
-            let iter = state.next_iter.saturating_sub(1);
+            let iter = waiting(reason);
             format!(
                 "waiting for a person to decide the change that undoes the merge of iteration \
                  {iter} (branch {}); the forge takes no more requests for now, and the next \
@@ -533,7 +549,7 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
             until: None,
             reason,
         } if reason == WAIT_REVIEW => {
-            let iter = state.next_iter.saturating_sub(1);
+            let iter = waiting(reason);
             format!(
                 "waiting for a person to decide the change of iteration {iter} (branch {}): \
                  merge it into the base branch, or delete the branch to turn it down",
@@ -544,7 +560,7 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
             until: None,
             reason,
         } if reason == WAIT_REVERT => {
-            let iter = state.next_iter.saturating_sub(1);
+            let iter = waiting(reason);
             format!(
                 "the merge of iteration {iter} left the base branch failing the gates; waiting \
                  for a person to decide the change that undoes it (branch {}): merge it to put \
@@ -719,6 +735,7 @@ pub(crate) fn tick_under(
             &TickOptions {
                 time_limit,
                 max_iterations: args.max_iterations,
+                turns: None,
             },
         )
     };
@@ -747,7 +764,10 @@ pub(crate) fn tick_under(
     };
     Ok(Ended {
         iterations: report.iterations,
-        wake_at: campaign.state().wait.as_ref().and_then(|wait| wait.until),
+        wake_at: campaign
+            .state()
+            .nearest_wait()
+            .and_then(|(_, wait)| wait.until),
         failed,
         summary: describe_end(&report.end, campaign.state()),
     })

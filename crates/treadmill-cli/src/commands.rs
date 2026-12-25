@@ -9,7 +9,7 @@ use treadmill_core::{
     Action, CampaignState, CampaignStatus, Event, HaltReason, IdleReason, Phase, PhaseOutcome,
     PhaseState, Policy, StepState, Timestamp, decide,
 };
-use treadmill_core::{Source, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP};
+use treadmill_core::{Source, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, Wait};
 use treadmill_engine::control;
 use treadmill_engine::names;
 use treadmill_engine::ports::{StopAction, StopRequest};
@@ -674,7 +674,10 @@ fn describe_next(action: &Action) -> String {
             until: None,
             reason,
         } => format!("wait for {reason}"),
-        Action::ClearWait => "end the wait: its deadline has passed".to_owned(),
+        Action::ClearWait { iter: None } => "end the wait: its deadline has passed".to_owned(),
+        Action::ClearWait { iter: Some(iter) } => {
+            format!("end the wait of iteration {iter}: its deadline has passed")
+        }
         Action::StartWait { until, reason } => format!("wait until {until} ({reason})"),
         Action::Pause { reason } => format!("pause the campaign: {reason}"),
         Action::Halt { reason } => format!("halt ({})", describe_halt(reason)),
@@ -708,6 +711,31 @@ fn describe_next(action: &Action) -> String {
         Action::FinishIteration { iter, outcome } => {
             format!("finish iteration {iter} as {}", outcome.as_str())
         }
+    }
+}
+
+/// What the campaign waits for, or the iteration `iter` of it.
+fn describe_wait(iter: Option<u64>, wait: &Wait) -> String {
+    match (wait.until, iter) {
+        (None, Some(iter)) if wait.reason == WAIT_REVIEW => format!(
+            "for a person to decide the change of iteration {iter} (branch {})",
+            names::branch(iter)
+        ),
+        (None, Some(iter)) if wait.reason == WAIT_REVERT => format!(
+            "for a person to decide the change that undoes the merge of iteration {iter} \
+             (branch {})",
+            names::revert_branch(iter)
+        ),
+        (None, _) if wait.reason == WAIT_STOP => "for the stop signal to be taken off the place \
+                                                  the campaign is steered from ([forge] \
+                                                  control_issue); a person asked it to rest there"
+            .to_owned(),
+        (until, iter) => format!(
+            "{}{}{}",
+            until.map_or_else(|| "for ".to_owned(), |until| format!("until {until}: ")),
+            wait.reason,
+            iter.map_or_else(String::new, |iter| format!(" (iteration {iter})"))
+        ),
     }
 }
 
@@ -758,9 +786,9 @@ fn render_status(
             format!(
                 "{}{}{}",
                 beat.beat_at,
-                match (&beat.step, beat.step_started_at) {
-                    (Some(step), Some(since)) => format!("; in the step {step} since {since}"),
-                    _ => String::new(),
+                match beat.steps() {
+                    steps if steps.is_empty() => steps,
+                    steps => format!("; in the step {steps}"),
                 },
                 beat.last_progress_at
                     .map_or_else(String::new, |at| format!("; last record at {at}"))
@@ -793,64 +821,47 @@ fn render_status(
         ),
     );
     if let Some(wait) = &state.wait {
+        row("waiting", describe_wait(None, wait));
+    }
+    for (iter, wait) in &state.waits {
+        row("waiting", describe_wait(Some(*iter), wait));
+    }
+    if state.lanes > 1 {
         row(
-            "waiting",
-            match wait.until {
-                Some(until) => format!("until {until}: {}", wait.reason),
-                None if wait.reason == WAIT_REVIEW => {
-                    let iter = state.next_iter.saturating_sub(1);
-                    format!(
-                        "for a person to decide the change of iteration {iter} (branch {})",
-                        names::branch(iter)
-                    )
-                }
-                None if wait.reason == WAIT_REVERT => {
-                    let iter = state.next_iter.saturating_sub(1);
-                    format!(
-                        "for a person to decide the change that undoes the merge of iteration \
-                         {iter} (branch {})",
-                        names::revert_branch(iter)
-                    )
-                }
-                None if wait.reason == WAIT_STOP => {
-                    "for the stop signal to be taken off the place the campaign is steered \
-                     from ([forge] control_issue); a person asked it to rest there"
-                        .to_owned()
-                }
-                None => format!("for {}", wait.reason),
-            },
+            "lanes",
+            format!("{} of {} in use", state.lanes_in_use(), state.lanes),
         );
     }
-    match state.current() {
-        None => row(
+    if state.open.is_empty() {
+        row(
             "iteration",
             format!("none open; the next is {}", state.next_iter),
-        ),
-        Some(iteration) => {
+        );
+    }
+    for iteration in state.open.values() {
+        row(
+            "iteration",
+            format!("{}, started {}", iteration.iter, iteration.started_at),
+        );
+        for phase in Phase::ALL {
             row(
-                "iteration",
-                format!("{}, started {}", iteration.iter, iteration.started_at),
+                &format!("  {phase}"),
+                describe_phase(iteration.phase(phase)),
             );
-            for phase in Phase::ALL {
-                row(
-                    &format!("  {phase}"),
-                    describe_phase(iteration.phase(phase)),
-                );
-            }
-            let count = |wanted: fn(&StepState) -> bool| {
-                iteration.steps.values().filter(|step| wanted(step)).count()
-            };
-            if !iteration.steps.is_empty() {
-                row(
-                    "  steps",
-                    format!(
-                        "{} done, {} unconfirmed, {} failed",
-                        count(|step| matches!(step, StepState::Done { .. })),
-                        count(|step| matches!(step, StepState::Intent)),
-                        count(|step| matches!(step, StepState::Failed { .. })),
-                    ),
-                );
-            }
+        }
+        let count = |wanted: fn(&StepState) -> bool| {
+            iteration.steps.values().filter(|step| wanted(step)).count()
+        };
+        if !iteration.steps.is_empty() {
+            row(
+                "  steps",
+                format!(
+                    "{} done, {} unconfirmed, {} failed",
+                    count(|step| matches!(step, StepState::Done { .. })),
+                    count(|step| matches!(step, StepState::Intent)),
+                    count(|step| matches!(step, StepState::Failed { .. })),
+                ),
+            );
         }
     }
     for (item, failures) in &state.work.item_failures {

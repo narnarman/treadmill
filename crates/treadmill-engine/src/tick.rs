@@ -80,6 +80,11 @@ use crate::steering::Steering;
 /// that has other work to do looks at it again.
 const LOOK_AT_CHANGES: Duration = Duration::from_secs(2 * 60);
 
+/// How long a campaign with several lanes may go on without a moment in
+/// which no iteration is open, when it keeps a copy of its journal at the
+/// remote. The copy is only written in such a moment.
+const COPY_AT_LEAST_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// Largest mission text that goes into a prompt, in bytes.
 pub const MAX_MISSION_BYTES: usize = 16 * 1024;
 
@@ -520,7 +525,9 @@ impl<'f, 'a> Run<'f, 'a> {
             | Action::FinishIteration { iter, .. } => !self.floor.running.contains_key(iter),
             // What the last iterations of the tick lead to is written down
             // once they are all over.
-            Action::StartIteration { .. } => !self.enough() || self.state().open.is_empty(),
+            Action::StartIteration { .. } => {
+                self.state().open.is_empty() || !(self.enough() || self.copy_is_overdue())
+            }
             Action::Wait { .. } => !self.is_busy(),
             _ => true,
         }
@@ -540,6 +547,20 @@ impl<'f, 'a> Run<'f, 'a> {
                     )
             })
             .map(|iteration| iteration.iter)
+    }
+
+    /// Whether the lanes should come to an end together, so that the copy of
+    /// the journal can move on. An iteration that waits may do so for
+    /// hours, and nobody stands idle for it.
+    fn copy_is_overdue(&self) -> bool {
+        self.mirror.branch.is_some()
+            && !self.mirror.diverged
+            && self.state().waits.is_empty()
+            && self
+                .state()
+                .open_since
+                .and_then(|since| since.checked_add(COPY_AT_LEAST_EVERY))
+                .is_some_and(|due| self.now() >= due)
     }
 
     /// Whether the tick has done, or has begun, as many iterations as it

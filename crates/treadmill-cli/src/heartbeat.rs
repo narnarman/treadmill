@@ -54,7 +54,8 @@ pub(crate) struct Beat {
     pub(crate) ended_at: Option<Timestamp>,
     /// The number of the last record of the journal.
     pub(crate) seq: u64,
-    /// The open iteration.
+    /// The open iteration. With several open, the one with the lowest
+    /// number, and the others are in `beside`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) iter: Option<u64>,
     /// The phase that is running.
@@ -66,10 +67,51 @@ pub(crate) struct Beat {
     /// When that step began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) step_started_at: Option<Timestamp>,
+    /// The other open iterations, when the campaign has several lanes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) beside: Vec<Lane>,
     /// When this process last recorded something. Absent when it has
     /// recorded nothing yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_progress_at: Option<Timestamp>,
+}
+
+/// What goes on in one open iteration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Lane {
+    pub(crate) iter: u64,
+    /// The phase that is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) phase: Option<String>,
+    /// The step the engine is in the middle of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) step: Option<String>,
+    /// When that step began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) step_started_at: Option<Timestamp>,
+}
+
+impl Beat {
+    /// Every step the engine is in the middle of, with the time it began.
+    pub(crate) fn steps(&self) -> String {
+        let first = self
+            .step
+            .as_ref()
+            .zip(self.step_started_at)
+            .map(|(step, since)| match (self.iter, self.beside.is_empty()) {
+                (Some(iter), false) => format!("{step} of iteration {iter} since {since}"),
+                _ => format!("{step} since {since}"),
+            });
+        let others = self.beside.iter().filter_map(|lane| {
+            let (step, since) = lane.step.as_ref().zip(lane.step_started_at)?;
+            Some(format!("{step} of iteration {} since {since}", lane.iter))
+        });
+        first
+            .into_iter()
+            .chain(others)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Where the file of a state directory is.
@@ -88,11 +130,39 @@ pub(crate) fn read(state_dir: &Path) -> Option<Beat> {
 #[derive(Clone, Debug, Default)]
 struct Progress {
     seq: u64,
-    iter: Option<u64>,
-    phase: Option<String>,
-    step: Option<String>,
-    step_started_at: Option<Timestamp>,
+    /// The open iterations, lowest number first.
+    lanes: Vec<Lane>,
     last_progress_at: Option<Timestamp>,
+}
+
+impl Progress {
+    /// Takes the open iterations and their phases from `state`, and keeps
+    /// the steps that are known.
+    fn follow(&mut self, state: &CampaignState) {
+        let mut before = std::mem::take(&mut self.lanes);
+        self.lanes = state
+            .open
+            .values()
+            .map(|open| {
+                let known = before.iter_mut().find(|lane| lane.iter == open.iter);
+                let (step, step_started_at) = known.map_or((None, None), |lane| {
+                    (lane.step.take(), lane.step_started_at)
+                });
+                Lane {
+                    iter: open.iter,
+                    phase: open.running_phase().map(|phase| phase.as_str().to_owned()),
+                    step,
+                    step_started_at,
+                }
+            })
+            .collect();
+    }
+
+    fn set_step(&mut self, iter: u64, step: Option<(String, Timestamp)>) {
+        if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.iter == iter) {
+            (lane.step, lane.step_started_at) = step.unzip();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -123,36 +193,26 @@ impl Pulse {
             let mut progress = lock(&self.progress);
             progress.seq = seq;
             progress.last_progress_at = Some(at);
-            progress.iter = state.current().map(|current| current.iter);
-            progress.phase = state
-                .current()
-                .and_then(|current| current.running_phase())
-                .map(|phase| phase.as_str().to_owned());
+            progress.follow(state);
             match event {
-                Event::StepIntent { key, .. } => {
-                    progress.step = Some(key.clone());
-                    progress.step_started_at = Some(at);
+                Event::StepIntent { iter, key, .. } => {
+                    progress.set_step(*iter, Some((key.clone(), at)));
                 }
-                Event::StepDone { .. }
-                | Event::StepFailed { .. }
-                | Event::PhaseFinished { .. }
-                | Event::PhaseSuspended { .. }
-                | Event::IterationFinished { .. } => {
-                    progress.step = None;
-                    progress.step_started_at = None;
-                }
+                Event::StepDone { iter, .. }
+                | Event::StepFailed { iter, .. }
+                | Event::PhaseFinished { iter, .. }
+                | Event::PhaseSuspended { iter, .. } => progress.set_step(*iter, None),
                 // A step that the engine before this one announced is not
                 // announced again: taking over the phase begins it.
-                Event::PhaseResumed { .. } => {
-                    let announced = state.current().and_then(|current| {
+                Event::PhaseResumed { iter, .. } => {
+                    let announced = state.iteration(*iter).and_then(|current| {
                         current
                             .steps
                             .iter()
                             .find(|(_, step)| matches!(step, StepState::Intent))
                             .map(|(key, _)| key.clone())
                     });
-                    progress.step_started_at = announced.as_ref().map(|_| at);
-                    progress.step = announced;
+                    progress.set_step(*iter, announced.map(|key| (key, at)));
                 }
                 _ => {}
             }
@@ -184,11 +244,16 @@ impl Heartbeat {
         state: &CampaignState,
         activity: Option<Activity>,
     ) -> (Self, Pulse) {
-        let progress = Arc::new(Mutex::new(Progress {
+        let mut progress = Progress {
             seq,
-            iter: state.current().map(|current| current.iter),
             ..Progress::default()
-        }));
+        };
+        progress.follow(state);
+        // Nobody works on a phase before the engine has said so.
+        for lane in &mut progress.lanes {
+            lane.phase = None;
+        }
+        let progress = Arc::new(Mutex::new(progress));
         let (signal, signals) = mpsc::channel();
         let pulse = Pulse {
             progress: Arc::clone(&progress),
@@ -203,6 +268,8 @@ impl Heartbeat {
                     return;
                 };
                 let progress = lock(&progress).clone();
+                let mut lanes = progress.lanes.into_iter();
+                let first = lanes.next();
                 let beat = Beat {
                     format: FORMAT,
                     pid,
@@ -210,10 +277,11 @@ impl Heartbeat {
                     beat_at: now,
                     ended_at: ended.then_some(now),
                     seq: progress.seq,
-                    iter: progress.iter,
-                    phase: progress.phase,
-                    step: progress.step,
-                    step_started_at: progress.step_started_at,
+                    iter: first.as_ref().map(|lane| lane.iter),
+                    phase: first.as_ref().and_then(|lane| lane.phase.clone()),
+                    step_started_at: first.as_ref().and_then(|lane| lane.step_started_at),
+                    step: first.and_then(|lane| lane.step),
+                    beside: lanes.collect(),
                     last_progress_at: progress.last_progress_at,
                 };
                 if let Ok(mut bytes) = serde_json::to_vec_pretty(&beat) {
@@ -369,6 +437,51 @@ mod tests {
         assert_eq!(last.seq, 7);
         // Whoever still holds the other end can go on noting records.
         pulse.note(later(6), 6, &after, &done);
+    }
+
+    #[test]
+    fn every_open_iteration_has_its_own_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = CampaignState::new();
+        let created = Event::CampaignCreated {
+            name: "demo".to_owned(),
+            mission: "m".to_owned(),
+        };
+        state.apply(T0, &created).unwrap();
+        let (_heartbeat, pulse) = Heartbeat::start(dir.path(), T0, 1, &state, None);
+        let mut seq = 1;
+        let mut note = |event: Event| {
+            seq += 1;
+            state.apply(later(seq), &event).unwrap();
+            pulse.note(later(seq), seq, &state, &event);
+            seq
+        };
+        for iter in [1, 2] {
+            note(Event::IterationStarted { iter });
+            note(Event::PhaseStarted {
+                iter,
+                phase: treadmill_core::Phase::Plan,
+                attempt: 1,
+            });
+            note(Event::StepIntent {
+                iter,
+                key: "plan.tree".to_owned(),
+                detail: json!({}),
+            });
+        }
+        let last = note(Event::StepDone {
+            iter: 1,
+            key: "plan.tree".to_owned(),
+            result: json!({}),
+        });
+        let beat = wait_for(dir.path(), |beat| beat.seq == last);
+        assert_eq!((beat.iter, beat.step.as_deref()), (Some(1), None));
+        assert_eq!(beat.beside.len(), 1);
+        assert_eq!(beat.beside[0].iter, 2);
+        assert_eq!(
+            beat.steps(),
+            format!("plan.tree of iteration 2 since {}", later(7))
+        );
     }
 
     #[test]

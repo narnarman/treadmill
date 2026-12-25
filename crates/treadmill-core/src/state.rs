@@ -64,6 +64,10 @@ pub struct CampaignState {
     /// looked at: from then on only those that wait are in here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub undecided: BTreeMap<u64, Option<String>>,
+    /// Since when there has always been an open iteration. `None` while
+    /// none is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_since: Option<Timestamp>,
     /// How many iterations the campaign works on at a time, as far as the
     /// ledger says. The configuration is what decides.
     #[serde(default = "one_lane", skip_serializing_if = "is_one_lane")]
@@ -868,6 +872,7 @@ impl CampaignState {
                     });
                 }
                 self.open.insert(*iter, IterationState::new(*iter, at));
+                self.open_since.get_or_insert(at);
                 self.undecided
                     .retain(|ended, _| self.waits.contains_key(ended));
                 self.next_iter = self.next_iter.saturating_add(1);
@@ -1141,6 +1146,9 @@ impl CampaignState {
                 let planned = iteration.planned();
                 let blames_the_item = iteration.failure_blames_the_item();
                 self.open.remove(iter);
+                if self.open.is_empty() {
+                    self.open_since = None;
+                }
                 self.waits.remove(iter);
                 self.totals.iterations += 1;
                 let item = planned.as_ref().map(|(item, _)| item.clone());

@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use treadmill_core::{HaltReason, Timestamp, parse_duration};
+use treadmill_core::{HaltReason, Timestamp, WAIT_REVERT, parse_duration};
 
 use treadmill_proc::Cancel;
 
@@ -62,7 +62,10 @@ pub(crate) struct Waiting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Seen {
     pub(crate) standing: Standing,
+    /// What the campaign as a whole waits for: nothing goes on beside it.
     pub(crate) waiting: Option<Waiting>,
+    /// The iteration that has waited longest while others go on.
+    pub(crate) held_up: Option<(u64, Waiting)>,
     pub(crate) last_event_at: Option<Timestamp>,
     pub(crate) beat: Option<Beat>,
 }
@@ -109,7 +112,8 @@ pub(crate) fn roughly(length: Duration) -> String {
 ///   and will not go on by itself.
 /// - A paused campaign never is: a person paused it.
 /// - A campaign that waits is reported when it has waited longer than
-///   `max_wait` for the same thing.
+///   `max_wait` for the same thing. So is an iteration that waits while
+///   others go on.
 /// - An active campaign that waits for nothing, or whose wait is over, is
 ///   reported when nothing was recorded for longer than `no_progress`.
 ///   Whether an engine looks alive decides what the sentence says, and
@@ -154,6 +158,21 @@ pub(crate) fn found_in(seen: &Seen, limits: Limits, now: Timestamp) -> Vec<Findi
             // It waits, as it should.
             _ => return found,
         }
+    } else if let Some((iter, waiting)) = &seen.held_up {
+        let waited = between(waiting.since, now);
+        if waited > limits.max_wait {
+            found.push(Finding::new(
+                "waiting",
+                format!(
+                    "iteration {iter} has waited for {} since {} ({}), longer than {}, and holds \
+                     a lane",
+                    waiting.reason,
+                    waiting.since,
+                    roughly(waited),
+                    roughly(limits.max_wait)
+                ),
+            ));
+        }
     }
 
     let Some(idle_since) = idle_since else {
@@ -176,10 +195,9 @@ pub(crate) fn found_in(seen: &Seen, limits: Limits, now: Timestamp) -> Vec<Findi
                 beat.pid,
                 roughly(quiet),
                 roughly(limits.no_progress),
-                match (&beat.step, beat.step_started_at) {
-                    (Some(step), Some(since)) =>
-                        format!(": it is in the step {step} since {since}"),
-                    _ => String::new(),
+                match beat.steps() {
+                    steps if steps.is_empty() => steps,
+                    steps => format!(": it is in the step {steps}"),
                 }
             ),
         ),
@@ -209,8 +227,52 @@ fn time_at(value: &Value) -> Option<Timestamp> {
     Timestamp::parse_rfc3339(value.as_str()?).ok()
 }
 
-/// Reads the part of the snapshot the watchdog needs.
-fn standing_in(snapshot: &Value) -> Result<(Standing, Option<Waiting>, Option<Timestamp>), String> {
+fn waiting_in(wait: &Value) -> Result<Waiting, String> {
+    Ok(Waiting {
+        reason: wait["reason"].as_str().unwrap_or("something").to_owned(),
+        since: time_at(&wait["since"]).ok_or("its wait has no time it began at")?,
+        until: time_at(&wait["until"]),
+    })
+}
+
+/// What the campaign as a whole waits for, and the iteration that has
+/// waited longest while others go on.
+type Waits = (Option<Waiting>, Option<(u64, Waiting)>);
+
+/// The waits of a campaign: its own, or those of its iterations. When every
+/// lane in use waits and none is free, the campaign waits, and so it does
+/// when the change that undoes a merge lies with a person: nothing is
+/// planned or merged before that is decided.
+fn waits_in(state: &Value) -> Result<Waits, String> {
+    if !state["wait"].is_null() {
+        return Ok((Some(waiting_in(&state["wait"])?), None));
+    }
+    let mut waits = Vec::new();
+    for (iter, wait) in state["waits"].as_object().into_iter().flatten() {
+        let iter: u64 = iter
+            .parse()
+            .map_err(|_| format!("it has a wait for an iteration {iter:?}"))?;
+        waits.push((iter, waiting_in(wait)?));
+    }
+    let open = state["open"].as_object();
+    let one_goes_on = open
+        .into_iter()
+        .flat_map(|open| open.keys())
+        .any(|open| state["waits"].get(open).is_none());
+    let lanes = usize::try_from(state["lanes"].as_u64().unwrap_or(1)).unwrap_or(usize::MAX);
+    let all_wait = !one_goes_on && waits.len() >= lanes.max(1);
+    if all_wait || waits.iter().any(|(_, wait)| wait.reason == WAIT_REVERT) {
+        let nearest = waits
+            .into_iter()
+            .min_by_key(|(_, wait)| wait.until.unwrap_or(Timestamp::MAX));
+        return Ok((nearest.map(|(_, wait)| wait), None));
+    }
+    Ok((None, waits.into_iter().min_by_key(|(_, wait)| wait.since)))
+}
+
+/// Reads the part of the snapshot the watchdog needs. What it saw of the
+/// engine itself is not in there.
+fn standing_in(snapshot: &Value) -> Result<Seen, String> {
     if snapshot["format"].as_u64() != Some(u64::from(SNAPSHOT_FORMAT)) {
         return Err(format!(
             "it has format {}, this version reads format {SNAPSHOT_FORMAT}",
@@ -239,15 +301,14 @@ fn standing_in(snapshot: &Value) -> Result<(Standing, Option<Waiting>, Option<Ti
         },
         other => return Err(format!("it says the campaign is {other:?}")),
     };
-    let waiting = match &state["wait"] {
-        Value::Null => None,
-        wait => Some(Waiting {
-            reason: wait["reason"].as_str().unwrap_or("something").to_owned(),
-            since: time_at(&wait["since"]).ok_or("its wait has no time it began at")?,
-            until: time_at(&wait["until"]),
-        }),
-    };
-    Ok((standing, waiting, time_at(&state["last_event_at"])))
+    let (waiting, held_up) = waits_in(state)?;
+    Ok(Seen {
+        standing,
+        waiting,
+        held_up,
+        last_event_at: time_at(&state["last_event_at"]),
+        beat: None,
+    })
 }
 
 pub(crate) fn watchdog(
@@ -284,12 +345,9 @@ pub(crate) fn watchdog(
     let bytes = std::fs::read(&path).map_err(|error| damaged(error.to_string()))?;
     let snapshot: Value =
         serde_json::from_slice(&bytes).map_err(|error| damaged(error.to_string()))?;
-    let (standing, waiting, last_event_at) = standing_in(&snapshot).map_err(damaged)?;
     let seen = Seen {
-        standing,
-        waiting,
-        last_event_at,
         beat: heartbeat::read(layout.root()),
+        ..standing_in(&snapshot).map_err(damaged)?
     };
     let found = found_in(&seen, limits, now);
     let campaign = snapshot["state"]["campaign"]["name"]
@@ -411,6 +469,7 @@ mod tests {
         Seen {
             standing: Standing::Active,
             waiting: None,
+            held_up: None,
             last_event_at: Some(last_event),
             beat: None,
         }
@@ -428,6 +487,7 @@ mod tests {
             phase: Some("build".to_owned()),
             step: Some("build.agent.1".to_owned()),
             step_started_at: Some(at(1, 0)),
+            beside: Vec::new(),
             last_progress_at: Some(at(1, 0)),
         }
     }
@@ -549,18 +609,16 @@ mod tests {
                 "status": status, "wait": wait, "last_event_at": "1970-01-01T02:00:00Z",
             }})
         };
-        let (standing, waiting, last) =
-            standing_in(&snapshot(json!({"state": "active"}), Value::Null)).unwrap();
         assert_eq!(
-            (standing, waiting, last),
-            (Standing::Active, None, Some(at(2, 0)))
+            standing_in(&snapshot(json!({"state": "active"}), Value::Null)).unwrap(),
+            active(at(2, 0))
         );
 
         let waits =
             json!({"until": null, "reason": "human_review", "since": "1970-01-01T01:00:00Z"});
-        let (_, waiting, _) = standing_in(&snapshot(json!({"state": "active"}), waits)).unwrap();
+        let seen = standing_in(&snapshot(json!({"state": "active"}), waits)).unwrap();
         assert_eq!(
-            waiting,
+            seen.waiting,
             Some(Waiting {
                 reason: "human_review".to_owned(),
                 since: at(1, 0),
@@ -571,7 +629,9 @@ mod tests {
         let halted = |reason: Value| {
             let status =
                 json!({"state": "halted", "since": "1970-01-01T01:00:00Z", "reason": reason});
-            standing_in(&snapshot(status, Value::Null)).unwrap().0
+            standing_in(&snapshot(status, Value::Null))
+                .unwrap()
+                .standing
         };
         assert_eq!(
             halted(json!({"kind": "breaker", "consecutive_failures": 3})),
@@ -593,11 +653,56 @@ mod tests {
 
         let paused = json!({"state": "paused", "reason": "r", "since": "1970-01-01T01:00:00Z"});
         assert_eq!(
-            standing_in(&snapshot(paused, Value::Null)).unwrap().0,
+            standing_in(&snapshot(paused, Value::Null))
+                .unwrap()
+                .standing,
             Standing::Paused
         );
         assert!(standing_in(&json!({"format": 2})).is_err());
         assert!(standing_in(&snapshot(json!({"state": "odd"}), Value::Null)).is_err());
+    }
+
+    #[test]
+    fn an_iteration_that_waits_beside_others_is_no_wait_of_the_campaign() {
+        let seen = |lanes: u32, open: Value, waits: Value| {
+            standing_in(&json!({"format": 1, "state": {
+                "status": {"state": "active"}, "wait": null, "lanes": lanes, "open": open,
+                "waits": waits, "last_event_at": "1970-01-01T02:00:00Z",
+            }}))
+            .unwrap()
+        };
+        let wait = |reason: &str| json!({"until": null, "reason": reason, "since": "1970-01-01T01:00:00Z"});
+        let review = json!({"1": wait("human_review")});
+
+        // The only lane there is waits.
+        let alone = seen(1, json!({}), review.clone());
+        assert!(alone.waiting.is_some() && alone.held_up.is_none());
+
+        // The other lane has work, or could have.
+        for open in [json!({"2": {}}), json!({})] {
+            let beside = seen(2, open, review.clone());
+            assert_eq!(beside.waiting, None);
+            assert_eq!(beside.held_up.as_ref().map(|(iter, _)| *iter), Some(1));
+            // Nothing recorded for too long is reported all the same.
+            let found = findings(&beside, LIMITS, at(9, 0));
+            assert!(
+                found[0].starts_with("nothing was recorded for 7h"),
+                "{found:?}"
+            );
+            let found = findings(&beside, LIMITS, at(26, 0));
+            assert!(
+                found[0].starts_with("iteration 1 has waited for human_review since"),
+                "{found:?}"
+            );
+        }
+
+        // Every lane waits, and the campaign with them.
+        let both = json!({"1": wait("human_review"), "2": wait("rate_limit")});
+        assert!(seen(2, json!({"2": {}}), both).waiting.is_some());
+
+        // Nothing is planned or merged while an undoing waits.
+        let undoing = json!({"1": wait("revert_review")});
+        assert!(seen(3, json!({"2": {}}), undoing).waiting.is_some());
     }
 
     #[test]
