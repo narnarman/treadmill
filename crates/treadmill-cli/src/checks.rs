@@ -14,8 +14,8 @@ use std::time::Duration;
 use serde_json::json;
 use treadmill_core::{
     AGENT_PHASES, Config, Dimension, ExecutorConfig, ExperimentConfig, GateConfig, GateStatus,
-    Limits, Measured, MetricConfig, Phase, SandboxKind, Scope, Stage, Timestamp, UsageParser,
-    Verdict, judge_metric, parse_duration, show_number, strip_control_sequences,
+    Instructions, Limits, Measured, MetricConfig, Phase, SandboxKind, Scope, Stage, Timestamp,
+    UsageParser, Verdict, judge_metric, parse_duration, show_number, strip_control_sequences,
     summarize as put_together,
 };
 use treadmill_engine::experiments::{ExperimentReport, ExperimentRun, run_experiments};
@@ -184,7 +184,23 @@ fn describe_executor(executor: &ExecutorConfig) -> String {
         if let Some(window) = api.context_window {
             text.push_str(&format!(", context of {window} tokens"));
         }
-        if let Some(idle) = executor.idle_timeout {
+        if let Some(most) = api.max_answer_tokens {
+            text.push_str(&format!(", at most {most} tokens in one answer"));
+        }
+        if let Some(milli) = api.temperature_milli {
+            text.push_str(&format!(
+                ", temperature {}.{:03}",
+                milli / 1_000,
+                milli % 1_000
+            ));
+        }
+        if api.instructions != Instructions::Short {
+            text.push_str(&format!(", {} instructions", api.instructions.as_str()));
+        }
+        if !api.stream {
+            text.push_str(", answers in one piece");
+        }
+        if let Some(idle) = executor.idle_timeout.filter(|_| api.stream) {
             text.push_str(&format!(
                 ", gives up after {} of silence",
                 human_duration(idle)

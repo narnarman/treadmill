@@ -314,6 +314,7 @@ waited:
 - **걸린 시간의 분포**는 중앙값, 열에 아홉이 들어온 값, 가장 짧은 것과 긴 것이다. 모두 실제로 잰 값 가운데 하나다(보간하지 않는다). `timeouts`와 `budget`의 한도를 정할 때 이 값을 본다.
 - **대기**는 기간과 겹친 만큼만 더한다. 사유는 원장에 적힌 그대로다.
 - 엔진이 캠페인을 세운 횟수는 마지막 줄에 나온다. 사람이 세운 것은 세지 않는다.
+- 숫자는 보이는 자리에서 반올림한다. "nine in ten within"만 올린다. 토큰은 썼는데 비용이 잡히지 않은 모델(로컬 서버가 그렇다)은 `$0.00`이 아니라 `no cost reported`로 나온다.
 - `--json`은 `finished`, `open`, `outcomes{}`, `failures[[단계, 종류, 횟수]]`, `spent`, `estimated`, `spent_by_phase{}`, `iteration_took{count, shortest_ms, median_ms, p90_ms, longest_ms}`, `phase_took{}`, `waits[[사유, 횟수, ms]]`, `halts`를 낸다.
 
 ### pause, stop, resume

@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use treadmill_core::{CampaignState, Event, Timestamp};
+use treadmill_core::{CampaignState, Event, StepState, Timestamp};
 use treadmill_ledger::write_atomic;
 
 use crate::notify::Activity;
@@ -140,6 +140,19 @@ impl Pulse {
                 | Event::IterationFinished { .. } => {
                     progress.step = None;
                     progress.step_started_at = None;
+                }
+                // A step that the engine before this one announced is not
+                // announced again: taking over the phase begins it.
+                Event::PhaseResumed { .. } => {
+                    let announced = state.current().and_then(|current| {
+                        current
+                            .steps
+                            .iter()
+                            .find(|(_, step)| matches!(step, StepState::Intent))
+                            .map(|(key, _)| key.clone())
+                    });
+                    progress.step_started_at = announced.as_ref().map(|_| at);
+                    progress.step = announced;
                 }
                 _ => {}
             }
@@ -331,10 +344,29 @@ mod tests {
         assert_eq!((between.step, between.step_started_at), (None, None));
         assert_eq!(between.phase.as_deref(), Some("plan"));
 
+        // An engine that takes over goes on with the step that the one
+        // before it announced.
+        let intent = Event::StepIntent {
+            iter: 1,
+            key: "plan.agent.1".to_owned(),
+            detail: json!({}),
+        };
+        apply(later(6), &intent);
+        let resumed = Event::PhaseResumed {
+            iter: 1,
+            phase: treadmill_core::Phase::Plan,
+            attempt: 2,
+            cause: "crash".to_owned(),
+        };
+        pulse.note(later(7), 7, &apply(later(7), &resumed), &resumed);
+        let taken_over = wait_for(dir.path(), |beat| beat.seq == 7);
+        assert_eq!(taken_over.step.as_deref(), Some("plan.agent.1"));
+        assert_eq!(taken_over.step_started_at, Some(later(7)));
+
         drop(heartbeat);
         let last = read(dir.path()).unwrap();
         assert_eq!(last.ended_at, Some(last.beat_at));
-        assert_eq!(last.seq, 5);
+        assert_eq!(last.seq, 7);
         // Whoever still holds the other end can go on noting records.
         pulse.note(later(6), 6, &after, &done);
     }

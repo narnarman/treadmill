@@ -619,6 +619,7 @@ fn a_server_that_falls_silent_is_given_up_and_asked_again() {
 
 #[test]
 fn an_answer_in_one_piece_may_take_longer_than_a_silence() {
+    // (curl averages over some seconds, so it takes more than one.)
     // Nothing comes before the answer is whole, so the silence says
     // nothing about the server.
     let whole = json!({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
@@ -626,7 +627,7 @@ fn an_answer_in_one_piece_may_take_longer_than_a_silence() {
         "tool_calls": [{"id": "call_1", "type": "function",
             "function": {"name": "finish", "arguments": "{\"summary\": \"Done.\"}"}}]}}]});
     let server = Server::start(vec![Play::Late(
-        Duration::from_secs(4),
+        Duration::from_secs(9),
         http(
             "200 OK",
             &["Content-Type: application/json"],
