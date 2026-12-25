@@ -23,7 +23,7 @@ use treadmill_agent::{
     AgentError, AgentOutcome, AgentRequest, ApiExecutor, CommandExecutor, Executor as _,
 };
 use treadmill_core::{ExecutorConfig, PathChange, Timestamp};
-use treadmill_git::{ChangeKind, EntryKind, Error as GitError, Git, Merged, Oid};
+use treadmill_git::{ChangeKind, EntryKind, Error as GitError, Git, Ignored, Merged, Oid};
 use treadmill_ledger::write_atomic;
 use treadmill_proc::Cancel;
 
@@ -440,7 +440,17 @@ impl Workspace for GitWorkspace {
     }
 
     fn reset_to(&self, iter: u64, tree: &Oid) -> Result<(), PortError> {
-        Self::git(self.git.restore_snapshot(&self.tree_dir(iter), tree))
+        Self::git(
+            self.git
+                .restore_snapshot(&self.tree_dir(iter), tree, Ignored::Keep),
+        )
+    }
+
+    fn lay_out(&self, iter: u64, tree: &Oid) -> Result<(), PortError> {
+        Self::git(
+            self.git
+                .restore_snapshot(&self.tree_dir(iter), tree, Ignored::Remove),
+        )
     }
 
     fn head(&self, iter: u64) -> Result<Option<Oid>, PortError> {

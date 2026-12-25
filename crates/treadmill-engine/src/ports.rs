@@ -355,8 +355,10 @@ pub trait Workspace {
     /// Returns an error when the commit cannot be made.
     fn commit_tree(&self, iter: u64, tree: &Oid, message: &str) -> Result<Oid, PortError>;
 
-    /// Makes the working tree hold exactly its last commit, apart from
-    /// files the repository ignores, and returns that commit.
+    /// Makes the working tree hold exactly its last commit and returns
+    /// that commit. Nothing else is left in it, files the repository
+    /// ignores included: what is judged next is what a fresh checkout of
+    /// the commit would be.
     ///
     /// # Errors
     ///
@@ -372,6 +374,15 @@ pub trait Workspace {
     ///
     /// Returns an error when the tree cannot be put back.
     fn reset_to(&self, iter: u64, tree: &Oid) -> Result<(), PortError>;
+
+    /// As [`reset_to`](Self::reset_to), and files the repository ignores
+    /// are removed as well. This is how a commit is laid out that is
+    /// judged or measured and is not the branch's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tree cannot be laid out.
+    fn lay_out(&self, iter: u64, tree: &Oid) -> Result<(), PortError>;
 
     /// The head of the iteration's branch here, or `None` when there is no
     /// such branch.

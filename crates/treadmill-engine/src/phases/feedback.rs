@@ -1216,7 +1216,7 @@ impl Run<'_> {
 
         // A tree that was lost with its disk comes back from the branch.
         workspace.ensure_tree(iter, landed)?;
-        workspace.reset_to(iter, landed)?;
+        workspace.lay_out(iter, landed)?;
         let gates = self.loaded()?.config.gates.clone();
         let part = "feedback/verify";
         let report =

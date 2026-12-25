@@ -37,6 +37,16 @@ pub enum Merged {
     },
 }
 
+/// What becomes of the files that `.gitignore` excludes when a working tree
+/// is put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ignored {
+    /// They stay where they are, so a build cache survives.
+    Keep,
+    /// They are removed, as nothing of them is in any commit.
+    Remove,
+}
+
 impl Git {
     /// Writes `message` to a file of its own in the scratch directory.
     pub(crate) fn message_file(&self, message: &str) -> Result<MessageFile, Error> {
@@ -154,12 +164,14 @@ impl Git {
     }
 
     /// Makes the working tree hold exactly what its last commit holds:
-    /// changed files are put back, and files git does not track are removed.
-    /// Files that `.gitignore` excludes stay, so build caches survive.
+    /// changed files are put back, and every file git does not track is
+    /// removed, those that `.gitignore` excludes included. Afterwards the
+    /// directory is what a fresh checkout of the commit would be.
     ///
     /// This is how a tree is prepared for judging a commit: commands that
     /// ran earlier may have left files behind, and what is judged must be
-    /// what is merged.
+    /// what is merged. A file that git ignores is not part of the commit,
+    /// so a judgement must not lean on one.
     ///
     /// Safe to repeat.
     ///
@@ -176,24 +188,31 @@ impl Git {
             &["reset", "--quiet", "--hard", "HEAD"],
             Reach::Local,
         )?;
+        self.remove_untracked(worktree, Ignored::Remove)
+    }
+
+    /// Removes the files git does not track.
+    fn remove_untracked(&self, worktree: &Path, ignored: Ignored) -> Result<(), Error> {
         // Twice --force: a repository somebody made inside the tree goes too.
-        self.run_ok(
-            worktree,
-            &["clean", "--quiet", "--force", "--force", "-d"],
-            Reach::Local,
-        )?;
+        let mut args = vec!["clean", "--quiet", "--force", "--force", "-d"];
+        if ignored == Ignored::Remove {
+            args.push("-x");
+        }
+        self.run_ok(worktree, &args, Reach::Local)?;
         Ok(())
     }
 
     /// Makes the working tree hold exactly the content `tree`, an id that
     /// [`stage_all`](Self::stage_all) returned earlier: files changed since
-    /// are put back, files that the snapshot lacks are removed. Files that
-    /// `.gitignore` excludes stay. The branch and its commits are not
-    /// touched.
+    /// are put back, files that the snapshot lacks are removed. `ignored`
+    /// says what becomes of the files that `.gitignore` excludes. The branch
+    /// and its commits are not touched.
     ///
     /// This is how the work of an agent is set apart from what a gate did to
     /// the tree afterwards: the look at the tree is taken first, and the
-    /// tree is put back to it before and after the gates run.
+    /// tree is put back to it before and after the gates run. Between the
+    /// attempts of a build the ignored files stay, for the build cache among
+    /// them; a commit that is not the branch's is judged without them.
     ///
     /// Safe to repeat.
     ///
@@ -201,19 +220,19 @@ impl Git {
     ///
     /// Returns an error when the repository does not have the tree or git
     /// fails.
-    pub fn restore_snapshot(&self, worktree: &Path, tree: &Oid) -> Result<(), Error> {
+    pub fn restore_snapshot(
+        &self,
+        worktree: &Path,
+        tree: &Oid,
+        ignored: Ignored,
+    ) -> Result<(), Error> {
         // Like `reset --hard`, for a tree and without moving the branch.
         self.run_ok(
             worktree,
             &["read-tree", "--reset", "-u", tree.as_str()],
             Reach::Local,
         )?;
-        self.run_ok(
-            worktree,
-            &["clean", "--quiet", "--force", "--force", "-d"],
-            Reach::Local,
-        )?;
-        Ok(())
+        self.remove_untracked(worktree, ignored)
     }
 
     /// Whether a merge was started in the working tree and not finished.
