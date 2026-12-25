@@ -17,6 +17,7 @@
 | `config check` | 설정 파일 확인 | 설정 파일 |
 | `gate list`, `gate run` | 게이트 목록과 실행 | 설정 파일 |
 | `experiment run` | 실험을 돌려 지표 보기 | 설정 파일 |
+| `completions` | 셸의 자동 완성 스크립트 출력하기 | 없음 |
 
 `config`, `gate`, `experiment` 명령은 캠페인이 없어도 된다. 원장을 읽지도 쓰지도 않는다.
 
@@ -30,6 +31,30 @@ cargo build --release
 ```
 
 Rust 1.89 이상이 필요하다. Linux에서만 시험했다.
+
+### 다른 기계로 옮길 묶음 만들기
+
+`packaging/build.sh`는 시스템의 라이브러리가 필요 없는 정적 바이너리를 만들어, man 페이지, 자동 완성, systemd 유닛, 들어간 크레이트들의 라이선스와 함께 `dist/`에 묶는다. 옮긴 기계에는 git이 있어야 하고, `github` 포지나 로컬 모델을 쓰려면 curl도 있어야 한다.
+
+```
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+packaging/build.sh --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+packaging/smoke.sh <푼 묶음>/treadmill      # 가짜 에이전트로 한 바퀴. 모델도 네트워크도 쓰지 않는다
+```
+
+같은 커밋과 같은 툴체인이면 어느 디렉터리에서 만들어도 같은 파일이 나온다. 아직 내려받을 수 있는 릴리즈는 없다.
+
+묶음을 푼 디렉터리에서 손으로 설치하려면 이렇게 한다.
+
+```
+install -m 0755 treadmill /usr/bin/treadmill
+install -d /usr/share/man/man1 && install -m 0644 man/*.1.gz /usr/share/man/man1/
+install -D -m 0644 completions/treadmill.bash /usr/share/bash-completion/completions/treadmill
+install -D -m 0644 completions/_treadmill /usr/share/zsh/site-functions/_treadmill
+install -D -m 0644 completions/treadmill.fish /usr/share/fish/vendor_completions.d/treadmill.fish
+```
+
+자동 완성만 필요하면 `treadmill completions bash`(또는 `zsh`, `fish`)의 출력을 그 셸이 읽는 자리에 둔다.
 
 ## 캠페인 위치
 
@@ -1270,12 +1295,11 @@ loginctl enable-linger "$USER"     # 로그아웃해도 계속 돌게
 
 ### 서버에서 (시스템 서비스)
 
-전용 사용자 `treadmill`로 돌린다. 상태는 `/var/lib/treadmill/<이름>`이다(systemd의 `StateDirectory=`). RPM이 나오기 전이라 사용자와 디렉터리는 손으로 만든다.
+전용 사용자 `treadmill`로 돌린다. 상태는 `/var/lib/treadmill/<이름>`이다(systemd의 `StateDirectory=`). RPM이 나오기 전이라 파일은 손으로 복사하고, 사용자와 디렉터리는 systemd가 그 파일을 보고 만든다.
 
 ```
-useradd --system --home-dir /var/lib/treadmill --shell /sbin/nologin treadmill
-install -d -m 0750 -o treadmill -g treadmill /var/lib/treadmill
-install -d -m 0750 /etc/treadmill
+cp packaging/sysusers/treadmill.conf /etc/sysusers.d/ && systemd-sysusers treadmill.conf
+cp packaging/tmpfiles/treadmill.conf /etc/tmpfiles.d/ && systemd-tmpfiles --create treadmill.conf
 cp packaging/systemd/system/* /etc/systemd/system/
 systemctl daemon-reload
 

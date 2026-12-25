@@ -1117,6 +1117,66 @@ fn the_version_is_printed() {
     );
 }
 
+/// The names of the commands that `--help` lists.
+fn listed_commands(sandbox: &Sandbox) -> Vec<String> {
+    let help = sandbox.run_with(&[], &["--help"]);
+    assert_eq!(help.code, OK);
+    let names: Vec<String> = help
+        .stdout
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| *name != "help")
+        .map(str::to_owned)
+        .collect();
+    assert!(names.iter().any(|name| name == "tick"), "{names:?}");
+    names
+}
+
+#[test]
+fn completions_know_every_command_and_need_no_campaign() {
+    let sandbox = Sandbox::new();
+    let commands = listed_commands(&sandbox);
+    for shell in ["bash", "zsh", "fish"] {
+        let run = sandbox.run_with(&[], &["completions", shell]);
+        assert_eq!(run.code, OK, "{shell}: {}", run.stderr);
+        for command in &commands {
+            assert!(run.stdout.contains(command), "{shell}: {command}");
+        }
+        assert!(!run.stdout.contains("man-pages\\ "), "{shell}");
+    }
+    let unknown = sandbox.run_with(&[], &["completions", "tcsh"]);
+    assert_eq!(unknown.code, USAGE);
+    assert!(!sandbox.state().exists());
+}
+
+#[test]
+fn a_manual_page_is_written_for_every_listed_command() {
+    let sandbox = Sandbox::new();
+    let commands = listed_commands(&sandbox);
+    // It is for whoever makes a package, and not listed.
+    assert!(!commands.iter().any(|name| name == "man-pages"));
+
+    let pages = sandbox.dir.path().join("pages");
+    let args = ["man-pages", pages.to_str().unwrap()];
+    // Nothing is made up: a directory that is not there is an error.
+    let absent = sandbox.run_with(&[], &args);
+    assert_eq!(absent.code, FAILURE);
+    assert!(absent.stderr.contains("pages"), "{}", absent.stderr);
+
+    fs::create_dir(&pages).unwrap();
+    let run = sandbox.run_with(&[], &args);
+    assert_eq!(run.code, OK, "{}", run.stderr);
+    assert!(pages.join("treadmill.1").is_file());
+    for command in &commands {
+        let page = fs::read_to_string(pages.join(format!("treadmill-{command}.1"))).unwrap();
+        assert!(page.contains(".SH SYNOPSIS"), "{command}");
+    }
+    assert!(!pages.join("treadmill-man-pages.1").exists());
+}
+
 // ---------------------------------------------------------------------------
 // Configuration and gates. These commands need no campaign.
 // ---------------------------------------------------------------------------

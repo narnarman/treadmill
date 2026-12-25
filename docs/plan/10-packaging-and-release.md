@@ -50,7 +50,7 @@ RPM은 두 경로로 낸다. 릴리즈 페이지의 파일과 COPR 저장소(`dn
 
 상태는 `/var/lib/treadmill/<캠페인>/`에 둔다(systemd `StateDirectory=`).
 
-유닛 파일 열 개는 레포의 `packaging/systemd/system/`과 `packaging/systemd/user/`에 있다(M4 1부와 2부). RPM이 나오기 전에는 손으로 복사해 쓴다([CLI 안내](../guide/cli.md#타이머로-굴리기)). `treadmill` 사용자와 `/etc/treadmill/`을 만드는 것은 아직 RPM의 몫으로 남아 있다.
+유닛 파일 열 개는 레포의 `packaging/systemd/system/`과 `packaging/systemd/user/`에 있다(M4 1부와 2부). RPM이 나오기 전에는 손으로 복사해 쓴다([CLI 안내](../guide/cli.md#타이머로-굴리기)). `treadmill` 사용자와 `/etc/treadmill/`, `/var/lib/treadmill/`을 만드는 파일은 `packaging/sysusers/`와 `packaging/tmpfiles/`에 있다(M8 1부).
 
 ### systemd 유닛의 강화 옵션
 
@@ -71,7 +71,7 @@ LoadCredential=forge-token:/etc/treadmill/credentials/%i.token
 
 ## 3. 빌드
 
-- **재현 가능한 빌드.** `Cargo.lock`을 커밋하고 `--locked`로 빌드한다. 빌드 환경(도구 체인 버전)을 릴리즈 노트에 적는다.
+- **재현 가능한 빌드.** `Cargo.lock`을 커밋하고 `--locked`로 빌드한다. `packaging/build.sh`가 파일 시각을 커밋의 시각으로 맞추고 이 기계의 경로를 바이너리에서 지운다. 같은 커밋과 같은 도구 체인이면 묶음이 바이트까지 같다(M8 1부). 빌드 환경(도구 체인 버전)을 릴리즈 노트에 적는다.
 - **정적 링크.** 바이너리에 TLS 구현을 넣지 않는다. HTTP는 시스템의 curl이 보낸다([01](01-architecture.md) 9.1절). git과 curl은 런타임 의존으로 남는다(RPM의 `Requires: git, curl`). curl은 `github` 포지를 쓸 때만 필요하다.
 - **최소 Rust 버전.** `rust-version`으로 선언하고 CI에서 그 버전으로 빌드한다. 올릴 때는 부 버전 릴리즈에서 하고 변경 기록에 적는다. 현재 1.89다(에디션 2024와 표준 라이브러리의 파일 락).
 - **기능 플래그.** 기본 기능만으로 모든 문서의 기능이 동작한다. 선택 기능은 최소화한다.
@@ -130,7 +130,7 @@ LoadCredential=forge-token:/etc/treadmill/credentials/%i.token
 
 | 파일 | 내용 |
 |---|---|
-| `LICENSE` | [13](13-open-decisions.md)에서 결정 |
+| `LICENSE-MIT`, `LICENSE-APACHE` | `MIT OR Apache-2.0`([13](13-open-decisions.md) D1) |
 | `CONTRIBUTING.md` | 개발 환경, 커밋·PR 규칙, 테스트 요구, 클린룸 원칙 |
 | `CODE_OF_CONDUCT.md` | 행동 강령 |
 | `SECURITY.md` | 취약점 신고 |
