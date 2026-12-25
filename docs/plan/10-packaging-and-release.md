@@ -31,11 +31,13 @@ RPM은 두 경로로 낸다. 릴리즈 페이지의 파일과 COPR 저장소(`dn
 /usr/lib/systemd/system/treadmill@.service         # 시스템 서비스(캠페인별 인스턴스)
 /usr/lib/systemd/system/treadmill@.timer
 /usr/lib/systemd/system/treadmill-run@.service     # 상주하는 엔진(타이머 대신)
+/usr/lib/systemd/system/treadmill-run-all.service  # 캠페인 전부를 맡는 엔진 하나
 /usr/lib/systemd/system/treadmill-watchdog@.service
 /usr/lib/systemd/system/treadmill-watchdog@.timer
 /usr/lib/systemd/user/treadmill@.service           # 사용자 서비스(개인 PC용)
 /usr/lib/systemd/user/treadmill@.timer
 /usr/lib/systemd/user/treadmill-run@.service
+/usr/lib/systemd/user/treadmill-run-all.service
 /usr/lib/systemd/user/treadmill-watchdog@.service
 /usr/lib/systemd/user/treadmill-watchdog@.timer
 /usr/lib/sysusers.d/treadmill.conf                 # 전용 사용자
