@@ -74,7 +74,7 @@ runs/i000007/
   plan/plan.1.prompt.md                 계획 에이전트의 1번째 호출이 받은 프롬프트
   plan/plan.1.stdout, plan.1.stderr     그 호출의 출력
   build/build.1.prompt.md, ...          빌더의 호출. 다시 부르면 build.2, build.3
-  build/check.1/                        1번째 호출 뒤에 돈 게이트의 출력
+  build/check.1/                        1번째 호출 뒤에 돈 게이트의 출력. gates.json에 종료 코드까지 전체
   experiment/gates.json                 실험 단계의 게이트 결과 전체
   experiment/<게이트>.<시도>.stdout     게이트별 출력
   feedback/feedback.1.prompt.md, ...    보고 에이전트의 호출
@@ -969,7 +969,7 @@ now:  resting, because a person asked for it at the forge: the stop signal is on
 
 가짜 에이전트 다음 단계다. **이 시연은 운영자의 에이전트 계정과 한도를 쓴다.** 개발 과정에서는 실제 CLI를 돌리지 않았고, 프리셋의 옵션과 출력 형식은 공식 문서로만 확인했다([계획서 06](../plan/06-executors.md) 2.1절). 그래서 첫 실행은 작게, 지켜보면서 한다.
 
-1. **버려도 되는 레포를 고른다.** 엔진은 그 레포에 `treadmill/`로 시작하는 브랜치를 푸시한다. 샌드박스는 아직 없다(M6). 에이전트는 운영자의 권한으로 돌고 홈 디렉터리를 읽을 수 있다. 중요한 자격 증명이 있는 계정에서는 돌리지 않는다.
+1. **버려도 되는 레포를 고른다.** 엔진은 그 레포에 `treadmill/`로 시작하는 브랜치를 푸시한다. 샌드박스는 켜야 돈다("게이트와 실험 가두기"). 켜지 않으면 에이전트는 운영자의 권한으로 돌고 홈 디렉터리를 읽을 수 있으니, 중요한 자격 증명이 있는 계정에서는 돌리지 않는다.
 2. **레포의 base 브랜치에 설정과 임무를 넣는다.** 병합 모드는 적지 않는다. 기본값 `review`가 첫 실행에 맞다.
 
    ```toml
@@ -994,7 +994,7 @@ now:  resting, because a person asked for it at the forge: the stop signal is on
    timeout = "20m"
    ```
 
-   임무는 `.treadmill/MISSION.md`에 한 문장으로 적는다. 백로그(`.treadmill/backlog/`)는 비워 둬도 된다. 계획 에이전트가 첫 항목을 만든다.
+   임무는 `.treadmill/MISSION.md`에 한 문장으로 적는다. base에 이 파일이 있으면 `init --mission`에 준 문장 대신 이것을 쓴다. 백로그(`.treadmill/backlog/`)는 비워 둬도 된다. 계획 에이전트가 첫 항목을 만든다.
 3. **확인한다.** `treadmill config check`가 실행기의 최종 명령줄을 보여 준다. 그 명령이 셸에서 손으로도 도는지 본다. 그다음 `treadmill doctor`.
 4. **한 바퀴만 돌린다.** `treadmill tick --max-iterations 1`. 다른 터미널에서 `treadmill status`로 어느 단계인지 본다. 이상하면 `treadmill stop`.
 5. **결과를 본다.** `runs/i000001/` 아래의 프롬프트와 출력, `report.md`, 넘어온 변경. 그리고 `treadmill status --json`의 `state.budget.total`에서 걸린 시간, 토큰, 비용, 호출 수를 읽는다.
@@ -1015,18 +1015,22 @@ model = "서버가 아는 모델 이름"
 context_window = 32768                   # 서버에 올린 크기와 같게
 timeout = "60m"
 run_allow = ["cargo"]                    # 모델이 띄워도 되는 프로그램. 없으면 파일만 읽고 쓴다
+
+[sandbox]
+kind = "bwrap"                           # 모델이 쓴 코드를 돌리므로 가둔다. 아래 "게이트와 실험 가두기"
+read_only = ["~/.cargo", "~/.rustup"]
 ```
 
 순서는 이렇다.
 
-1. **서버를 띄우고 도구 호출이 되는지 본다.** 도구 호출을 하도록 학습된 모델이어야 한다. llama.cpp는 `--jinja`를 줘야 도구 호출을 한다. vLLM은 `--enable-auto-tool-choice`와 모델에 맞는 `--tool-call-parser`가 있어야 한다. 컨텍스트 크기는 서버를 띄울 때 정한다. Ollama는 기계의 메모리를 보고 고르고(VRAM 24GiB 아래에서는 4k) `OLLAMA_CONTEXT_LENGTH`로 바꾼다. 지금 값은 `ollama ps`의 CONTEXT 열에 있다. 프리셋이 무엇을 주고 무엇을 당부하는지는 `crates/treadmill-core/presets/`의 파일에 주석으로 있다.
+1. **서버를 띄우고 도구 호출이 되는지 본다.** 엔진은 시스템의 `curl`로 묻는다. 없으면 `doctor`가 말한다. 도구 호출을 하도록 학습된 모델이어야 한다. llama.cpp는 `--jinja`를 줘야 도구 호출을 한다. vLLM은 `--enable-auto-tool-choice`와 모델에 맞는 `--tool-call-parser`가 있어야 한다. 컨텍스트 크기는 서버를 띄울 때 정한다. Ollama는 기계의 메모리를 보고 고르고(VRAM 24GiB 아래에서는 4k) `OLLAMA_CONTEXT_LENGTH`로 바꾼다. 지금 값은 `ollama ps`의 CONTEXT 열에 있다. 프리셋이 무엇을 주고 무엇을 당부하는지는 `crates/treadmill-core/presets/`의 파일에 주석으로 있다.
 2. **`context_window`를 그 크기로 적는다.** 엔진은 서버가 센 토큰이 이 값의 70%에 닿으면 오래된 도구 출력을 대화에서 뺀다. Ollama는 넘치는 대화를 오류 없이 잘라 내서, 엔진은 이 값으로만 그것을 안다. 적지 않으면 `doctor`가 경고한다.
 3. **`treadmill config check`와 `treadmill doctor`.** `doctor`는 서버에 모델 목록을 한 번 묻는다. 서버가 없거나 목록에 그 모델이 없으면 실패로 말한다.
 4. **`treadmill tick --max-iterations 1`.** 도는 중에는 `runs/i000001/build/build.1.stderr`에 질문마다 한 줄씩 적힌다. 끝나면 `build.1.stdout`에 대화 전체가 메시지 하나에 JSON 한 줄로 남는다.
 
 알아 둘 것이 있다.
 
-- **모델이 띄운 프로그램은 운영자의 권한으로 돈다.** `run_allow`는 샌드박스가 아니다(M6). 셸은 없다. `cargo test`는 되고 `cargo test | tail`은 안 된다. 허용한 프로그램이 할 수 있는 일은 모델도 시킬 수 있으니 `sh`, `python`, `git`처럼 무엇이든 되는 것은 넣지 않는다. `[sandbox]`를 켜면 이 프로그램들도 가둔 채 돈다.
+- **모델이 띄운 프로그램은 운영자의 권한으로 돈다.** `run_allow`는 샌드박스가 아니다. `cargo`만 허용해도 빌드 스크립트로 무엇이든 할 수 있으니 `[sandbox]`와 함께 쓴다. 셸은 없다. `cargo test`는 되고 `cargo test | tail`은 안 된다. 허용한 프로그램이 할 수 있는 일은 모델도 시킬 수 있으니 `sh`, `python`, `git`처럼 무엇이든 되는 것은 넣지 않는다. `[sandbox]`를 켜면 이 프로그램들도 가둔 채 돈다.
 - **모델이 띄운 프로그램의 환경은 게이트의 것과 따로 정한다.** 기본으로 `PATH`와 `HOME` 같은 기본 변수만 보고 5분 뒤에 멈춘다. 게이트에 `[sandbox] env_allow`로 준 변수(`CARGO_HOME` 같은 것)와 긴 `timeout`은 따라오지 않는다. 게이트는 통과하는데 모델은 빌드를 못 하면, 실행기 표에 `env_allow`와 `run_timeout`을 적는다.
 - **작은 모델은 한 바퀴를 못 끝낼 수 있다.** 호출은 `max_turns`(기본 60), `max_tokens`, `timeout` 가운데 먼저 닿는 것에서 끝나고, 제자리를 돌면 한 번 말해 준 뒤 끝낸다. 대화가 컨텍스트를 채워 가면 엔진이 오래된 도구 출력부터 빼고(길이만 적은 표시가 남는다), 더 뺄 것이 없을 때 그 호출이 실패로 끝난다. 모델이 순서를 잃고 헤매면 `instructions = "detailed"`를 써 본다. 기획은 큰 모델에, 빌드는 로컬 모델에 맡기는 식으로 단계마다 실행기를 달리할 수 있다(`[phase.plan] executor = …`).
 - **생각하는 모델.** `max_answer_tokens`에는 보이지 않는 생각도 든다. 작게 잡으면 생각만 하다 잘린다. `build.1.stderr`에 `cut off at the limit on one answer`가 보이면 늘리거나 서버에서 생각의 분량을 줄인다. 잘린 답은 모델에게 잘렸다고 알려 주고 다시 묻는다.

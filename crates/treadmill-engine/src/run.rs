@@ -699,6 +699,11 @@ impl Run<'_> {
                 "the gates were stopped because the engine was asked to stop".to_owned(),
             ));
         }
+        // The whole report is kept next to the output of the gates.
+        if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
+            let path = format!("{}/gates.json", names::run_dir(iter, part));
+            let _ = self.world.host.write_record(&path, &bytes);
+        }
         Ok(report)
     }
 

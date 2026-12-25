@@ -485,6 +485,7 @@ impl Run<'_> {
             };
             if within_budget {
                 let mut values = self.values(iter, 1)?;
+                values.build = self.build_story();
                 values.plan = accepted.text.trim().to_owned();
                 values.experiment = self
                     .done("experiment.gates")
@@ -1288,10 +1289,6 @@ impl Run<'_> {
         // What the gates left lying around goes with the tree; until then
         // the tree is the branch again.
         workspace.restore(iter)?;
-        if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
-            let path = format!("{}/gates.json", names::run_dir(iter, part));
-            let _ = self.world.host.write_record(&path, &bytes);
-        }
 
         let passed = report.verdict.passed();
         let (failed, not_run): (Vec<String>, Vec<String>) = match &report.verdict {

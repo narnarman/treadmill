@@ -454,11 +454,6 @@ impl Run<'_> {
             criteria.push(json!({"text": clip(&criterion.text, 300), "check": check, "met": met}));
         }
 
-        // The whole report is kept next to the output of the gates.
-        if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
-            let path = format!("{}/gates.json", names::run_dir(iter, at.part));
-            let _ = self.world.host.write_record(&path, &bytes);
-        }
         let (failed, not_run): (Vec<String>, Vec<String>) = match &report.verdict {
             treadmill_core::Verdict::Pass { .. } => (Vec::new(), Vec::new()),
             treadmill_core::Verdict::Fail { failed, not_run } => (failed.clone(), not_run.clone()),

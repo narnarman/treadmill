@@ -1992,6 +1992,16 @@ fn build_output_that_nothing_ignores_is_kept_out_once_the_builder_is_told() {
     for output in ["out/program", "out/notes"] {
         assert!(bench.on_base(output).is_none(), "{output}");
     }
+    // The agent that looks back was not there, and is told how it went.
+    let look_back = bench.run_file(1, "feedback/feedback.1.prompt.md");
+    assert!(
+        look_back.contains("- Call 1: sent back.\n\nThe gates were not run, because the change")
+            && look_back.contains("- Call 2: passed the build gates."),
+        "{look_back}"
+    );
+    // What the gates said is kept in whole, for each call they ran after.
+    let kept: Value = serde_json::from_str(&bench.run_file(1, "build/check.2/gates.json")).unwrap();
+    assert_eq!(kept["results"][0]["name"], "build", "{kept}");
     // That it took two is told to whoever asks, and that is all.
     let history = bench.ok(&["history", "--iter", "1"]).stdout;
     assert!(!history.contains("cut off"), "{history}");

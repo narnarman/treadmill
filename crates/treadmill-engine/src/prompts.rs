@@ -22,7 +22,7 @@ const BUILD: &str = include_str!("../prompts/build.md");
 const FEEDBACK: &str = include_str!("../prompts/feedback.md");
 
 /// The values a template may use, in the order of [`Values`].
-pub const PLACEHOLDERS: [&str; 19] = [
+pub const PLACEHOLDERS: [&str; 20] = [
     "mission",
     "campaign",
     "iteration",
@@ -40,6 +40,7 @@ pub const PLACEHOLDERS: [&str; 19] = [
     "learnings_file",
     "metrics",
     "plan",
+    "build",
     "experiment",
     "problems",
 ];
@@ -84,6 +85,9 @@ pub struct Values {
     pub metrics: String,
     /// The plan, once there is one.
     pub plan: String,
+    /// What it took to build it: the calls of the builder and what was
+    /// wrong after each.
+    pub build: String,
     /// How the experiment came out.
     pub experiment: String,
     /// What was wrong with the previous attempt, as a section of its own.
@@ -92,7 +96,7 @@ pub struct Values {
 
 impl Values {
     fn map(&self) -> BTreeMap<&'static str, &str> {
-        let values: [&str; 19] = [
+        let values: [&str; 20] = [
             &self.mission,
             &self.campaign,
             &self.iteration,
@@ -110,6 +114,7 @@ impl Values {
             &self.learnings_file,
             &self.metrics,
             &self.plan,
+            &self.build,
             &self.experiment,
             &self.problems,
         ];
@@ -264,6 +269,7 @@ mod tests {
             learnings_file: ".treadmill/LEARNINGS.md".to_owned(),
             metrics: String::new(),
             plan: "{\"item\": \"0001\"}".to_owned(),
+            build: "- Call 1: passed the build gates.".to_owned(),
             experiment: "All gates passed.".to_owned(),
             problems: String::new(),
         }

@@ -289,14 +289,15 @@ step(key, detail, 행동):
 
 초안은 브랜치 이름에 작업 항목의 슬러그를 붙였다. 뺐다. 이름이 계획 내용에 따라 달라지면 "이 이터레이션의 브랜치"를 번호만으로 찾을 수 없다.
 
-M2의 스텝 키는 다음과 같다. `<n>`은 시도 번호, `<r>`은 병합 회차다.
+주요 스텝 키는 다음과 같다. `<n>`은 시도 번호, `<r>`은 병합 회차다.
 
 | 단계 | 스텝 |
 |---|---|
 | PLAN | `plan.tree`(base에서 새 워크트리와 브랜치), `plan.agent.<n>`, `plan.accept`(받아들인 계획 파일 전문을 원장에 보관) |
 | BUILD | `build.start`, `build.agent.<n>`(호출 뒤의 트리 스냅숏 포함), `build.check.<n>`(그 스냅숏에 build 게이트), `build.commit`(통과한 스냅숏을 커밋), `build.scan`, `build.push`, `build.change` |
 | EXPERIMENT | `experiment.gates`(커밋 하나에 전 게이트와 수용 기준), `experiment.comment` |
-| FEEDBACK (통과 뒤) | `feedback.tidy`, `feedback.agent`, `feedback.report`, `feedback.commit`, `feedback.scan`, `feedback.push`, 회차마다 `feedback.gates.<r>`, `feedback.policy.<r>`, `feedback.ready`, `feedback.merge.<r>`, `feedback.sync.<r>`, 끝으로 `feedback.comment`, `feedback.cleanup` |
+| FEEDBACK (통과 뒤) | `feedback.tidy`, `feedback.agent`, `feedback.report`, `feedback.commit`, `feedback.scan`, `feedback.push`, 회차마다 `feedback.gates.<r>`, `feedback.policy.<r>`, `feedback.ready`, `feedback.checks.<r>`(포지의 체크), `feedback.merge.<r>`, `feedback.sync.<r>`, 병합한 커밋에 `feedback.verify`, 끝으로 `feedback.comment`, `feedback.cleanup`. 병합 뒤의 스텝이 끝내 실패했으면 `feedback.gave_up` |
+| FEEDBACK (되돌리기) | `feedback.revert.push`, `feedback.revert.change`, `feedback.revert.checks.start`, `feedback.revert.checks`, `feedback.revert.merge` |
 | FEEDBACK (실패 뒤) | `feedback.close`, `feedback.keep`, `feedback.cleanup` |
 
 ### 7.4 충돌 창 점검
@@ -320,7 +321,7 @@ M2의 충돌 주입은 이 표보다 촘촘하다. 표의 줄마다 지점을 �
 - fork와 exec 사이의 짧은 순간에는 자식이 사본을 쥔다. 그래서 여러 스레드가 프로세스를 띄우는 중인 프로세스에서는 락을 놓은 직후에도 한순간 더 잡혀 있을 수 있다. 엔진은 락을 프로세스가 사는 동안 쥐고 종료로 놓으므로 영향이 없다. 테스트에서 "엔진이 도는 중"을 흉내 낼 때는 같은 이유로 락을 별도 프로세스가 쥐게 한다.
 - 읽기 전용 명령(`status`, `ledger verify`)은 락을 쥐지 않고 읽는다. 추가 전용 파일이므로 읽는 쪽은 마지막 줄이 쓰이는 중일 수 있다는 것만 감안한다. 그 모습은 찢긴 꼬리와 같고, 읽기 전용 명령은 꼬리를 보고만 하고 자르지 않는다.
 - `pause`와 `stop`은 원장에 써야 하는 명령인데, 엔진이 일하는 동안에는 락을 잡지 못한다. 그때는 `control/request.json`에 요청을 남긴다. 일하는 엔진은 스텝마다 그 파일을 보고, 요청을 발견하면 원장에 일시정지를 기록하고 파일을 지운다. 아무도 읽지 못한 요청은 다음 틱이 가장 먼저 읽는다. 읽을 수 없는 요청 파일은 "일시정지 요청"으로 친다. 누군가 엔진을 세우려 했다는 뜻이고, 서는 쪽이 가장 싼 실수다.
-- `status`는 엔진이 도는지 알려 주려고 락을 한순간 잡았다 놓는다. 그 순간에 시작한 틱은 락을 못 잡고 다음 틱으로 넘어간다. M4에서 생존 신호 파일이 이 탐침을 대신한다.
+- `status`는 엔진이 도는지 알려 주려고 공유 락을 한순간 잡아 본다. 파일을 만들거나 고치지 않는다. 그 순간에 시작한 틱은 락을 못 잡고 다음 틱으로 넘어간다.
 
 ## 9. 원장 미러 (M3 5부에서 구현)
 

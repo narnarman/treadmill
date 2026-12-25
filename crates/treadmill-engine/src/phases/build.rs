@@ -318,6 +318,31 @@ impl Run<'_> {
         self.cut_short(last)
     }
 
+    /// What it took to build the change, for the agent that looks back on
+    /// it and was not there: one entry for each call of the builder.
+    pub(crate) fn build_story(&self) -> String {
+        let mut story = String::new();
+        for attempt in 1u32.. {
+            let Some(check) = self.done(&format!("build.check.{attempt}")) else {
+                break;
+            };
+            let ended = self
+                .cut_short(attempt)
+                .map(|status| format!(" (the call ended as {status})"))
+                .unwrap_or_default();
+            let what = if check["verdict"].as_str() == Some("pass") {
+                "passed the build gates.".to_owned()
+            } else {
+                format!(
+                    "sent back.\n\n{}\n",
+                    clip(check["summary"].as_str().unwrap_or_default().trim(), 1500)
+                )
+            };
+            story.push_str(&format!("- Call {attempt}{ended}: {what}\n"));
+        }
+        story.trim_end().to_owned()
+    }
+
     /// Judges what one call of the builder left. The action of a check
     /// step.
     fn check_build(
