@@ -71,13 +71,18 @@ pub(crate) fn resolve_state_dir(
             "which campaign? Give --campaign <NAME> or --state-dir <DIR>".to_owned(),
         ));
     };
+    Ok(state_home(env)?.join(name))
+}
 
+/// The directory that has the state directory of every campaign that is
+/// found by its name.
+pub(crate) fn state_home(env: &Env) -> Result<PathBuf, CliError> {
     if let Some(listed) = &env.state_directory {
         let first = std::env::split_paths(listed)
             .next()
             .filter(|path| path.is_absolute());
         if let Some(first) = first {
-            return Ok(first.join(name));
+            return Ok(first);
         }
     }
     // The XDG specification says a relative path here must be ignored.
@@ -87,7 +92,7 @@ pub(crate) fn resolve_state_dir(
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
     {
-        return Ok(base.join("treadmill").join(name));
+        return Ok(base.join("treadmill"));
     }
     if let Some(home) = env
         .home
@@ -95,11 +100,7 @@ pub(crate) fn resolve_state_dir(
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
     {
-        return Ok(home
-            .join(".local")
-            .join("state")
-            .join("treadmill")
-            .join(name));
+        return Ok(home.join(".local").join("state").join("treadmill"));
     }
     Err(CliError::Usage(
         "cannot work out the state directory: HOME is not set. Give --state-dir <DIR>".to_owned(),

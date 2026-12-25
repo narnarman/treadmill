@@ -635,6 +635,8 @@ pub(crate) struct Ended {
     /// What a scheduler should hear of although the tick did its part: a
     /// step that waits to be tried again, or a campaign that is halted.
     pub(crate) failed: Option<CliError>,
+    /// Whether the time limit ended the tick, so that there is more to do.
+    pub(crate) cut_short: bool,
     /// The campaign in a sentence.
     pub(crate) summary: String,
 }
@@ -690,6 +692,7 @@ pub(crate) fn tick_under(
                 iterations: 0,
                 wake_at: None,
                 failed: None,
+                cut_short: false,
                 summary: "another treadmill process is at work on the campaign".to_owned(),
             });
         }
@@ -769,6 +772,7 @@ pub(crate) fn tick_under(
             .nearest_wait()
             .and_then(|(_, wait)| wait.until),
         failed,
+        cut_short: matches!(report.end, TickEnd::TimeLimit),
         summary: describe_end(&report.end, campaign.state()),
     })
 }

@@ -65,6 +65,8 @@ pub(crate) struct Common<'a> {
     pub(crate) ledger: &'a mut dyn Ledger,
     /// How many records this tick made.
     pub(crate) records: u64,
+    /// How many steps this tick took to an end, a good one or not.
+    pub(crate) steps: u64,
     pub(crate) trouble: Option<String>,
     /// What did not work and does not hold the campaign up.
     pub(crate) warnings: Vec<String>,
@@ -118,6 +120,7 @@ impl<'a> Floor<'a> {
             common: Mutex::new(Common {
                 ledger,
                 records: 0,
+                steps: 0,
                 trouble: None,
                 warnings: Vec::new(),
                 secrets: Vec::new(),

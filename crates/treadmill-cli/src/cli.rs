@@ -78,6 +78,7 @@ pub(crate) enum Command {
     /// on SIGTERM, SIGINT or SIGHUP, after ending the step that is
     /// running; the next start takes that step up again. It ends by itself
     /// only when the ledger is damaged or the campaign is not attached.
+    /// It keeps one campaign going, or several: name them, or give --all.
     /// Under systemd (Type=notify) it reports when it is ready, what it is
     /// doing, and that it is well.
     Run(RunArgs),
@@ -209,11 +210,36 @@ pub(crate) struct TickArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
+    /// The campaigns to keep going, when one process is to keep several:
+    /// their names, instead of --campaign. Each runs as if it had a
+    /// process of its own, and one that cannot go on does not end the
+    /// others.
+    #[arg(value_name = "CAMPAIGN", conflicts_with = "all")]
+    pub(crate) campaigns: Vec<String>,
+    /// Keep every campaign going that has a state directory where
+    /// campaigns are kept when the engine starts.
+    #[arg(long)]
+    pub(crate) all: bool,
+    /// With several campaigns: how many of them may be at work at the same
+    /// time. The others wait for their turn, in the order they asked for
+    /// it. Default: all of them.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) at_once: Option<u32>,
+    /// With --at-once: how long a campaign is at work before it lets the
+    /// next one have its turn. It finishes the step it is at first.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value = "30m",
+        requires = "at_once"
+    )]
+    pub(crate) turn: String,
     /// How long to rest between two ticks. The rest is shorter when the
     /// campaign waits for a time that comes sooner.
     #[arg(long, value_name = "DURATION", default_value = "1m")]
     pub(crate) poll: String,
-    /// End after this many iterations in all. Default: no limit.
+    /// End after this many iterations in all; with several campaigns, of
+    /// each. Default: no limit.
     #[arg(long, value_name = "N")]
     pub(crate) max_iterations: Option<u64>,
     /// Stop telling the service manager that the engine is well once

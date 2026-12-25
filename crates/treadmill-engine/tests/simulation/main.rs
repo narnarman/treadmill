@@ -2534,6 +2534,17 @@ fn ticks_with_a_time_limit_get_through_an_iteration_in_pieces() {
     }
 }
 
+#[test]
+fn a_tick_comes_further_however_short_its_time_is() {
+    // Getting ready takes longer than a tick may: each still takes a step.
+    let mut run = Run::new(&plain_config(), |_| Act::Good);
+    run.options.time_limit = Some(Duration::ZERO);
+    assert_eq!(run.drive(2), End::Finished);
+    assert_eq!(run.outcomes(), [IterationOutcome::Merged; 2]);
+    assert!(run.time_limits > 0);
+    assert_eq!(run.ledger.checker().highest_attempt, 1);
+}
+
 // ---------------------------------------------------------------------------
 // Which work is taken up
 // ---------------------------------------------------------------------------

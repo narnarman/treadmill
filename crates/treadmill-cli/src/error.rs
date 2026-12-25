@@ -103,6 +103,10 @@ pub(crate) enum CliError {
     /// `watchdog` found something a person should hear about.
     #[error("{}", .0.join("\n"))]
     Alarm(Vec<String>),
+    /// None of the campaigns `run` was to keep going is left, and these
+    /// could not be. Why was said when each of them ended.
+    #[error("could not keep {} going", .names.join(", "))]
+    GaveUp { names: Vec<String>, code: u8 },
     /// A file system operation outside the ledger failed.
     #[error("{context}: {source}")]
     Io {
@@ -151,6 +155,7 @@ impl CliError {
             | Self::ChecksFailed(_) => exit::FAILURE,
             Self::Halted(_) => exit::HALTED,
             Self::Alarm(_) => exit::ALARM,
+            Self::GaveUp { code, .. } => *code,
             Self::Ledger(error) => match error {
                 LedgerError::Corrupt { .. }
                 | LedgerError::UnsupportedVersion { .. }
