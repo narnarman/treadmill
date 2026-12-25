@@ -5,6 +5,7 @@
 //! engine records the action's start event, does the work, records the end,
 //! and asks again.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -304,6 +305,22 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
 /// With one lane this is [`decide()`]: its only or first action.
 #[must_use]
 pub fn decide_all(state: &CampaignState, now: Timestamp, policy: &Policy) -> Vec<Action> {
+    decide_each(state, now, policy, &BTreeMap::new())
+}
+
+/// [`decide_all`] for iterations that do not all work by the same
+/// configuration. `own` holds the policy of an open iteration by its
+/// number. It decides what is that iteration's alone: its own budget, the
+/// budgets of its phases, and how often a phase may be attempted.
+/// Everything else, and an iteration that is not in there, goes by
+/// `policy`.
+#[must_use]
+pub fn decide_each(
+    state: &CampaignState,
+    now: Timestamp,
+    policy: &Policy,
+    own: &BTreeMap<u64, Policy>,
+) -> Vec<Action> {
     if let Some(action) = rest(state, now) {
         return vec![action];
     }
@@ -344,7 +361,11 @@ pub fn decide_all(state: &CampaignState, now: Timestamp, policy: &Policy) -> Vec
         if state.waits.contains_key(&iteration.iter) {
             continue;
         }
-        let action = for_iteration(iteration, policy, || wait_for_daily_budget(wide));
+        let action = for_iteration(
+            iteration,
+            own.get(&iteration.iter).unwrap_or(policy),
+            || wait_for_daily_budget(wide),
+        );
         if !base_is_sound && action.builds_on_the_base() {
             continue;
         }
@@ -1573,6 +1594,42 @@ mod tests {
 
     fn lanes(lanes: u32) -> Policy {
         Policy { lanes, ..policy() }
+    }
+
+    #[test]
+    fn an_iteration_goes_by_its_own_limits_and_the_campaign_by_its_own() {
+        let mut state = created();
+        for iter in [1, 2] {
+            record(&mut state, Event::IterationStarted { iter });
+            let phase = Phase::Plan;
+            record(
+                &mut state,
+                Event::PhaseStarted {
+                    iter,
+                    phase,
+                    attempt: 1,
+                },
+            );
+        }
+        let strict = Policy {
+            max_phase_attempts: 1,
+            ..lanes(2)
+        };
+        let patient = Policy {
+            max_phase_attempts: 3,
+            ..lanes(5)
+        };
+        let fails = |action: &Action| matches!(action, Action::FailPhase { .. });
+        let all = decide_all(&state, T0, &strict);
+        assert!(all.len() == 2 && all.iter().all(fails), "{all:?}");
+        let each = decide_each(&state, T0, &strict, &BTreeMap::from([(2, patient)]));
+        assert!(fails(&each[0]), "{each:?}");
+        assert!(
+            matches!(each[1], Action::ResumePhase { iter: 2, .. }),
+            "{each:?}"
+        );
+        // The number of lanes is the campaign's.
+        assert_eq!(each.len(), 2, "{each:?}");
     }
 
     /// Carries out the one action that `decide_all` has for the iteration

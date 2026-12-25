@@ -30,7 +30,7 @@ pub const MAX_STEP_KEY_LEN: usize = 128;
 /// same state. **Raise this number with every change to `apply` or to the
 /// state's fields that makes it fold old records differently**, so that
 /// states written before the change are replayed and not trusted.
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 4;
 
 /// Everything the engine knows about a campaign.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -109,6 +109,11 @@ const fn is_one_lane(lanes: &u32) -> bool {
 /// by. Its result names the backlog item under `item` and the kind of the
 /// work under `kind`; [`WorkHistory`] is kept from those two.
 pub const PLAN_ACCEPT_STEP: &str = "plan.accept";
+
+/// The key of the step that closes the change of an iteration. Its result
+/// has `outrun` set to true when the work had passed its experiment, and
+/// what turned it down is what has reached the base branch since.
+pub const CLOSE_STEP: &str = "feedback.close";
 
 /// What the finished iterations say about the work that is chosen.
 ///
@@ -292,6 +297,9 @@ pub struct IterationState {
     /// plan.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settled_elsewhere: BTreeMap<String, u64>,
+    /// The last iteration that was merged while this one was open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overtaken_by: Option<u64>,
 }
 
 impl WorkHistory {
@@ -375,6 +383,25 @@ impl IterationState {
         )
     }
 
+    /// Whether the change was closed for nothing but having come second:
+    /// its work was good when it was made, another iteration of the
+    /// campaign was merged in the meantime, and the two do not go together.
+    ///
+    /// Such an end is no sign of a campaign in trouble, and says nothing
+    /// about the item. It takes a merge to bring one about, so there are
+    /// never more of them than the merges and the lanes allow for. A change
+    /// that somebody outside the campaign got ahead of is another matter:
+    /// nothing bounds how often that happens, and it counts.
+    #[must_use]
+    pub fn came_second(&self) -> bool {
+        self.overtaken_by.is_some()
+            && self.disposition == Some(Disposition::Closed)
+            && matches!(
+                self.steps.get(CLOSE_STEP),
+                Some(StepState::Done { result }) if result["outrun"] == true
+            )
+    }
+
     fn new(iter: u64, started_at: Timestamp) -> Self {
         Self {
             iter,
@@ -386,6 +413,7 @@ impl IterationState {
             usage: Usage::ZERO,
             phase_usage: [Usage::ZERO; 4],
             settled_elsewhere: BTreeMap::new(),
+            overtaken_by: None,
         }
     }
 
@@ -716,6 +744,14 @@ impl CampaignState {
             .map(|(id, by)| crate::select::Taken {
                 id: id.to_owned(),
                 iter: by,
+                title: self.iteration(by).and_then(|iteration| {
+                    match iteration.steps.get(PLAN_ACCEPT_STEP) {
+                        Some(StepState::Done { result }) => {
+                            result.get("title")?.as_str().map(str::to_owned)
+                        }
+                        _ => None,
+                    }
+                }),
             })
             .collect()
     }
@@ -1144,7 +1180,8 @@ impl CampaignState {
                     });
                 }
                 let planned = iteration.planned();
-                let blames_the_item = iteration.failure_blames_the_item();
+                let came_second = iteration.came_second();
+                let blames_the_item = !came_second && iteration.failure_blames_the_item();
                 self.open.remove(iter);
                 if self.open.is_empty() {
                     self.open_since = None;
@@ -1166,10 +1203,15 @@ impl CampaignState {
                     IterationOutcome::Merged => {
                         self.totals.merged += 1;
                         self.breaker = Breaker::default();
+                        for iteration in self.open.values_mut() {
+                            iteration.overtaken_by = Some(*iter);
+                        }
                     }
                     IterationOutcome::Rejected => {
                         self.totals.rejected += 1;
-                        self.count_failure();
+                        if !came_second {
+                            self.count_failure();
+                        }
                     }
                     IterationOutcome::Abandoned => {
                         self.totals.abandoned += 1;
@@ -2581,6 +2623,91 @@ mod tests {
             ],
         );
         assert_eq!(failures(&state), None);
+    }
+
+    #[test]
+    fn a_change_that_came_second_is_no_failure_and_any_other_closed_one_is() {
+        // Two iterations up to their feedback. The first may be merged, and
+        // the second is closed for a reason that may be `outrun`.
+        let closed_after = |merged: bool, result: Value| {
+            let mut state = created();
+            state.apply(T0, &Event::LanesSet { lanes: 2 }).unwrap();
+            for iter in [1, 2] {
+                apply_all(
+                    &mut state,
+                    &[Event::IterationStarted { iter }, started(iter, Phase::Plan)],
+                );
+                apply_all(
+                    &mut state,
+                    &[
+                        Event::StepIntent {
+                            iter,
+                            key: PLAN_ACCEPT_STEP.into(),
+                            detail: Value::Null,
+                        },
+                        Event::StepDone {
+                            iter,
+                            key: PLAN_ACCEPT_STEP.into(),
+                            result: json!({
+                                "item": format!("item-{iter}"),
+                                "kind": "feature",
+                                "title": format!("Work {iter}"),
+                            }),
+                        },
+                        passed(iter, Phase::Plan),
+                    ],
+                );
+                for phase in [Phase::Build, Phase::Experiment] {
+                    apply_all(&mut state, &[started(iter, phase), passed(iter, phase)]);
+                }
+            }
+            let taken = state.taken_beside(2);
+            assert_eq!(taken[0].title.as_deref(), Some("Work 1"));
+            let end = |disposition, outcome, iter| {
+                [
+                    Event::ChangeDisposed { iter, disposition },
+                    passed(iter, Phase::Feedback),
+                    Event::IterationFinished { iter, outcome },
+                ]
+            };
+            if merged {
+                apply_all(&mut state, &[started(1, Phase::Feedback)]);
+                let merged = end(Disposition::Merged, IterationOutcome::Merged, 1);
+                apply_all(&mut state, &merged);
+            }
+            apply_all(
+                &mut state,
+                &[
+                    started(2, Phase::Feedback),
+                    Event::StepIntent {
+                        iter: 2,
+                        key: CLOSE_STEP.into(),
+                        detail: Value::Null,
+                    },
+                    Event::StepDone {
+                        iter: 2,
+                        key: CLOSE_STEP.into(),
+                        result,
+                    },
+                ],
+            );
+            let closed = end(Disposition::Closed, IterationOutcome::Rejected, 2);
+            apply_all(&mut state, &closed);
+            assert_eq!(state.totals.rejected, 1);
+            assert_eq!(
+                state.breaker.backoff_due,
+                state.breaker.consecutive_failures > 0
+            );
+            (
+                state.breaker.consecutive_failures,
+                state.work.failures_of("item-2"),
+            )
+        };
+        assert_eq!(closed_after(true, json!({"outrun": true})), (0, 0));
+        // Somebody outside the campaign got ahead of it.
+        assert_eq!(closed_after(false, json!({"outrun": true})), (1, 1));
+        // Turned down for what it is.
+        assert_eq!(closed_after(true, json!({"reason": "no"})), (1, 1));
     }
 
     #[test]
