@@ -844,10 +844,16 @@ fn render_status(
             format!("{}, started {}", iteration.iter, iteration.started_at),
         );
         for phase in Phase::ALL {
-            row(
-                &format!("  {phase}"),
-                describe_phase(iteration.phase(phase)),
-            );
+            let mut said = describe_phase(iteration.phase(phase));
+            // Ready to be merged, and another one goes first.
+            if phase == Phase::Feedback
+                && iteration.current_phase() == Some(phase)
+                && let Some(first) =
+                    treadmill_engine::holds_the_line(state).filter(|first| *first != iteration.iter)
+            {
+                said.push_str(&format!("; iteration {first} is merged first"));
+            }
+            row(&format!("  {phase}"), said);
         }
         let count = |wanted: fn(&StepState) -> bool| {
             iteration.steps.values().filter(|step| wanted(step)).count()
