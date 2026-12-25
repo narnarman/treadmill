@@ -34,7 +34,8 @@ use serde_json::Value;
 use treadmill_proc::Cancel;
 
 use crate::chat::{
-    ApiError, ApiErrorKind, ChatRequest, Message, Reply, TokenUsage, ToolSpec, parse_arguments,
+    ApiError, ApiErrorKind, ChatRequest, Finish, Message, Reply, TokenUsage, ToolSpec,
+    parse_arguments,
 };
 use crate::tools::{ToolOutcome, Toolbox};
 
@@ -134,9 +135,12 @@ impl Clock for WallClock {
 pub struct Limits {
     /// Most answers the model gives.
     pub max_turns: u32,
-    /// Most tokens, sent and received, over all turns, as far as the
-    /// server reports them. A server that reports none is bounded by turns
-    /// and time only.
+    /// Most tokens over all turns, as far as the server reports them: what
+    /// was sent and was new to the server, and what was received. Every
+    /// question sends the whole conversation again; what the server says
+    /// it had from before does not count. A server that does not say so
+    /// has all of it counted, and one that reports no tokens is bounded by
+    /// turns and time only.
     pub max_tokens: u64,
     /// Longest time from the first question to the end.
     pub max_time: Duration,
@@ -200,6 +204,9 @@ pub enum Stuck {
     BackAndForth,
     /// Answers without any call.
     NoCalls,
+    /// Answers that reached the limit on one answer before there was a
+    /// call in them.
+    CutOff,
 }
 
 impl Stuck {
@@ -224,6 +231,12 @@ impl Stuck {
                  repository: only function calls do. Call a function to go on, or call \
                  `finish` if the work is done."
             }
+            Self::CutOff => {
+                "Your answer was cut off: it reached the most tokens one answer may have \
+                 before it made a complete function call. Everything you write counts, your \
+                 thinking included. Nothing of that answer was carried out. Think briefly, \
+                 and make one small function call now: write a long file in several parts."
+            }
         }
     }
 
@@ -235,6 +248,7 @@ impl Stuck {
             Self::SameError => "same_error",
             Self::BackAndForth => "back_and_forth",
             Self::NoCalls => "no_calls",
+            Self::CutOff => "cut_off",
         }
     }
 }
@@ -343,6 +357,9 @@ struct Step {
     result: String,
     /// Whether it failed.
     failed: bool,
+    /// Whether nothing was done because the answer ended at the limit on
+    /// one answer.
+    cut: bool,
 }
 
 /// Watches the last steps for a circle.
@@ -375,6 +392,9 @@ impl Watch {
                 .map(|from| &self.steps[from..])
         };
         if let Some(tail) = last(threshold) {
+            if tail.iter().all(|step| step.cut) {
+                return Some(Stuck::CutOff);
+            }
             if tail.iter().all(|step| step.call.is_empty()) {
                 return Some(Stuck::NoCalls);
             }
@@ -564,9 +584,7 @@ pub fn run(
         if elapsed >= limits.max_time {
             break Stop::TimeLimit;
         }
-        let used = session
-            .usage
-            .map_or(0, |usage| usage.prompt.saturating_add(usage.completion));
+        let used = session.usage.map_or(0, TokenUsage::fresh);
         if used >= limits.max_tokens {
             break Stop::TokenLimit;
         }
@@ -654,11 +672,13 @@ pub fn run(
         }
         request.messages.push(reply.to_message());
 
+        let cut = reply.finish == Finish::Length;
         if reply.tool_calls.is_empty() {
             watch.note(Step {
                 call: String::new(),
                 result: String::new(),
                 failed: false,
+                cut,
             });
         }
         for call in &reply.tool_calls {
@@ -669,7 +689,12 @@ pub fn run(
             if time_left.is_zero() {
                 break 'session Stop::TimeLimit;
             }
-            let (text, failed) = match parse_arguments(&call.arguments) {
+            let parsed = parse_arguments(&call.arguments);
+            // Of a call at the end of an answer that was cut off, a part
+            // is missing, or all of what it was to be called with.
+            let lost = cut && (parsed.is_err() || call.arguments.trim().is_empty());
+            let (text, failed) = match parsed {
+                _ if lost => (format!("error: {}", Stuck::CutOff.warning()), true),
                 Err(reason) => (format!("error: {reason}"), true),
                 Ok(arguments) => {
                     session.calls = session.calls.saturating_add(1);
@@ -685,6 +710,7 @@ pub fn run(
                 call: format!("{} {}", call.name, call.arguments.trim()),
                 result: text.clone(),
                 failed,
+                cut: lost,
             });
             request.messages.push(Message::Tool {
                 call_id: call.id.clone(),
@@ -706,9 +732,10 @@ pub fn run(
         } else if reply.tool_calls.is_empty() {
             // The model must hear something, or it is asked the same
             // question again.
+            let why = if cut { Stuck::CutOff } else { Stuck::NoCalls };
             request
                 .messages
-                .push(Message::User(Stuck::NoCalls.warning().to_owned()));
+                .push(Message::User(why.warning().to_owned()));
         }
     };
     session.stop = stop;

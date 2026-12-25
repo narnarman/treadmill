@@ -426,6 +426,93 @@ fn a_model_that_goes_in_circles_is_told_once_and_then_stopped() {
     }
 }
 
+/// The same answer, ended by the limit on one answer.
+fn cut(asked: Asked) -> Asked {
+    match asked {
+        Asked::Reply(reply) => Asked::Reply(Reply {
+            finish: Finish::Length,
+            ..reply
+        }),
+        other => other,
+    }
+}
+
+#[test]
+fn a_model_whose_answer_was_cut_off_is_told_so() {
+    let told = |request: &ChatRequest| match request.messages.last() {
+        Some(Message::User(text) | Message::Tool { content: text, .. }) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let played = play(
+        vec![
+            // All of it thinking, which the server does not show.
+            cut(reply("", &[], Some((100, 16_384)))),
+            // The end of a call is missing, and all of one's arguments.
+            cut(reply("", &[("ok", r#"{"x": "one""#)], None)),
+            cut(reply("", &[("finish", "")], None)),
+            // A call that is whole is carried out, cut off or not.
+            cut(reply("Now", &[("ok", r#"{"x": "two"}"#)], None)),
+            call("finish", "Done."),
+        ],
+        &Limits::default(),
+    );
+    assert_eq!(played.calls, ["ok", "finish"]);
+    for seen in &played.seen[1..4] {
+        let said = told(seen);
+        assert!(said.contains("Your answer was cut off"), "{said}");
+    }
+    assert_eq!(told(&played.seen[4]), "two");
+    assert_eq!(played.session.stop, Stop::Finished("Done.".to_owned()));
+}
+
+#[test]
+fn answers_that_are_cut_off_every_time_end_the_call_with_that_reason() {
+    let whole = cut(reply("", &[("ok", r#"{"x": "one""#)], None));
+    for lines in [
+        vec![cut(reply("", &[], None))],
+        vec![whole.clone()],
+        vec![cut(reply("", &[], None)), whole.clone(), whole],
+    ] {
+        let played = play(lines, &Limits::default());
+        assert_eq!(played.session.stop, Stop::Stuck(Stuck::CutOff));
+        assert_eq!(played.session.turns, 6);
+    }
+    // Among answers that merely have no call, it is that.
+    let mixed = vec![cut(reply("", &[], None)), reply("Well.", &[], None)];
+    let played = play(mixed, &Limits::default());
+    assert_eq!(played.session.stop, Stop::Stuck(Stuck::NoCalls));
+}
+
+#[test]
+fn tokens_the_server_had_from_before_do_not_count_against_the_limit() {
+    let limits = Limits {
+        max_tokens: 300,
+        max_turns: 20,
+        ..Limits::default()
+    };
+    let turn = |cached| {
+        let mut asked = call("count", "");
+        if let Asked::Reply(Reply {
+            usage: Some(usage), ..
+        }) = &mut asked
+        {
+            usage.cached = cached;
+        }
+        asked
+    };
+    // 20 new ones, and 10 in the answer: ten turns instead of three.
+    let played = play(vec![turn(Some(80))], &limits);
+    assert_eq!(played.session.stop, Stop::TokenLimit);
+    assert_eq!(played.session.turns, 10);
+    let usage = played.session.usage.unwrap();
+    assert_eq!((usage.prompt, usage.cached), (1000, Some(800)));
+    assert_eq!(usage.fresh(), 300);
+
+    // A server that claims to have had more than was sent.
+    let played = play(vec![turn(Some(u64::MAX))], &limits);
+    assert_eq!(played.session.stop, Stop::TurnLimit);
+}
+
 #[test]
 fn a_model_that_changes_its_way_after_the_warning_goes_on() {
     let played = play(

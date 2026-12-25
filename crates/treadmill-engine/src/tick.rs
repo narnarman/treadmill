@@ -193,9 +193,9 @@ enum Readied {
     Halted,
 }
 
-/// Values of the engine's environment that an agent or a gate gets to see
-/// and whose names say they are credentials.
-fn known_secrets(config: &Config, host: &dyn Host) -> Vec<Vec<u8>> {
+/// The variables that hold credentials: those an agent or a gate gets to
+/// see and whose names say so, and those the engine itself uses.
+fn secret_variables(config: &Config) -> Vec<&str> {
     const MARKS: [&str; 6] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
     let mut names: Vec<&str> = config
         .executors
@@ -211,12 +211,24 @@ fn known_secrets(config: &Config, host: &dyn Host) -> Vec<Vec<u8>> {
     // The forge's token is the engine's own, and no agent or gate is given
     // it; a change that holds it all the same has no business being pushed.
     names.push(DEFAULT_FORGE_TOKEN_ENV);
+    // So are the keys of the model servers it asks itself.
+    names.extend(
+        config
+            .executors
+            .iter()
+            .filter_map(|executor| executor.api.as_ref()?.api_key_env.as_deref()),
+    );
     if let ForgeConfig::Github(github) = &config.forge {
         names.push(&github.token_env);
     }
     names.sort_unstable();
     names.dedup();
     names
+}
+
+/// The values of these variables in the engine's environment.
+fn known_secrets(config: &Config, host: &dyn Host) -> Vec<Vec<u8>> {
+    secret_variables(config)
         .into_iter()
         .filter_map(|name| host.env_var(name))
         .filter(|value| value.len() >= treadmill_core::MIN_KNOWN_SECRET_LEN)
@@ -835,4 +847,31 @@ fn load(
         prompts,
         mission,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test code")]
+
+    use super::*;
+
+    #[test]
+    fn the_keys_of_model_servers_are_among_the_known_secrets() {
+        let config = Config::from_toml_str(
+            "version = 1\n[campaign]\nname = \"t\"\n\
+             [executor.local]\nkind = \"openai-compat\"\n\
+             base_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             api_key_env = \"MODEL_SERVER\"\n\
+             [executor.cloud]\nkind = \"command\"\nargv = [\"agent\"]\n\
+             env_allow = [\"CLOUD_API_KEY\", \"EDITOR\"]\n\
+             [phase.plan]\nexecutor = \"cloud\"\n\
+             [phase.build]\nexecutor = \"local\"\n\
+             [phase.feedback]\nexecutor = \"cloud\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            secret_variables(&config),
+            ["CLOUD_API_KEY", "MODEL_SERVER", DEFAULT_FORGE_TOKEN_ENV]
+        );
+    }
 }

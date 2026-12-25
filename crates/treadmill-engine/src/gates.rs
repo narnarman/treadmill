@@ -16,6 +16,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -263,6 +264,16 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Makes a directory for output, with those above it that are missing. Only
+/// its owner may look into what is made here: output holds what programs
+/// read.
+pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
 /// Runs the gates and judges the result.
 ///
 /// The call blocks until every started gate has ended and its process group
@@ -280,7 +291,7 @@ pub fn run_gates(run: &GateRun<'_>, cancel: &Cancel) -> Result<GateReport, GateE
             path: run.workdir.to_owned(),
         });
     }
-    fs::create_dir_all(run.out_dir).map_err(|source| GateError::OutDir {
+    private_dir(run.out_dir).map_err(|source| GateError::OutDir {
         path: run.out_dir.to_owned(),
         source,
     })?;

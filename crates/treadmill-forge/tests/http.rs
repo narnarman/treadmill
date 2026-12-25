@@ -417,6 +417,36 @@ fn the_credential_is_handed_over_out_of_sight() {
 }
 
 #[test]
+fn an_answer_on_its_way_is_for_its_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    let seen = dir.path().join("seen");
+    // The real curl, and then a look at what it wrote before it is read.
+    let program = dir.path().join("curl");
+    script(
+        &program,
+        &format!(
+            "#!/bin/sh\ncurl \"$@\"\ncode=$?\nstat -c %a . ./http-*.* >'{}'\nexit $code\n",
+            seen.display()
+        ),
+    );
+    let (address, server) = serve(vec![answer("200 OK", &[], "{}")], Duration::ZERO);
+    let mut options = CurlOptions::new(&scratch);
+    options.program = program.into();
+    let response = CurlTransport::new(options, Cancel::new())
+        .send(&get(format!("{address}/x")))
+        .unwrap();
+    assert_eq!(response.body, b"{}");
+    server.join().unwrap();
+    let seen = fs::read_to_string(seen).unwrap();
+    // The directory, the answer, the headers, and curl's own output.
+    assert_eq!(
+        seen.lines().collect::<Vec<_>>(),
+        ["700", "600", "600", "600", "600"]
+    );
+}
+
+#[test]
 fn a_curlrc_has_no_say() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");

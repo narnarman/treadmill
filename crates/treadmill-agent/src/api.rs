@@ -38,7 +38,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use treadmill_core::{ApiConfig, ExecutorConfig, Instructions, Timestamp};
 use treadmill_proc::{Cancel, End};
 
-use crate::chat::{ApiError, ApiErrorKind, ChatRequest, ReplyError, classify, parse_stream};
+use crate::chat::{
+    ApiError, ApiErrorKind, ChatRequest, Finish, ReplyError, classify, parse_stream,
+};
 use crate::command::{final_message, invalid, io_error, one_line, place, write_private};
 use crate::session::{self, Asked, Limits, Model, Opening, Session, Stop, Stuck, WallClock};
 use crate::tools::{ToolLimits, Toolbox};
@@ -215,6 +217,21 @@ impl Model for WireModel<'_> {
             )),
         };
 
+        // What the server says goes on record. Some repeat the key they
+        // refuse.
+        let hidden = |text: String| match self.key {
+            Some(key) if !key.is_empty() => text.replace(key, "<the key>"),
+            _ => text,
+        };
+        let asked = match asked {
+            Asked::Refused(error) => Asked::Refused(ApiError {
+                message: hidden(error.message),
+                ..error
+            }),
+            Asked::Failed(reason) => Asked::Failed(hidden(reason)),
+            other => other,
+        };
+
         let took = started.elapsed().as_secs_f64();
         let said = match &asked {
             Asked::Reply(reply) => {
@@ -224,12 +241,23 @@ impl Model for WireModel<'_> {
                     .map(|call| call.name.as_str())
                     .collect();
                 let tokens = reply.usage.map_or_else(String::new, |usage| {
-                    format!(", {} tokens in and {} out", usage.prompt, usage.completion)
+                    let cached = usage
+                        .cached
+                        .map_or_else(String::new, |cached| format!(" ({cached} cached)"));
+                    format!(
+                        ", {} tokens in{cached} and {} out",
+                        usage.prompt, usage.completion
+                    )
                 });
-                if calls.is_empty() {
-                    format!("an answer without a call{tokens}")
+                let cut = if reply.finish == Finish::Length {
+                    ", cut off at the limit on one answer"
                 } else {
-                    format!("calls {}{tokens}", calls.join(", "))
+                    ""
+                };
+                if calls.is_empty() {
+                    format!("an answer without a call{tokens}{cut}")
+                } else {
+                    format!("calls {}{tokens}{cut}", calls.join(", "))
                 }
             }
             Asked::Cut => "the answer stopped before it was finished".to_owned(),
@@ -322,7 +350,10 @@ fn status_of(stop: &Stop, api: &ApiConfig, invalid: Option<&str>) -> (AgentStatu
             "the model did not call finish within {} turns",
             api.max_turns
         )),
-        Stop::TokenLimit => failed(format!("the call used more than {} tokens", api.max_tokens)),
+        Stop::TokenLimit => failed(format!(
+            "the call used more than {} new tokens",
+            api.max_tokens
+        )),
         Stop::Stuck(stuck) => failed(format!(
             "the model went in circles: {}",
             match stuck {
@@ -330,6 +361,9 @@ fn status_of(stop: &Stop, api: &ApiConfig, invalid: Option<&str>) -> (AgentStatu
                 Stuck::SameError => "it ran into the same error again and again",
                 Stuck::BackAndForth => "it went back and forth between two calls",
                 Stuck::NoCalls => "it kept answering without calling a function",
+                Stuck::CutOff =>
+                    "its answers kept reaching the limit on one answer (max_answer_tokens, or \
+                     the server's own) before it made a call",
             }
         )),
         Stop::ContextFull => failed(

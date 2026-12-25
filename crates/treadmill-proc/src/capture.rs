@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 /// What was captured from one output stream.
@@ -49,9 +50,17 @@ pub(crate) struct CaptureWriter {
 
 impl CaptureWriter {
     /// Creates (or truncates) the capture file. `max_bytes` bounds the kept
-    /// content, not counting the one-line marker.
+    /// content, not counting the one-line marker. A new file is for its
+    /// owner only.
     pub(crate) fn create(path: &Path, max_bytes: u64) -> io::Result<Self> {
-        let file = File::create(path)?;
+        // What a program prints may hold what it read; it is nobody else's
+        // business on a machine that others use too.
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
         let head_limit = max_bytes.div_ceil(2);
         let tail_limit = usize::try_from(max_bytes - head_limit).unwrap_or(usize::MAX);
         Ok(Self {
