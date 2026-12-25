@@ -866,10 +866,10 @@ fn status_names_the_next_step_of_an_interrupted_iteration() {
     // To look is not to touch: the note of whoever held the lock last
     // stays as it was.
     let lock = sandbox.state().join("lock");
-    std::fs::write(&lock, "4711\n").unwrap();
+    fs::write(&lock, "4711\n").unwrap();
     sandbox.ok(&["status"]);
-    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "4711\n");
-    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "4711\n");
+    fs::remove_file(&lock).unwrap();
     sandbox.ok(&["status"]);
     assert!(!lock.exists());
 
