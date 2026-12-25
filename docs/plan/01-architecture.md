@@ -117,6 +117,9 @@ pub enum Action {                     // 엔진이 다음에 할 일
     Wait { until, reason }, Idle { reason }, ..
 }
 pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action;
+// 레인이 여럿일 때(M7 2부): 열린 이터레이션마다 하나씩, 빈 레인이 있으면 시작 하나 더.
+// decide는 이 목록의 첫째다.
+pub fn decide_all(state: &CampaignState, now: Timestamp, policy: &Policy) -> Vec<Action>;
 ```
 
 ```rust

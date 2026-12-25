@@ -164,8 +164,13 @@ impl Run<'_> {
         items.sort_by(|a, b| a.id.cmp(&b.id));
 
         let on_base = items.iter().map(|item| item.id.clone()).collect();
-        let candidates =
-            Candidates::of(&items, &self.state().work, &self.loaded()?.config.selection);
+        // What other open iterations work on is not this one's to plan.
+        let candidates = Candidates::beside(
+            &items,
+            &self.state().work,
+            &self.loaded()?.config.selection,
+            self.state().taken_beside(iter),
+        );
         Ok((candidates, on_base))
     }
 

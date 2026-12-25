@@ -285,7 +285,21 @@ impl WorkHistory {
     }
 }
 
+/// The backlog item the result of an accepted plan names.
+fn accepted_item(result: &Value) -> Option<&str> {
+    result.get("item")?.as_str()
+}
+
 impl IterationState {
+    /// The backlog item of the accepted plan, when there is one on record.
+    #[must_use]
+    pub fn item(&self) -> Option<&str> {
+        match self.steps.get(PLAN_ACCEPT_STEP) {
+            Some(StepState::Done { result }) => accepted_item(result),
+            _ => None,
+        }
+    }
+
     /// The backlog item and the kind of work of the accepted plan, when
     /// there is one on record.
     #[must_use]
@@ -594,6 +608,15 @@ pub enum TransitionError {
         /// The iteration.
         iter: u64,
     },
+    /// A plan was accepted for an item that another open iteration works
+    /// on.
+    #[error("the item {item:?} is being worked on by iteration {by}")]
+    ItemTaken {
+        /// The backlog item.
+        item: String,
+        /// The open iteration that has it.
+        by: u64,
+    },
     /// `wait.cleared` appeared without a wait.
     #[error("there is no wait to clear")]
     NoWait,
@@ -623,6 +646,39 @@ impl CampaignState {
     #[must_use]
     pub fn iteration(&self, iter: u64) -> Option<&IterationState> {
         self.open.get(&iter)
+    }
+
+    /// The open iteration that has an accepted plan for the backlog item
+    /// `item`, when there is one. No two open iterations have a plan for
+    /// the same item.
+    #[must_use]
+    pub fn works_on(&self, item: &str) -> Option<u64> {
+        self.open
+            .values()
+            .find(|iteration| iteration.item() == Some(item))
+            .map(|iteration| iteration.iter)
+    }
+
+    /// What the iteration `iter` may not plan because other open
+    /// iterations work on it: the argument of
+    /// [`crate::Candidates::beside`].
+    #[must_use]
+    pub fn taken_beside(&self, iter: u64) -> Vec<crate::select::Taken> {
+        self.taken_items()
+            .filter(|(_, by)| *by != iter)
+            .map(|(id, by)| crate::select::Taken {
+                id: id.to_owned(),
+                iter: by,
+            })
+            .collect()
+    }
+
+    /// The backlog items the open iterations have accepted plans for, with
+    /// the iteration that has each.
+    pub fn taken_items(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.open
+            .values()
+            .filter_map(|iteration| Some((iteration.item()?, iteration.iter)))
     }
 
     /// Folds one event into the state.
@@ -922,6 +978,18 @@ impl CampaignState {
                 let iteration = self.open_iteration(event, *iter)?;
                 check_step_key(iteration, key)?;
                 require_step_intent(event, iteration, key)?;
+                // An item is worked on by one iteration at a time. Two
+                // lanes that were offered the same item can both come back
+                // with a plan for it; the second one is not accepted.
+                if key == PLAN_ACCEPT_STEP
+                    && let Some(item) = accepted_item(result)
+                    && let Some(by) = self.works_on(item)
+                {
+                    return Err(TransitionError::ItemTaken {
+                        item: item.to_owned(),
+                        by,
+                    });
+                }
                 self.set_step(
                     *iter,
                     key,
@@ -1809,6 +1877,127 @@ mod tests {
             state.apply(T0, &started(2, Phase::Plan)),
             Err(TransitionError::NotTheOpenIteration { given: 2, .. })
         ));
+    }
+
+    fn accept(iter: u64, item: &str) -> [Event; 2] {
+        [
+            Event::StepIntent {
+                iter,
+                key: PLAN_ACCEPT_STEP.into(),
+                detail: Value::Null,
+            },
+            Event::StepDone {
+                iter,
+                key: PLAN_ACCEPT_STEP.into(),
+                result: serde_json::json!({ "item": item, "kind": "feature" }),
+            },
+        ]
+    }
+
+    #[test]
+    fn an_item_is_worked_on_by_one_open_iteration_at_a_time() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[
+                Event::IterationStarted { iter: 1 },
+                started(1, Phase::Plan),
+                Event::IterationStarted { iter: 2 },
+                started(2, Phase::Plan),
+            ],
+        );
+        assert_eq!(state.works_on("alpha"), None);
+        apply_all(&mut state, &accept(1, "alpha"));
+        assert_eq!(state.works_on("alpha"), Some(1));
+        assert_eq!(state.iteration(1).unwrap().item(), Some("alpha"));
+        assert_eq!(state.iteration(2).unwrap().item(), None);
+
+        // Iteration 2 was offered the same item before iteration 1 was
+        // accepted, and comes back with a plan for it.
+        let [intent, done] = accept(2, "alpha");
+        apply_all(&mut state, &[intent]);
+        let before = state.clone();
+        let error = state.apply(T0, &done).unwrap_err();
+        assert_eq!(
+            error,
+            TransitionError::ItemTaken {
+                item: "alpha".into(),
+                by: 1
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "the item \"alpha\" is being worked on by iteration 1"
+        );
+        assert_eq!(state, before);
+
+        // Only an accepted plan takes an item. What another step says
+        // about it is that step's business.
+        apply_all(
+            &mut state,
+            &[
+                Event::StepIntent {
+                    iter: 2,
+                    key: "plan.note".into(),
+                    detail: Value::Null,
+                },
+                Event::StepDone {
+                    iter: 2,
+                    key: "plan.note".into(),
+                    result: serde_json::json!({ "item": "alpha" }),
+                },
+            ],
+        );
+        assert_eq!(state.works_on("alpha"), Some(1));
+
+        // Another item is fine.
+        let [_, other] = accept(2, "beta");
+        apply_all(&mut state, &[other]);
+        assert_eq!(
+            state.taken_items().collect::<Vec<_>>(),
+            [("alpha", 1), ("beta", 2)]
+        );
+
+        // Each is told what the other has, and not what it has itself.
+        let beside = |iter| {
+            state
+                .taken_beside(iter)
+                .into_iter()
+                .map(|taken| (taken.id, taken.iter))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(beside(1), [("beta".to_owned(), 2)]);
+        assert_eq!(beside(2), [("alpha".to_owned(), 1)]);
+        assert_eq!(beside(3).len(), 2);
+
+        // The item is free again when the iteration is over.
+        apply_all(
+            &mut state,
+            &[
+                failed(1, Phase::Plan),
+                Event::PhaseSkipped {
+                    iter: 1,
+                    phase: Phase::Build,
+                    reason: "an earlier phase failed".into(),
+                },
+                Event::PhaseSkipped {
+                    iter: 1,
+                    phase: Phase::Experiment,
+                    reason: "an earlier phase failed".into(),
+                },
+                started(1, Phase::Feedback),
+                passed(1, Phase::Feedback),
+                Event::IterationFinished {
+                    iter: 1,
+                    outcome: IterationOutcome::Abandoned,
+                },
+                Event::IterationStarted { iter: 3 },
+                started(3, Phase::Plan),
+            ],
+        );
+        assert_eq!(state.works_on("alpha"), None);
+        apply_all(&mut state, &accept(3, "alpha"));
+        assert_eq!(state.works_on("alpha"), Some(3));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use serde_json::Value;
 use treadmill_core::{
     Action, Backoff, CampaignState, CampaignStatus, Disposition, Event, FailureKind, HaltReason,
     IdleReason, IterationOutcome, Phase, PhaseOutcome, PhaseState, Policy, StepState, Timestamp,
-    Usage, decide,
+    Usage, decide, decide_all,
 };
 
 const T0: Timestamp = Timestamp::UNIX_EPOCH;
@@ -40,6 +40,13 @@ fn check_invariants(state: &CampaignState) -> Result<(), TestCaseError> {
         .map_err(|error| TestCaseError::fail(format!("{written} is not read back: {error}")))?;
     prop_assert_eq!(&read, state);
     prop_assert_eq!(write(&read)?, written);
+
+    // No two open iterations work on one backlog item.
+    let mut taken: Vec<&str> = state.taken_items().map(|(item, _)| item).collect();
+    let all = taken.len();
+    taken.sort_unstable();
+    taken.dedup();
+    prop_assert_eq!(taken.len(), all, "an item is taken twice");
 
     let totals = state.totals;
     prop_assert_eq!(
@@ -148,10 +155,62 @@ fn check_invariants(state: &CampaignState) -> Result<(), TestCaseError> {
 // ---------------------------------------------------------------------------
 
 /// Drives a campaign with one byte of randomness per engine step.
+/// The shape of what `decide_all` returns: something for the whole
+/// campaign alone, or one action for each open iteration in the order of
+/// their numbers and then, at most, the start of the next one.
+fn check_actions(
+    state: &CampaignState,
+    actions: &[Action],
+    lanes: usize,
+) -> Result<(), TestCaseError> {
+    prop_assert!(!actions.is_empty());
+    let of_the_campaign = |action: &Action| {
+        matches!(
+            action,
+            Action::Idle { .. }
+                | Action::Wait { .. }
+                | Action::ClearWait
+                | Action::StartWait { .. }
+                | Action::Pause { .. }
+                | Action::Halt { .. }
+        )
+    };
+    if actions.iter().any(of_the_campaign) {
+        prop_assert_eq!(actions.len(), 1, "{:?}", actions);
+        return Ok(());
+    }
+    let (start, of_iterations) = match actions.split_last() {
+        Some((Action::StartIteration { iter }, rest)) => {
+            prop_assert_eq!(*iter, state.next_iter);
+            prop_assert!(state.open.len() < lanes, "{:?}", actions);
+            (true, rest)
+        }
+        _ => (false, actions),
+    };
+    let numbers: Vec<u64> = of_iterations
+        .iter()
+        .filter_map(|action| match action {
+            Action::StartPhase { iter, .. }
+            | Action::ResumePhase { iter, .. }
+            | Action::FailPhase { iter, .. }
+            | Action::SkipPhase { iter, .. }
+            | Action::FinishIteration { iter, .. } => Some(*iter),
+            _ => None,
+        })
+        .collect();
+    let open: Vec<u64> = state.open.keys().copied().collect();
+    prop_assert_eq!(&numbers, &open, "{:?}", actions);
+    prop_assert_eq!(numbers.len(), of_iterations.len(), "{:?}", actions);
+    // A full campaign does not start more, and neither does it sit idle.
+    prop_assert!(start || !open.is_empty());
+    Ok(())
+}
+
 fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseError> {
     let mut state = created();
     let mut now = T0;
-    let mut phase_actions_this_iteration = 0_u32;
+    let mut phase_actions: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
+    let lanes = usize::try_from(policy.lanes.max(1)).unwrap_or(usize::MAX);
     // I13 in miniature: each phase may be acted on at most this many times.
     let phase_action_limit = 4 * (policy.max_phase_attempts + 1);
 
@@ -173,7 +232,15 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
             )?;
         }
 
-        let action = decide(&state, now, &policy);
+        let actions = decide_all(&state, now, &policy);
+        check_actions(&state, &actions, lanes)?;
+        // With one lane there is one thing to do, and `decide` says it.
+        prop_assert_eq!(&decide(&state, now, &policy), &actions[0]);
+        if lanes == 1 {
+            prop_assert_eq!(actions.len(), 1);
+        }
+        // The engine may take up any of them. Which one is up to chance.
+        let action = actions[usize::from(choice / 7) % actions.len()].clone();
 
         // I12: a stopped campaign never proposes work.
         if !matches!(state.status, CampaignStatus::Active) {
@@ -242,20 +309,24 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                     policy.breaker_threshold
                 };
                 prop_assert!(threshold == 0 || state.breaker.consecutive_failures < threshold);
-                phase_actions_this_iteration = 0;
+                // Neither the pause after a failure nor a broken base
+                // branch lets new work start beside what is open.
+                prop_assert!(!state.breaker.backoff_due || policy.backoff == Backoff::DISABLED);
+                prop_assert!(state.broken_base.is_none());
             }
             // Going on with a suspended phase is not counted: nothing died,
             // and what bounds it is the thing it waited for.
             Action::ResumePhase {
                 continued: true, ..
             } => {}
-            Action::StartPhase { .. }
-            | Action::ResumePhase { .. }
-            | Action::FailPhase { .. }
-            | Action::SkipPhase { .. } => {
-                phase_actions_this_iteration += 1;
+            Action::StartPhase { iter, .. }
+            | Action::ResumePhase { iter, .. }
+            | Action::FailPhase { iter, .. }
+            | Action::SkipPhase { iter, .. } => {
+                let count = phase_actions.entry(*iter).or_insert(0);
+                *count += 1;
                 prop_assert!(
-                    phase_actions_this_iteration <= phase_action_limit,
+                    *count <= phase_action_limit,
                     "an iteration needed more than {phase_action_limit} phase actions"
                 );
             }
@@ -267,6 +338,11 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
             record(&mut state, now, event)?;
         }
         check_invariants(&state)?;
+        prop_assert!(
+            state.open.len() <= lanes,
+            "{} iterations are open with {lanes} lanes",
+            state.open.len()
+        );
 
         // The phase "runs" and something happens to it.
         if let Action::StartPhase { iter, phase } | Action::ResumePhase { iter, phase, .. } = action
@@ -330,7 +406,7 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                 _ => {
                     let key = format!("{phase}.effect");
                     let already_done = state
-                        .current()
+                        .iteration(iter)
                         .and_then(|iteration| iteration.steps.get(&key))
                         .is_some_and(|step| matches!(step, StepState::Done { .. }));
                     if !already_done {
@@ -354,7 +430,7 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                         )?;
                     }
                     let undisposed = state
-                        .current()
+                        .iteration(iter)
                         .is_some_and(|iteration| iteration.disposition.is_none());
                     if phase == Phase::Feedback && undisposed {
                         let disposition = match choice % 4 {
@@ -547,8 +623,10 @@ proptest! {
         breaker_threshold in 0_u32..5,
         max_phase_attempts in 1_u32..5,
         with_backoff in any::<bool>(),
+        lanes in 0_u32..5,
     ) {
         let policy = Policy {
+            lanes,
             breaker_threshold,
             max_phase_attempts,
             // Half the runs pause after a failed iteration, half do not.

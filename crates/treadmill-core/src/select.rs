@@ -96,6 +96,15 @@ pub struct SetAside {
     pub failures: u32,
 }
 
+/// An item that another open iteration works on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Taken {
+    /// The item.
+    pub id: String,
+    /// The iteration that has an accepted plan for it.
+    pub iter: u64,
+}
+
 /// What an iteration may take up, worked out from the backlog on the base
 /// branch and the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +117,9 @@ pub struct Candidates {
     pub waiting: usize,
     /// Open items that are set aside.
     pub set_aside: Vec<SetAside>,
+    /// Items that other open iterations work on. They are passed over as
+    /// if they were not open: what comes after them may be chosen.
+    pub taken: Vec<Taken>,
     /// The kind that stands back, when one does. Items of that kind are
     /// allowed all the same when nothing else is open; a new item of that
     /// kind never is.
@@ -120,6 +132,22 @@ impl Candidates {
     /// branch; items that are not open are passed over.
     #[must_use]
     pub fn of(items: &[BacklogItem], history: &WorkHistory, policy: &SelectionPolicy) -> Self {
+        Self::beside(items, history, policy, Vec::new())
+    }
+
+    /// Works out what may be chosen beside other open iterations. `taken`
+    /// names the items those have accepted plans for
+    /// ([`crate::CampaignState::taken_items`], without the iteration that
+    /// asks): no two iterations work on one item.
+    #[must_use]
+    pub fn beside(
+        items: &[BacklogItem],
+        history: &WorkHistory,
+        policy: &SelectionPolicy,
+        mut taken: Vec<Taken>,
+    ) -> Self {
+        taken.sort_by(|a, b| a.id.cmp(&b.id));
+        let is_taken = |id: &str| taken.iter().any(|taken| taken.id == id);
         // Everything the ledger holds enough against, whether or not the
         // base branch has the item: a planner that writes the same new
         // item again and again is held to the count as well.
@@ -136,6 +164,7 @@ impl Candidates {
             .iter()
             .filter(|item| item.status.is_selectable())
             .filter(|item| !policy.sets_aside(history.failures_of(&item.id)))
+            .filter(|item| !is_taken(&item.id))
             .collect();
 
         let held_back = policy.held_back(history);
@@ -160,6 +189,7 @@ impl Candidates {
             waiting: open.len() - allowed.len(),
             allowed,
             set_aside,
+            taken,
             held_back,
             item_max_attempts: policy.item_max_attempts,
         }
@@ -181,6 +211,17 @@ impl Candidates {
                     kind.as_str()
                 )
             });
+        }
+        // Before everything else: a taken item may well be set aside or
+        // closed on the base branch by now, and what the planner has to
+        // know is that it is not theirs to take.
+        if let Some(taken) = self.taken.iter().find(|taken| taken.id == id) {
+            return Some(format!(
+                "the item {id:?} is being worked on by iteration {}, and one item is worked \
+                 on by one iteration at a time. {}",
+                taken.iter,
+                self.instead()
+            ));
         }
         if let Some(aside) = self.set_aside.iter().find(|aside| aside.id == id) {
             return Some(format!(
@@ -288,6 +329,12 @@ impl Candidates {
                 kind.as_str()
             ));
         }
+        if !self.taken.is_empty() {
+            text.push_str("\nBeing worked on by other iterations, and not to be planned:\n\n");
+            for taken in &self.taken {
+                text.push_str(&format!("- `{}`: iteration {}\n", taken.id, taken.iter));
+            }
+        }
         if !self.set_aside.is_empty() {
             text.push_str("\nSet aside, and not to be planned until a person releases them:\n\n");
             for aside in &self.set_aside {
@@ -388,6 +435,92 @@ mod tests {
         assert!(
             refused.contains("has to wait") && refused.contains("Plan one of: a, c"),
             "{refused}"
+        );
+    }
+
+    #[test]
+    fn what_another_iteration_works_on_is_passed_over_and_the_next_comes_up() {
+        let items = [
+            item("first", WorkKind::Bug, ItemSource::Regression, 1),
+            item("second", WorkKind::Feature, ItemSource::Human, 1),
+            item("third", WorkKind::Feature, ItemSource::Ideation, 1),
+        ];
+        let policy = SelectionPolicy::default();
+        let taken = |ids: &[(&str, u64)]| -> Vec<Taken> {
+            ids.iter()
+                .map(|(id, iter)| Taken {
+                    id: (*id).to_owned(),
+                    iter: *iter,
+                })
+                .collect()
+        };
+        let alone = Candidates::of(&items, &WorkHistory::default(), &policy);
+        assert_eq!(ids(&alone), ["first"]);
+        assert_eq!(
+            alone,
+            Candidates::beside(&items, &WorkHistory::default(), &policy, vec![])
+        );
+
+        let beside = Candidates::beside(
+            &items,
+            &WorkHistory::default(),
+            &policy,
+            taken(&[("first", 4)]),
+        );
+        // The defect is in hand, so the lane takes what comes after it.
+        assert_eq!(ids(&beside), ["second"]);
+        assert_eq!(beside.waiting, 1);
+        assert_eq!(beside.refuse("second", true, WorkKind::Feature), None);
+        let refusal = beside.refuse("first", true, WorkKind::Bug).unwrap();
+        assert!(
+            refusal.starts_with("the item \"first\" is being worked on by iteration 4"),
+            "{refusal}"
+        );
+        assert!(refusal.ends_with("Plan one of: second"), "{refusal}");
+        let told = beside.describe();
+        assert!(
+            told.contains(
+                "Being worked on by other iterations, and not to be planned:\n\n- `first`: iteration 4"
+            ),
+            "{told}"
+        );
+        assert!(!alone.describe().contains("Being worked on"));
+
+        // With everything on the base branch in hand, a new item may be
+        // planned, and the taken ones still may not.
+        let all = Candidates::beside(
+            &items,
+            &WorkHistory::default(),
+            &policy,
+            taken(&[("third", 7), ("first", 4), ("second", 5)]),
+        );
+        assert!(all.allowed.is_empty());
+        assert_eq!(
+            all.taken
+                .iter()
+                .map(|taken| taken.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+        assert_eq!(all.refuse("fresh", false, WorkKind::Feature), None);
+        assert!(
+            all.refuse("third", true, WorkKind::Feature)
+                .unwrap()
+                .contains("iteration 7")
+        );
+
+        // An item that is taken and set aside as well: what the planner
+        // hears is that it is taken.
+        let both = Candidates::beside(
+            &items,
+            &history(&[("first", 9)], None),
+            &policy,
+            taken(&[("first", 4)]),
+        );
+        assert!(
+            both.refuse("first", true, WorkKind::Bug)
+                .unwrap()
+                .contains("iteration 4")
         );
     }
 
