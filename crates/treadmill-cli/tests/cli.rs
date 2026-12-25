@@ -220,7 +220,10 @@ fn a_campaign_is_created_paused_resumed_and_verified() {
     // The state it keeps is what an engine goes on from, and `verify`
     // holds it against the journal.
     assert_eq!(verify["kept_state"], "agrees");
-    assert_eq!(snapshot["resume"]["state_version"], 1);
+    assert_eq!(
+        snapshot["resume"]["state_version"],
+        treadmill_core::STATE_VERSION
+    );
 
     // A kept state that says something else, sealed as the engine seals
     // it: only reading the journal can tell.

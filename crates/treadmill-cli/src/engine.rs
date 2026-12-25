@@ -436,8 +436,7 @@ fn describe_end(end: &TickEnd, state: &CampaignState) -> String {
             "waiting for the forge's checks on the change of iteration {}; the next look is due \
              at {until}",
             state
-                .current
-                .as_ref()
+                .current()
                 .map_or(state.next_iter, |iteration| iteration.iter)
         ),
         TickEnd::Waiting {
@@ -777,7 +776,7 @@ fn acceptable(staged: &Path, expected: Option<&str>) -> Result<(), String> {
     if info.source.is_none() {
         return Err("its campaign was never attached to a repository".to_owned());
     }
-    if let Some(open) = &state.current {
+    if let Some(open) = state.current() {
         // The engine copies its journal between two iterations only.
         return Err(format!(
             "it ends in the middle of iteration {}, and the working tree of that iteration is \

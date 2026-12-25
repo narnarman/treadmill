@@ -315,7 +315,7 @@ impl Run<'_> {
             if self.out_of_time() {
                 return Ok(TickEnd::TimeLimit);
             }
-            if self.state().current.is_none()
+            if self.state().current().is_none()
                 && self
                     .options
                     .max_iterations
@@ -447,7 +447,7 @@ impl Run<'_> {
         let Some(branch) = self.mirror.branch.clone() else {
             return Ok(false);
         };
-        let found = if self.state().current.is_some() {
+        let found = if self.state().current().is_some() {
             self.world.mirror.look(&branch)
         } else {
             // Whether or not this works, it is not tried again in this
@@ -506,7 +506,7 @@ impl Run<'_> {
     /// halted the campaign.
     pub(crate) fn mirror_at_rest(&mut self) -> Result<bool, EngineError> {
         if self.world.cancel.is_cancelled()
-            || self.state().current.is_some()
+            || self.state().current().is_some()
             || self.records == self.mirror.records
         {
             return Ok(false);
@@ -757,14 +757,12 @@ fn load(
     };
     let source = info.source.as_ref().ok_or(EngineError::NotAttached)?;
 
-    let pinned =
-        state
-            .current
-            .as_ref()
-            .and_then(|iteration| match iteration.steps.get("plan.tree") {
-                Some(StepState::Done { result }) => result.get("base")?.as_str()?.parse().ok(),
-                _ => None,
-            });
+    let pinned = state
+        .current()
+        .and_then(|iteration| match iteration.steps.get("plan.tree") {
+            Some(StepState::Done { result }) => result.get("base")?.as_str()?.parse().ok(),
+            _ => None,
+        });
     let base: Oid = match pinned {
         Some(pinned) => pinned,
         None => workspace.fetch_base()?.ok_or_else(|| {

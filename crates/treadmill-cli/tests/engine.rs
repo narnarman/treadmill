@@ -603,7 +603,9 @@ impl Bench {
             totals: state["totals"].to_string(),
             next_iteration: state["next_iter"].to_string(),
             campaign: state["status"]["state"].to_string(),
-            open_iteration: state["current"]["iter"].to_string(),
+            open_iteration: state["open"]
+                .as_object()
+                .map_or_else(|| "null".to_owned(), |open| format!("{:?}", open.keys())),
             base_files: self.git(&remote, &["ls-tree", "-r", "main"]),
             base_history: self.git(&remote, &["log", "--format=%s", "main"]),
             remote_branches: self.remote_branches(),
@@ -1842,7 +1844,7 @@ fn a_builder_at_its_usage_limit_makes_the_campaign_wait() {
     let state = &status["state"];
     assert_eq!(state["wait"]["reason"], "rate_limit", "{state}");
     assert_eq!(state["status"]["state"], "active");
-    let build = &state["current"]["phases"][BUILD];
+    let build = &state["open"]["1"]["phases"][BUILD];
     assert_eq!(build["attempt"], 1, "{build}");
     assert_eq!(
         build["suspended"],
@@ -2578,7 +2580,7 @@ fn a_stop_ends_the_running_agent_and_pauses_the_campaign() {
     assert_eq!(state["status"]["state"], "paused");
     assert_eq!(state["status"]["reason"], "maintenance");
     assert_eq!(status["request"], Value::Null);
-    let build = &state["current"]["phases"][BUILD];
+    let build = &state["open"]["1"]["phases"][BUILD];
     assert_eq!(build["attempt"], 1, "{build}");
     assert!(
         build["suspended"]
@@ -3712,7 +3714,7 @@ fn a_campaign_that_lost_its_state_directory_goes_on_from_the_copy_of_its_journal
     .unwrap();
     assert_eq!(status["state"]["status"]["state"], "halted");
     assert_eq!(status["state"]["totals"]["iterations"], 2);
-    assert!(status["state"]["current"].is_null());
+    assert!(status["state"]["open"].is_null());
 
     // The doctor says the same there, and changes nothing.
     let doctor = bench.run_with(&[(STATE_DIR, &old)], &["doctor"]);
@@ -3846,7 +3848,7 @@ fn a_restore_that_is_cut_short_leaves_a_campaign_that_starts_nothing_by_itself()
             .contains("restored from the copy of the journal"),
         "{status}"
     );
-    assert!(status["state"]["current"].is_null());
+    assert!(status["state"]["open"].is_null());
     // The pause is on record, and the next tick finds it there.
     assert_eq!(bench.events("campaign.paused").len(), 1);
     let tick = bench.ok(&["tick", "--max-iterations", "1"]);

@@ -812,7 +812,7 @@ fn render_status(
             },
         );
     }
-    match &state.current {
+    match state.current() {
         None => row(
             "iteration",
             format!("none open; the next is {}", state.next_iter),

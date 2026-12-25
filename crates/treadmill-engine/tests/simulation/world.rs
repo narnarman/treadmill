@@ -221,7 +221,7 @@ impl SimLedger {
     /// The journal has one record more.
     fn written(&self) {
         self.view.records.set(self.view.records.get() + 1);
-        self.view.open.set(self.state.current.is_some());
+        self.view.open.set(self.state.current().is_some());
         self.view.next_iter.set(self.state.next_iter);
     }
 

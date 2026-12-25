@@ -29,7 +29,7 @@ pub const MAX_STEP_KEY_LEN: usize = 128;
 /// same state. **Raise this number with every change to `apply` or to the
 /// state's fields that makes it fold old records differently**, so that
 /// states written before the change are replayed and not trusted.
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 /// Everything the engine knows about a campaign.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -39,10 +39,15 @@ pub struct CampaignState {
     pub campaign: Option<CampaignInfo>,
     /// Whether the campaign may start new work.
     pub status: CampaignStatus,
-    /// Number the next iteration will get.
+    /// Number the next iteration will get: one more than the last that
+    /// started.
     pub next_iter: u64,
-    /// The open iteration, if any.
-    pub current: Option<IterationState>,
+    /// The iterations in progress, by number. A campaign that works on one
+    /// thing at a time has at most one; one with several lanes has at most
+    /// one for each lane. The state does not know how many lanes there
+    /// are: whoever starts iterations does ([`crate::decide`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub open: BTreeMap<u64, IterationState>,
     /// What the campaign is waiting for, if anything.
     pub wait: Option<Wait>,
     /// Failure streak used by the circuit breaker.
@@ -484,7 +489,8 @@ pub enum TransitionError {
         /// Status the event needs.
         needed: &'static str,
     },
-    /// An iteration started while another was open.
+    /// Something that needs every iteration to be finished happened while
+    /// one was open.
     #[error("iteration {open} is still open")]
     IterationOpen {
         /// The open iteration.
@@ -606,6 +612,19 @@ impl CampaignState {
         Self::default()
     }
 
+    /// The open iteration with the lowest number: the only one there is in
+    /// a campaign that works on one thing at a time.
+    #[must_use]
+    pub fn current(&self) -> Option<&IterationState> {
+        self.open.values().next()
+    }
+
+    /// The open iteration with this number.
+    #[must_use]
+    pub fn iteration(&self, iter: u64) -> Option<&IterationState> {
+        self.open.get(&iter)
+    }
+
     /// Folds one event into the state.
     ///
     /// `at` is the time the event was recorded.
@@ -642,7 +661,7 @@ impl CampaignState {
             Event::CampaignAttached { repo, base } => {
                 // The working tree and the branch of an open iteration
                 // belong to the repository it started in.
-                if let Some(open) = &self.current {
+                if let Some(open) = self.current() {
                     return Err(TransitionError::IterationOpen { open: open.iter });
                 }
                 if let Some(campaign) = &mut self.campaign {
@@ -702,16 +721,14 @@ impl CampaignState {
 
             Event::IterationStarted { iter } => {
                 self.require_active(event)?;
-                if let Some(open) = &self.current {
-                    return Err(TransitionError::IterationOpen { open: open.iter });
-                }
                 if *iter != self.next_iter {
                     return Err(TransitionError::WrongIterationNumber {
                         expected: self.next_iter,
                         given: *iter,
                     });
                 }
-                self.current = Some(IterationState::new(*iter, at));
+                self.open.insert(*iter, IterationState::new(*iter, at));
+                self.next_iter = self.next_iter.saturating_add(1);
                 self.breaker.backoff_due = false;
                 self.budget.charge(
                     at,
@@ -741,6 +758,7 @@ impl CampaignState {
                     });
                 }
                 self.set_phase(
+                    *iter,
                     *phase,
                     PhaseState::Running {
                         attempt: 1,
@@ -786,6 +804,7 @@ impl CampaignState {
                 }
                 let started_at = *started_at;
                 self.set_phase(
+                    *iter,
                     *phase,
                     PhaseState::Running {
                         attempt: *attempt,
@@ -815,6 +834,7 @@ impl CampaignState {
                 };
                 let (attempt, started_at) = (*attempt, *started_at);
                 self.set_phase(
+                    *iter,
                     *phase,
                     PhaseState::Running {
                         attempt,
@@ -839,6 +859,7 @@ impl CampaignState {
                 };
                 let attempts = *attempt;
                 self.set_phase(
+                    *iter,
                     *phase,
                     PhaseState::Finished {
                         outcome: outcome.clone(),
@@ -876,6 +897,7 @@ impl CampaignState {
                     });
                 }
                 self.set_phase(
+                    *iter,
                     *phase,
                     PhaseState::Skipped {
                         reason: reason.clone(),
@@ -894,19 +916,20 @@ impl CampaignState {
                         needed: "absent, intent or failed",
                     });
                 }
-                self.set_step(key, StepState::Intent);
+                self.set_step(*iter, key, StepState::Intent);
             }
             Event::StepDone { iter, key, result } => {
                 let iteration = self.open_iteration(event, *iter)?;
                 check_step_key(iteration, key)?;
                 require_step_intent(event, iteration, key)?;
                 self.set_step(
+                    *iter,
                     key,
                     StepState::Done {
                         result: result.clone(),
                     },
                 );
-                if let Some(iteration) = &mut self.current {
+                if let Some(iteration) = self.open.get_mut(iter) {
                     iteration.step_failures.remove(key);
                 }
             }
@@ -915,12 +938,13 @@ impl CampaignState {
                 check_step_key(iteration, key)?;
                 require_step_intent(event, iteration, key)?;
                 self.set_step(
+                    *iter,
                     key,
                     StepState::Failed {
                         error: error.clone(),
                     },
                 );
-                if let Some(iteration) = &mut self.current {
+                if let Some(iteration) = self.open.get_mut(iter) {
                     let failures = iteration.step_failures.entry(key.clone()).or_insert(0);
                     *failures = failures.saturating_add(1);
                 }
@@ -940,7 +964,7 @@ impl CampaignState {
                 if iteration.disposition.is_some() {
                     return Err(TransitionError::AlreadyDisposed { iter: *iter });
                 }
-                if let Some(iteration) = &mut self.current {
+                if let Some(iteration) = self.open.get_mut(iter) {
                     iteration.disposition = Some(*disposition);
                 }
             }
@@ -959,8 +983,7 @@ impl CampaignState {
                 }
                 let planned = iteration.planned();
                 let blames_the_item = iteration.failure_blames_the_item();
-                self.current = None;
-                self.next_iter = self.next_iter.saturating_add(1);
+                self.open.remove(iter);
                 self.totals.iterations += 1;
                 if let Some((item, kind)) = planned {
                     self.work.note(&item, kind, *outcome, blames_the_item);
@@ -1049,7 +1072,7 @@ impl CampaignState {
                     (None, None) => {}
                 }
                 self.budget.charge(at, *usage);
-                if let (Some(_), Some(iteration)) = (iter, &mut self.current) {
+                if let Some(iteration) = iter.and_then(|iter| self.open.get_mut(&iter)) {
                     iteration.usage = iteration.usage.saturating_add(*usage);
                     if let Some(phase) = phase {
                         let spent = &mut iteration.phase_usage[phase.index()];
@@ -1072,10 +1095,9 @@ impl CampaignState {
             Scope::Total => self.budget.total,
             Scope::Daily => self.budget.daily(now),
             Scope::Iteration => self
-                .current
-                .as_ref()
+                .current()
                 .map_or(Usage::ZERO, |iteration| iteration.usage),
-            Scope::Phase(phase) => self.current.as_ref().map_or(Usage::ZERO, |iteration| {
+            Scope::Phase(phase) => self.current().map_or(Usage::ZERO, |iteration| {
                 iteration.phase_usage[phase.index()]
             }),
         }
@@ -1093,27 +1115,37 @@ impl CampaignState {
     }
 
     fn open_iteration(&self, event: &Event, iter: u64) -> Result<&IterationState, TransitionError> {
-        match &self.current {
-            Some(iteration) if iteration.iter == iter => Ok(iteration),
-            other => Err(TransitionError::NotTheOpenIteration {
+        self.open
+            .get(&iter)
+            .ok_or_else(|| TransitionError::NotTheOpenIteration {
                 event: event.kind(),
                 given: iter,
-                open: other.as_ref().map_or_else(
-                    || "no iteration is open".to_owned(),
-                    |iteration| format!("iteration {} is open", iteration.iter),
-                ),
-            }),
-        }
+                open: match self.open.len() {
+                    0 => "no iteration is open".to_owned(),
+                    1 => format!(
+                        "iteration {} is open",
+                        self.open.keys().next().copied().unwrap_or_default()
+                    ),
+                    _ => format!(
+                        "the open iterations are {}",
+                        self.open
+                            .keys()
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                },
+            })
     }
 
-    fn set_phase(&mut self, phase: Phase, state: PhaseState) {
-        if let Some(iteration) = &mut self.current {
+    fn set_phase(&mut self, iter: u64, phase: Phase, state: PhaseState) {
+        if let Some(iteration) = self.open.get_mut(&iter) {
             iteration.phases[phase.index()] = state;
         }
     }
 
-    fn set_step(&mut self, key: &str, state: StepState) {
-        if let Some(iteration) = &mut self.current {
+    fn set_step(&mut self, iter: u64, key: &str, state: StepState) {
+        if let Some(iteration) = self.open.get_mut(&iter) {
             iteration.steps.insert(key.to_owned(), state);
         }
     }
@@ -1490,7 +1522,7 @@ mod tests {
     fn a_merged_iteration_walks_all_four_phases() {
         let mut state = created();
         apply_all(&mut state, &full_iteration(1, Disposition::Merged));
-        assert_eq!(state.current, None);
+        assert!(state.open.is_empty());
         assert_eq!(state.next_iter, 2);
         assert_eq!(state.totals.iterations, 1);
         assert_eq!(state.totals.merged, 1);
@@ -1681,7 +1713,7 @@ mod tests {
         ));
         apply_all(&mut state, &[resume(2), resume(3), passed(1, Phase::Plan)]);
         assert_eq!(
-            state.current.as_ref().unwrap().phase(Phase::Plan),
+            state.current().unwrap().phase(Phase::Plan),
             &PhaseState::Finished {
                 outcome: PhaseOutcome::Passed,
                 attempts: 3,
@@ -1754,7 +1786,7 @@ mod tests {
     }
 
     #[test]
-    fn iteration_numbers_are_contiguous_and_exclusive() {
+    fn iteration_numbers_are_contiguous() {
         let mut state = created();
         assert_eq!(
             state.apply(T0, &Event::IterationStarted { iter: 2 }),
@@ -1764,14 +1796,142 @@ mod tests {
             })
         );
         apply_all(&mut state, &[Event::IterationStarted { iter: 1 }]);
-        assert_eq!(
-            state.apply(T0, &Event::IterationStarted { iter: 2 }),
-            Err(TransitionError::IterationOpen { open: 1 })
-        );
+        // The number is taken once the iteration has started, not once it
+        // has finished.
+        assert_eq!(state.next_iter, 2);
+        for given in [1, 3] {
+            assert_eq!(
+                state.apply(T0, &Event::IterationStarted { iter: given }),
+                Err(TransitionError::WrongIterationNumber { expected: 2, given })
+            );
+        }
         assert!(matches!(
             state.apply(T0, &started(2, Phase::Plan)),
             Err(TransitionError::NotTheOpenIteration { given: 2, .. })
         ));
+    }
+
+    #[test]
+    fn several_iterations_can_be_open_and_each_goes_its_own_way() {
+        let mut state = created();
+        apply_all(
+            &mut state,
+            &[
+                Event::IterationStarted { iter: 1 },
+                started(1, Phase::Plan),
+                Event::IterationStarted { iter: 2 },
+                started(2, Phase::Plan),
+                passed(2, Phase::Plan),
+                started(2, Phase::Build),
+            ],
+        );
+        assert_eq!(state.next_iter, 3);
+        assert_eq!(state.open.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        // What happens in one says nothing about the other.
+        assert_eq!(
+            state.iteration(1).unwrap().current_phase(),
+            Some(Phase::Plan)
+        );
+        assert_eq!(
+            state.iteration(2).unwrap().current_phase(),
+            Some(Phase::Build)
+        );
+        assert_eq!(state.iteration(3), None);
+        // The one with the lowest number is the one a campaign with a
+        // single lane would be working on.
+        assert_eq!(state.current().unwrap().iter, 1);
+        assert_eq!(state.totals.iterations, 0);
+
+        // Steps and charges land in the iteration they name.
+        apply_all(
+            &mut state,
+            &[
+                Event::StepIntent {
+                    iter: 2,
+                    key: "build.commit".into(),
+                    detail: Value::Null,
+                },
+                Event::StepFailed {
+                    iter: 2,
+                    key: "build.commit".into(),
+                    error: "no".into(),
+                },
+                Event::BudgetCharged {
+                    iter: Some(2),
+                    phase: Some(Phase::Build),
+                    usage: Usage {
+                        agent_runs: 3,
+                        ..Usage::ZERO
+                    },
+                    estimated: false,
+                    source: "test".into(),
+                },
+            ],
+        );
+        assert!(state.iteration(1).unwrap().steps.is_empty());
+        assert_eq!(state.iteration(1).unwrap().usage, Usage::ZERO);
+        let second = state.iteration(2).unwrap();
+        assert_eq!(second.step_failures.get("build.commit"), Some(&1));
+        assert_eq!(second.usage.agent_runs, 3);
+        assert_eq!(second.phase_usage[Phase::Build.index()].agent_runs, 3);
+        // A phase of the other iteration is judged by that iteration.
+        assert!(matches!(
+            state.apply(T0, &started(1, Phase::Build)),
+            Err(TransitionError::OutOfOrder { .. })
+        ));
+
+        // The later one can finish first. The earlier stays open and keeps
+        // its number; the next one gets a new number.
+        apply_all(
+            &mut state,
+            &[
+                Event::PhaseFinished {
+                    iter: 2,
+                    phase: Phase::Build,
+                    outcome: PhaseOutcome::Failed {
+                        reason: FailureKind::GateFailed,
+                        detail: "gates".into(),
+                    },
+                },
+                Event::PhaseSkipped {
+                    iter: 2,
+                    phase: Phase::Experiment,
+                    reason: "build failed".into(),
+                },
+                started(2, Phase::Feedback),
+                passed(2, Phase::Feedback),
+                Event::IterationFinished {
+                    iter: 2,
+                    outcome: IterationOutcome::Abandoned,
+                },
+            ],
+        );
+        assert_eq!(state.open.keys().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(state.next_iter, 3);
+        assert_eq!(state.totals.iterations, 1);
+        assert_eq!(state.totals.abandoned, 1);
+        let error = state.apply(T0, &started(2, Phase::Plan)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "phase.started names iteration 2, but iteration 1 is open"
+        );
+        apply_all(&mut state, &[Event::IterationStarted { iter: 3 }]);
+        let error = state.apply(T0, &started(2, Phase::Plan)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "phase.started names iteration 2, but the open iterations are 1, 3"
+        );
+        // A repository is not exchanged under any of them.
+        assert_eq!(
+            state.apply(
+                T0,
+                &Event::CampaignAttached {
+                    repo: "/srv/elsewhere.git".into(),
+                    base: "main".into(),
+                }
+            ),
+            Err(TransitionError::IterationOpen { open: 1 })
+        );
     }
 
     #[test]
@@ -1881,8 +2041,7 @@ mod tests {
         };
         let failures = |state: &CampaignState| {
             state
-                .current
-                .as_ref()
+                .current()
                 .and_then(|iteration| iteration.step_failures.get("plan.tree").copied())
         };
         assert_eq!(failures(&state), None);
@@ -1960,7 +2119,7 @@ mod tests {
                 started(1, Phase::Experiment),
             ],
         );
-        let outcome = |state: &CampaignState| state.current.as_ref().unwrap().derive_outcome();
+        let outcome = |state: &CampaignState| state.current().unwrap().derive_outcome();
         assert_eq!(outcome(&state), IterationOutcome::Abandoned);
         apply_all(&mut state, &[failed(1, Phase::Experiment)]);
         assert_eq!(outcome(&state), IterationOutcome::Rejected);
@@ -2292,7 +2451,7 @@ mod tests {
     fn the_current_phase_is_the_first_unsettled_one() {
         let mut state = created();
         apply_all(&mut state, &[Event::IterationStarted { iter: 1 }]);
-        let current = |state: &CampaignState| state.current.as_ref().unwrap().current_phase();
+        let current = |state: &CampaignState| state.current().unwrap().current_phase();
         assert_eq!(current(&state), Some(Phase::Plan));
         apply_all(&mut state, &[started(1, Phase::Plan)]);
         assert_eq!(current(&state), Some(Phase::Plan));
@@ -2358,9 +2517,19 @@ mod tests {
         );
         let json = serde_json::to_value(&state).unwrap();
         assert_eq!(json["status"]["state"], "active");
-        assert_eq!(json["current"]["phases"][0]["state"], "running");
-        assert_eq!(json["current"]["phases"][1]["state"], "pending");
-        assert_eq!(json["next_iter"], 1);
+        assert_eq!(json["open"]["1"]["phases"][0]["state"], "running");
+        assert_eq!(json["open"]["1"]["phases"][1]["state"], "pending");
+        assert_eq!(json["next_iter"], 2);
+        // A campaign at rest between iterations has no list at all, and
+        // what it wrote reads back as the same state.
+        assert!(
+            serde_json::to_value(created())
+                .unwrap()
+                .get("open")
+                .is_none()
+        );
+        let back: CampaignState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, state);
     }
 
     #[test]
@@ -2381,13 +2550,12 @@ mod tests {
             attempt,
             cause: "c".into(),
         };
-        let attempt_of =
-            |state: &CampaignState| match state.current.as_ref().unwrap().phase(Phase::Plan) {
-                PhaseState::Running {
-                    attempt, suspended, ..
-                } => (*attempt, suspended.clone()),
-                other => panic!("not running: {other:?}"),
-            };
+        let attempt_of = |state: &CampaignState| match state.current().unwrap().phase(Phase::Plan) {
+            PhaseState::Running {
+                attempt, suspended, ..
+            } => (*attempt, suspended.clone()),
+            other => panic!("not running: {other:?}"),
+        };
 
         apply_all(&mut state, std::slice::from_ref(&suspend));
         assert_eq!(
@@ -2423,7 +2591,7 @@ mod tests {
         // A suspended phase can still be closed, and steps of it recorded.
         apply_all(&mut state, &[failed(1, Phase::Plan)]);
         assert!(matches!(
-            state.current.as_ref().unwrap().phase(Phase::Plan),
+            state.current().unwrap().phase(Phase::Plan),
             PhaseState::Finished { attempts: 2, .. }
         ));
         // Only a running phase can be suspended.

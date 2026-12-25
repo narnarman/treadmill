@@ -52,22 +52,21 @@ fn check_invariants(state: &CampaignState) -> Result<(), TestCaseError> {
             + totals.broken
     );
     if state.campaign.is_none() {
-        prop_assert!(state.current.is_none());
+        prop_assert!(state.current().is_none());
         prop_assert_eq!(totals.iterations, 0);
         return Ok(());
     }
-    // Iteration numbers are contiguous: every finished one bumped the counter.
-    prop_assert_eq!(state.next_iter, totals.iterations + 1);
+    // Iteration numbers are contiguous: every one that started took the
+    // next number, and each is either finished or open.
+    let open = state.open.len() as u64;
+    prop_assert_eq!(state.next_iter, totals.iterations + open + 1);
 
     // The budget books agree with each other. Every started iteration was
     // counted once; the window is in time order and never holds more than
     // the total; an iteration never spent more than the campaign, nor a
     // phase more than its iteration.
     let spent = &state.budget;
-    prop_assert_eq!(
-        spent.total.iterations,
-        totals.iterations + u64::from(state.current.is_some())
-    );
+    prop_assert_eq!(spent.total.iterations, totals.iterations + open);
     prop_assert!(
         spent
             .window
@@ -82,63 +81,64 @@ fn check_invariants(state: &CampaignState) -> Result<(), TestCaseError> {
     prop_assert!(windowed.cost_micros <= spent.total.cost_micros);
     prop_assert!(windowed.iterations <= spent.total.iterations);
 
-    let Some(iteration) = &state.current else {
-        return Ok(());
-    };
-    prop_assert!(iteration.usage.cost_micros <= spent.total.cost_micros);
-    let by_phase: u64 = iteration
-        .phase_usage
-        .iter()
-        .map(|usage| usage.cost_micros)
-        .sum();
-    prop_assert!(by_phase <= iteration.usage.cost_micros);
-    // I5: the open iteration is the next one.
-    prop_assert_eq!(iteration.iter, state.next_iter);
+    for (number, iteration) in &state.open {
+        prop_assert!(iteration.usage.cost_micros <= spent.total.cost_micros);
+        let by_phase: u64 = iteration
+            .phase_usage
+            .iter()
+            .map(|usage| usage.cost_micros)
+            .sum();
+        prop_assert!(by_phase <= iteration.usage.cost_micros);
+        // I5: an open iteration is filed under its own number, which was
+        // given out already.
+        prop_assert_eq!(iteration.iter, *number);
+        prop_assert!(iteration.iter < state.next_iter);
 
-    // I4: at most one phase has a start without a finish.
-    let running = iteration
-        .phases
-        .iter()
-        .filter(|phase| matches!(phase, PhaseState::Running { .. }))
-        .count();
-    prop_assert!(running <= 1, "{running} phases are running");
+        // I4: at most one phase has a start without a finish.
+        let running = iteration
+            .phases
+            .iter()
+            .filter(|phase| matches!(phase, PhaseState::Running { .. }))
+            .count();
+        prop_assert!(running <= 1, "{running} phases are running");
 
-    // I3: phases are touched strictly in order.
-    for phase in Phase::ALL {
-        let state_of = iteration.phase(phase);
-        let earlier = &iteration.phases[..phase.index()];
-        if !matches!(state_of, PhaseState::Pending) {
-            prop_assert!(
-                earlier.iter().all(PhaseState::is_settled),
-                "{phase} is {} before its predecessors settled",
-                state_of.name()
-            );
-        }
-        match state_of {
-            PhaseState::Running { .. } | PhaseState::Finished { .. }
-                if phase != Phase::Feedback =>
-            {
+        // I3: phases are touched strictly in order.
+        for phase in Phase::ALL {
+            let state_of = iteration.phase(phase);
+            let earlier = &iteration.phases[..phase.index()];
+            if !matches!(state_of, PhaseState::Pending) {
                 prop_assert!(
-                    earlier.iter().all(PhaseState::has_passed),
-                    "{phase} ran although an earlier phase did not pass"
+                    earlier.iter().all(PhaseState::is_settled),
+                    "{phase} is {} before its predecessors settled",
+                    state_of.name()
                 );
             }
-            PhaseState::Skipped { .. } => {
-                prop_assert!(phase != Phase::Feedback, "feedback was skipped");
-                prop_assert!(
-                    !earlier.iter().all(PhaseState::has_passed),
-                    "{phase} was skipped although everything before it passed"
-                );
+            match state_of {
+                PhaseState::Running { .. } | PhaseState::Finished { .. }
+                    if phase != Phase::Feedback =>
+                {
+                    prop_assert!(
+                        earlier.iter().all(PhaseState::has_passed),
+                        "{phase} ran although an earlier phase did not pass"
+                    );
+                }
+                PhaseState::Skipped { .. } => {
+                    prop_assert!(phase != Phase::Feedback, "feedback was skipped");
+                    prop_assert!(
+                        !earlier.iter().all(PhaseState::has_passed),
+                        "{phase} was skipped although everything before it passed"
+                    );
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
 
-    if iteration.disposition.is_some() {
-        prop_assert!(!matches!(
-            iteration.phase(Phase::Feedback),
-            PhaseState::Pending
-        ));
+        if iteration.disposition.is_some() {
+            prop_assert!(!matches!(
+                iteration.phase(Phase::Feedback),
+                PhaseState::Pending
+            ));
+        }
     }
     Ok(())
 }
@@ -208,7 +208,7 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                 // The pause after a failed iteration: it lies in the future
                 // and only ever comes between iterations.
                 prop_assert!(*until > now);
-                prop_assert!(state.current.is_none());
+                prop_assert!(state.current().is_none());
                 prop_assert!(state.breaker.backoff_due);
             }
             Action::Pause { .. } => {
@@ -219,7 +219,7 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                     "a campaign without budgets and with a sound base branch was paused by the \
                      engine"
                 );
-                prop_assert!(state.current.is_none());
+                prop_assert!(state.current().is_none());
             }
             Action::Halt {
                 reason:
@@ -330,8 +330,7 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                 _ => {
                     let key = format!("{phase}.effect");
                     let already_done = state
-                        .current
-                        .as_ref()
+                        .current()
                         .and_then(|iteration| iteration.steps.get(&key))
                         .is_some_and(|step| matches!(step, StepState::Done { .. }));
                     if !already_done {
@@ -355,8 +354,7 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                         )?;
                     }
                     let undisposed = state
-                        .current
-                        .as_ref()
+                        .current()
                         .is_some_and(|iteration| iteration.disposition.is_none());
                     if phase == Phase::Feedback && undisposed {
                         let disposition = match choice % 4 {
