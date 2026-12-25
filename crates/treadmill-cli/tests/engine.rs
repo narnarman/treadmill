@@ -1743,9 +1743,14 @@ fn a_builder_that_leaves_a_program_a_large_file_or_a_link_outside_is_stopped_bef
             build["detail"],
             format!("a kind of file that is not pushed: {found}; nothing was pushed")
         );
-        // The credentials were looked for as well, and there were none.
-        let scan = bench.step(iter, "build.scan");
-        assert_eq!(scan["findings"], json!([]), "{scan}");
+        // It was told, and given another chance, before that was the end.
+        let check = bench.step(iter, "build.check.1");
+        assert_eq!(check["verdict"], "fail", "{check}");
+        let told = check["summary"].as_str().unwrap();
+        assert!(
+            told.contains(found) && told.contains(".gitignore"),
+            "{told}"
+        );
     }
     // Nothing reached the remote: not a branch, not an object.
     assert_eq!(objects(&bench), before);
@@ -1826,6 +1831,83 @@ fn a_change_that_leans_on_an_ignored_file_is_not_merged() {
         ),
         "{finished}"
     );
+}
+
+#[test]
+fn build_output_that_nothing_ignores_is_kept_out_once_the_builder_is_told() {
+    let bench = Bench::new(&Cast::builder("compiler"));
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    let first = bench.step(1, "build.check.1");
+    assert_eq!(first["files"][0]["rule"], "executable-binary", "{first}");
+    assert_eq!(bench.step(1, "build.check.2")["verdict"], "pass");
+    assert_eq!(bench.outcomes(), ["merged"]);
+    assert_eq!(bench.on_base(".gitignore").as_deref(), Some("out/\n"));
+    assert!(bench.on_base("src/task-000001.txt").is_some());
+    for output in ["out/program", "out/notes"] {
+        assert!(bench.on_base(output).is_none(), "{output}");
+    }
+}
+
+#[test]
+fn a_program_in_the_only_attempt_there_is_is_named_as_the_reason() {
+    let bench = Bench::new(&Cast {
+        loop_keys: "max_agent_attempts = 1\n",
+        ..Cast::builder("compiler")
+    });
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    let build = bench.outcome(1, "build");
+    assert_eq!(build["reason"], "file_refused", "{build}");
+    assert!(bench.changes().is_empty());
+}
+
+#[test]
+fn what_an_agent_adds_to_the_backlog_is_not_a_persons_wish() {
+    let bench = Bench::new(&Cast {
+        feedback: "claimant".to_owned(),
+        ..Cast::all("good")
+    });
+    // One that a person did ask for is there already.
+    let seed = bench.path("seed");
+    fs::create_dir_all(seed.join(".treadmill/backlog")).unwrap();
+    fs::write(
+        seed.join(".treadmill/backlog/asked.md"),
+        "+++\nid = \"asked\"\ntitle = \"Asked\"\nkind = \"feature\"\n\
+         status = \"blocked\"\nsource = \"human\"\n+++\n\nPlease.\n",
+    )
+    .unwrap();
+    bench.git(&seed, &["add", "--all"]);
+    bench.git(&seed, &["commit", "--quiet", "--message", "an item"]);
+    bench.git(
+        &seed,
+        &["push", "--quiet", bench.remote().to_str().unwrap(), "main"],
+    );
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged"]);
+    for item in ["silent", "loud"] {
+        let text = bench
+            .on_base(&format!(".treadmill/backlog/{item}.md"))
+            .unwrap();
+        assert!(text.contains("source = \"ideation\"\n"), "{text}");
+        assert!(!text.contains("human"), "{text}");
+    }
+    assert_eq!(
+        bench.step(1, "feedback.report")["sources"],
+        json!([
+            ".treadmill/backlog/asked.md",
+            ".treadmill/backlog/loud.md",
+            ".treadmill/backlog/silent.md"
+        ])
+    );
+    // The person's item was changed, and is still the person's.
+    let asked = bench.on_base(".treadmill/backlog/asked.md").unwrap();
+    assert!(asked.contains("source = \"human\"\n"), "{asked}");
+    assert!(asked.contains("Taken."), "{asked}");
+
+    // The next one changes them. They stay what they were.
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    let text = bench.on_base(".treadmill/backlog/loud.md").unwrap();
+    assert!(text.contains("source = \"ideation\"\n"), "{text}");
+    assert!(text.contains("Said again."), "{text}");
 }
 
 #[test]

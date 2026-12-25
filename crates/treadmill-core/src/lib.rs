@@ -53,7 +53,7 @@ mod verdict;
 
 pub use backlog::{
     BacklogError, BacklogItem, DEFAULT_PRIORITY, FENCE, ItemSource, ItemStatus, MAX_ITEM_BYTES,
-    is_item_file, set_status,
+    is_item_file, set_source, set_status,
 };
 pub use backoff::Backoff;
 pub use budget::{

@@ -1112,6 +1112,37 @@ fn a_working_tree_cannot_say_that_it_belongs_to_another_repository() {
 }
 
 #[test]
+fn what_an_earlier_look_recorded_is_let_go_when_it_is_ignored_since() {
+    let fixture = Fixture::new();
+    let (tree, _) = fixture.worktree();
+    // In a commit, and ignored: it stays, as git has it.
+    write(&tree, "kept.log", "one\n");
+    fixture.raw(&tree, &["add", "--force", "kept.log"]);
+    fixture.raw(&tree, &["commit", "--quiet", "-m", "Keep a log"]);
+
+    write(&tree, "src.txt", "work\n");
+    for number in 0..450 {
+        write(&tree, &format!("out dir/{number}.o"), "output\n");
+    }
+    let everything = fixture.git.stage_all(&tree).unwrap();
+    let ignore = fs::read_to_string(tree.join(".gitignore")).unwrap() + "/out dir/\n";
+    write(&tree, ".gitignore", &ignore);
+    write(&tree, "kept.log", "two\n");
+    let work = fixture.git.stage_all(&tree).unwrap();
+    assert_ne!(everything, work);
+    assert_eq!(
+        fixture.raw(&tree, &["ls-tree", "-r", "--name-only", work.as_str()]),
+        ".gitignore\nREADME.md\nkept.log\nsrc.txt"
+    );
+    assert_eq!(
+        fixture.raw(&tree, &["show", &format!("{work}:kept.log")]),
+        "two"
+    );
+    // The files themselves are not touched.
+    assert!(tree.join("out dir/449.o").is_file());
+}
+
+#[test]
 fn a_tracked_repository_stays_tracked_when_it_is_ignored_too() {
     let fixture = Fixture::new();
     let (tree, _) = fixture.worktree();

@@ -698,7 +698,8 @@ $ treadmill history
 …  build failed, file_refused: a kind of file that is not pushed: target/app (executable-binary); nothing was pushed
 ```
 
-- **빌드 산출물이 걸리면 `.gitignore`를 본다.** 엔진은 워크트리에 생긴 것 가운데 git이 무시하지 않는 것을 모두 커밋에 넣는다. 빌드가 만든 프로그램이 무시 목록에 없으면 여기서 걸린다.
+- **시작하기 전에 `.gitignore`를 만들어 둔다.** 엔진은 워크트리에 생긴 것 가운데 git이 무시하지 않는 것을 모두 커밋에 넣는다. `target/`, `node_modules/`, `dist/` 같은 산출물 폴더를 base의 `.gitignore`에 적는다. 한 번 병합된 산출물은 나중에 지워도 git의 이력에 남는다.
+- **빌드가 만든 프로그램이 걸리면 에이전트에게 먼저 알린다.** 만들기의 확인에서 걸리면 게이트를 돌리지 않고, 걸린 파일의 이름과 `.gitignore`에 적으라는 말을 다음 시도에 준다. 시도를 다 써도 그대로면 이터레이션이 `file_refused`로 끝난다.
 - **실행 비트가 선 스크립트는 걸리지 않는다.** 보는 것은 파일의 내용이다.
 - **레포에 원래 있던 것은 세지 않는다.** 이미 들어 있는 바이너리를 고치는 변경은 지나간다. 새로 넣는 것만 걸린다.
 - **큰 이미지나 데이터를 넣어야 하는 레포**는 `[merge] max_binary_bytes`를 올린다. 프로그램과 밖을 가리키는 링크는 끌 수 없다. 그런 파일은 사람이 직접 커밋한다.

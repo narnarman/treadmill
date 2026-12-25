@@ -236,6 +236,12 @@ impl Run<'_> {
                     });
             }
             if let Some(stall) = stall {
+                if let Some(refused) = refused_text(&check) {
+                    return Err(Flow::failed(
+                        FailureKind::FileRefused,
+                        format!("{refused}; nothing was pushed"),
+                    ));
+                }
                 return Err(Flow::failed(
                     FailureKind::NoProgress,
                     format!("after {}: {stall}", counted(attempt)),
@@ -244,6 +250,12 @@ impl Run<'_> {
             last = Some(check);
         }
 
+        if let Some(refused) = last.as_ref().and_then(refused_text) {
+            return Err(Flow::failed(
+                FailureKind::FileRefused,
+                format!("{refused}; nothing was pushed"),
+            ));
+        }
         let empty = last
             .as_ref()
             .is_some_and(|check| check["verdict"].as_str() == Some("empty"));
@@ -303,6 +315,28 @@ impl Run<'_> {
         let workspace = self.world.workspace;
         // A tree that was lost with its disk comes back from the snapshot.
         workspace.ensure_tree(iter, base)?;
+        // A kind of file that is not pushed ends the iteration before the
+        // push. The builder hears of it here, while it can still do
+        // something about it; more often than not it is build output.
+        let scan = self.scan(base, tree)?;
+        if let Some(refused) = refused_text(&scan) {
+            return Ok(json!({
+                "tree": tree.as_str(),
+                "verdict": "fail",
+                "failure": Fingerprint::of(&["refused", &refused]).to_string(),
+                "gates": "not run",
+                "files": scan["files"],
+                "summary": clip(
+                    &format!(
+                        "The gates were not run, because the change holds {refused}.\n\nThe \
+                         engine takes every file in this directory that `.gitignore` does not \
+                         exclude. If these files are the output of a build or a tool, add the \
+                         directory they are in to `.gitignore`. If not, remove them."
+                    ),
+                    4000,
+                ),
+            }));
+        }
         // The gates see what the builder left and nothing else, also when
         // an engine that died ran them before and they left files behind.
         workspace.reset_to(iter, tree)?;

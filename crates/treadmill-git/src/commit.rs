@@ -1,6 +1,7 @@
 //! Staging, committing and merging in a working tree, and building a squash
 //! commit without one.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
@@ -82,11 +83,14 @@ impl Git {
     ///
     /// The id is a fingerprint of the state of the code: two working trees
     /// with the same content give the same id, whatever happened in between.
+    /// So a file that an earlier look recorded, and that `.gitignore`
+    /// excludes by now, is not part of it, unless the last commit has it.
     ///
     /// # Errors
     ///
     /// Returns an error when git fails.
     pub fn stage_all(&self, worktree: &Path) -> Result<Oid, Error> {
+        self.forget_ignored(worktree)?;
         let nested = self.forget_nested(worktree)?;
         self.run_ok(worktree, &["add", "--all", "--", "."], Reach::Local)?;
         self.recall_nested(worktree, &nested)?;
@@ -95,6 +99,50 @@ impl Git {
             .text()
             .parse()
             .map_err(|_| output.unexpected("not an object id"))
+    }
+
+    /// Takes files out of the index that `.gitignore` excludes and that the
+    /// last commit does not have. Git goes on tracking what is in the index
+    /// whatever `.gitignore` says; what is there without being committed
+    /// was put there by an earlier look at the tree.
+    fn forget_ignored(&self, worktree: &Path) -> Result<(), Error> {
+        let listed = self.run_ok(
+            worktree,
+            &[
+                "ls-files",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ],
+            Reach::Local,
+        )?;
+        if listed.stdout.is_empty() {
+            return Ok(());
+        }
+        let committed = self.run_ok(
+            worktree,
+            &["ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"],
+            Reach::Local,
+        )?;
+        let committed: HashSet<&[u8]> = committed.stdout.split(|byte| *byte == 0).collect();
+        let gone: Vec<&[u8]> = listed
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty() && !committed.contains(path))
+            .collect();
+        // So many at a time that the command line stays well below what a
+        // system takes.
+        for some in gone.chunks(200) {
+            let mut args: Vec<&OsStr> = vec![
+                "update-index".as_ref(),
+                "--force-remove".as_ref(),
+                "--".as_ref(),
+            ];
+            args.extend(some.iter().map(|path| OsStr::from_bytes(path)));
+            self.run_ok(worktree, &args, Reach::Local)?;
+        }
+        Ok(())
     }
 
     /// Takes repositories that lie inside the working tree out of the index

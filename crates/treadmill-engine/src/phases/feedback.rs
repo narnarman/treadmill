@@ -108,9 +108,9 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use treadmill_core::{
-    Concern, Disposition, Event, FailureKind, ItemStatus, MAX_ITEM_BYTES, MergeDecision,
-    MergeInput, Phase, PhaseOutcome, PhaseState, StepState, Timestamp, WAIT_CHECKS, evaluate,
-    set_status,
+    BacklogItem, Concern, Disposition, Event, FailureKind, ItemSource, ItemStatus, MAX_ITEM_BYTES,
+    MergeDecision, MergeInput, PathChange, Phase, PhaseOutcome, PhaseState, StepState, Timestamp,
+    WAIT_CHECKS, evaluate, set_source, set_status,
 };
 use treadmill_forge::{
     ChangeId, ChangeSpec, ChangeState, CheckState, Forge as _, ForgeError, MergeRequest,
@@ -586,9 +586,67 @@ impl Run<'_> {
                 }
             }
         };
+        let sources = self.set_sources(iter)?;
         // The plan stays what was accepted.
         workspace.write(iter, &names::plan_file(iter), accepted.text.as_bytes())?;
-        Ok(json!({"written_by_engine": missing, "item": item}))
+        Ok(json!({"written_by_engine": missing, "item": item, "sources": sources}))
+    }
+
+    /// Writes into the backlog items that this iteration's agents added
+    /// where they come from, and puts it back in those they changed.
+    /// Returns the files it had to correct.
+    ///
+    /// The source decides what is worked on first, and an item without one
+    /// counts as a person's. What an agent thought of is not, whatever the
+    /// agent says.
+    fn set_sources(&self, iter: u64) -> Result<Vec<String>, Flow> {
+        let workspace = self.world.workspace;
+        let base = self.base()?;
+        let tree = workspace.snapshot(iter)?;
+        let prefix = format!("{BACKLOG_DIR}/");
+        let source_of = |bytes: Vec<u8>| {
+            let text = String::from_utf8(bytes).ok()?;
+            let (item, _) = BacklogItem::parse(&text).ok()?;
+            Some((item.id, item.source))
+        };
+        let mut before = Vec::new();
+        let mut written = Vec::new();
+        for changed in workspace.diff(&base, &tree)? {
+            if !changed.path.starts_with(&prefix) {
+                continue;
+            }
+            if changed.change != PathChange::Added {
+                before.extend(workspace.file_at(&base, &changed.path)?.and_then(source_of));
+            }
+            if changed.change != PathChange::Deleted {
+                written.push(changed.path);
+            }
+        }
+        let mut corrected = Vec::new();
+        for path in written {
+            let text = workspace
+                .read(iter, &path, MAX_ITEM_BYTES)?
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            let Some(text) = text else {
+                continue;
+            };
+            // What is no valid item cannot be chosen, and is left alone.
+            let Ok((item, _)) = BacklogItem::parse(&text) else {
+                continue;
+            };
+            let source = before
+                .iter()
+                .find(|(id, _)| *id == item.id)
+                .map_or(ItemSource::Ideation, |(_, source)| *source);
+            match set_source(&text, source) {
+                Ok(edited) if edited != text => {
+                    workspace.write(iter, &path, edited.as_bytes())?;
+                    corrected.push(path);
+                }
+                _ => {}
+            }
+        }
+        Ok(corrected)
     }
 
     /// Whether a passing judgement on record covers `head`.

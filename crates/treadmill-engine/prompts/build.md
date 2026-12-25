@@ -27,6 +27,9 @@ what works in this repository and what does not:
 - Do not touch the engine's own files: `treadmill.toml`, `.treadmill/`
   (other than what the plan says), CI configuration, or tool settings.
 - Never write credentials into files.
+- Every file here that `.gitignore` does not exclude becomes part of the
+  change. Build output, downloaded packages and caches must not: when a tool
+  leaves such files and `.gitignore` does not cover them, add them to it.
 
 ## The gates
 
