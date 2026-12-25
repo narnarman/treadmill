@@ -271,6 +271,7 @@ pub fn run_experiments(
                     stderr: file("stderr"),
                     max_bytes: CAPTURE_BYTES,
                 },
+                confinement: None,
             };
             let spec = run.sandbox.wrap(spec, &[run.workdir, &trial_dir]);
             let outcome =

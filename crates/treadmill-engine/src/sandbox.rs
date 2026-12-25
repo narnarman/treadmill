@@ -159,6 +159,7 @@ pub fn check(
             stderr: file("stderr"),
             max_bytes: CHECK_NOTE_BYTES,
         },
+        confinement: None,
     };
     // First whether the group holds what was asked of it, then whether a
     // command runs confined in such a group.

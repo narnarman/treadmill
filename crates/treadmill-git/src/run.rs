@@ -305,6 +305,13 @@ const FIXED_SETTINGS: &[&str] = &[
     "gc.auto=0",
     "gc.autoDetach=false",
     "maintenance.auto=false",
+    // No command goes on into a repository inside the working tree, whatever
+    // the settings of the machine's user say: git run in there would go by
+    // that repository's configuration, which an agent can have written.
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    "push.recurseSubmodules=no",
+    "diff.ignoreSubmodules=dirty",
     // Plain, stable output.
     "core.quotePath=false",
     "color.ui=false",
@@ -478,6 +485,7 @@ impl Git {
                 stderr: stderr_file.clone(),
                 max_bytes: MAX_OUTPUT,
             },
+            confinement: None,
         };
 
         let outcome = treadmill_proc::run(&spec, &self.cancel);

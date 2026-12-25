@@ -887,8 +887,6 @@ pub(crate) fn restore(
     if std::fs::read_dir(&ledger_dir).is_ok_and(|mut entries| entries.next().is_some()) {
         return Err(occupied());
     }
-    std::fs::create_dir_all(root)
-        .map_err(CliError::io(format!("cannot create {}", root.display())))?;
     let lock = RunLock::try_acquire(root)
         .map_err(CliError::io(format!("cannot lock {}", root.display())))?
         .ok_or_else(|| CliError::Busy {

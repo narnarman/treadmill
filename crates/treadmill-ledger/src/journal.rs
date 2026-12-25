@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::atomic::sync_dir;
+use crate::atomic::{create_private_dir, sync_dir};
 use crate::error::{BoxError, Error};
 use crate::hash::ChainHash;
 use crate::record::{self, DecodeError, Fragment, Record};
@@ -629,7 +629,7 @@ impl Journal {
         after_anchor: bool,
         visit: impl FnMut(&Record) -> Result<(), BoxError>,
     ) -> Result<(Self, OpenReport), Error> {
-        fs::create_dir_all(dir).map_err(Error::io(format!("cannot create {}", dir.display())))?;
+        create_private_dir(dir).map_err(Error::io(format!("cannot create {}", dir.display())))?;
         let segments = list_segments(dir)?;
         let scanned = match anchor {
             Some(anchor) if after_anchor => scan_after(&segments, anchor, visit)?,

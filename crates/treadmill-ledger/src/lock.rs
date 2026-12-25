@@ -4,6 +4,8 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::atomic::create_private_dir;
+
 const LOCK_FILE: &str = "lock";
 
 /// An exclusive advisory lock on a state directory.
@@ -35,7 +37,7 @@ impl RunLock {
     /// Returns an error when the directory or the lock file cannot be created
     /// or locking fails for a reason other than contention.
     pub fn try_acquire(state_dir: &Path) -> io::Result<Option<Self>> {
-        fs::create_dir_all(state_dir)?;
+        create_private_dir(state_dir)?;
         let path = state_dir.join(LOCK_FILE);
         let mut file = OpenOptions::new()
             .read(true)

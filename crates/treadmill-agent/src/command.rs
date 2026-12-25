@@ -434,6 +434,7 @@ impl Executor for CommandExecutor {
                 stderr: files.stderr.clone(),
                 max_bytes: TRANSCRIPT_BYTES,
             },
+            confinement: None,
         };
         // Confined, the program sees the working tree and, of the record
         // of the call, only what it is handed: the prompt to read, and the

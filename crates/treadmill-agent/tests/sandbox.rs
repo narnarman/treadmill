@@ -117,6 +117,7 @@ fn bwrap_runs() -> bool {
             stderr: machine.out.join("probe.err"),
             max_bytes: 4096,
         },
+        confinement: None,
     };
     let why = match treadmill_proc::run(&machine.sandbox().wrap(spec, &[]), &Cancel::new()) {
         Ok(outcome) if outcome.end == (End::Exited { code: 0 }) => return true,

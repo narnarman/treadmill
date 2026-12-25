@@ -1,14 +1,31 @@
 //! Replacing a file so that readers see the old or the new content, never a
 //! mixture.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Flushes a directory entry change (create, rename, unlink) to disk.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+/// Makes the directory `dir`, for its owner alone, and what is missing
+/// above it. One that is there already is left as it is: who may read it is
+/// then somebody's decision.
+///
+/// A campaign's directory holds the journal, a clone of the repository and
+/// what the agents said, none of which is for the other users of a machine.
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        made => made,
+    }
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -63,6 +80,34 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_directory_it_makes_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("above").join("campaign");
+        create_private_dir(&made).unwrap();
+        assert_eq!(mode(&made), 0o700);
+
+        // Opened up by somebody since: that stands.
+        fs::set_permissions(&made, fs::Permissions::from_mode(0o750)).unwrap();
+        create_private_dir(&made).unwrap();
+        assert_eq!(mode(&made), 0o750);
+
+        // A link to a directory is as good as one; a file is not.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        create_private_dir(&link).unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        create_private_dir(&file).unwrap_err();
+    }
 
     #[test]
     fn creates_and_replaces() {

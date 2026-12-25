@@ -431,6 +431,7 @@ fn run_gate(
                 stderr: file("stderr"),
                 max_bytes: CAPTURE_BYTES,
             },
+            confinement: None,
         };
         let spec = run.sandbox.wrap(spec, &[run.workdir]);
         let outcome =

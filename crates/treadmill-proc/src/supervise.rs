@@ -19,7 +19,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, waitid};
 
 use crate::capture::{CaptureWriter, StreamReport};
-use crate::group::{group_has_live_members, signal_group};
+use crate::group::{group_has_live_members, is_running, signal_group};
 
 /// How often the supervisor looks at the cancel flag and the readers look at
 /// the stop flag when nothing else wakes them.
@@ -187,6 +187,15 @@ pub struct Spec {
     pub limits: Limits,
     /// See [`Capture`].
     pub capture: Capture,
+    /// Where a confinement leaves word of its first process. Set by
+    /// [`Sandbox::wrap`](crate::Sandbox::wrap), `None` for everybody else.
+    ///
+    /// The program that sets up a confinement ends as soon as the child
+    /// has, and what the child left running is killed a moment later. In
+    /// that moment it could still change what the child wrote, under the
+    /// eyes of whoever reads it. With this, [`run`] returns only once the
+    /// first process is gone, and the kernel lets that one go last.
+    pub confinement: Option<PathBuf>,
 }
 
 /// Why the child's run ended.
@@ -393,6 +402,11 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Result<Outcome, Error> {
         command.current_dir(cwd);
     }
 
+    if let Some(word) = &spec.confinement {
+        // Word of an earlier run is not to be taken for this one's.
+        let _ = std::fs::remove_file(word);
+    }
+
     let started = Instant::now();
     let mut child = command.spawn().map_err(|source| Error::Spawn {
         program: spec.program.clone(),
@@ -445,6 +459,25 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Result<Outcome, Error> {
         thread::sleep(Duration::from_millis(5));
     }
 
+    if let Some(word) = &spec.confinement {
+        let first = std::fs::read(word)
+            .ok()
+            .and_then(|said| first_process(&said));
+        let _ = std::fs::remove_file(word);
+        // Without a first process the confinement was never set up, and
+        // nothing ran in it.
+        if let Some(pid) = first {
+            let until = Instant::now() + UNKILLABLE_AFTER;
+            while is_running(pid) {
+                if Instant::now() >= until {
+                    stop.store(true, Ordering::SeqCst);
+                    return Err(Error::Unkillable { pid });
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     // With the group gone the pipes close by themselves, unless a process
     // that escaped the group still holds them. Do not wait for that one.
     let drain_until = Instant::now() + spec.limits.drain_timeout;
@@ -479,6 +512,18 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Result<Outcome, Error> {
         needed_kill,
         leftover,
     })
+}
+
+/// The process id in what bubblewrap says with `--info-fd`: a JSON object
+/// with a number named `child-pid`.
+fn first_process(said: &[u8]) -> Option<i32> {
+    let said = std::str::from_utf8(said).ok()?;
+    let (_, after) = said.split_once("\"child-pid\"")?;
+    let number = after.trim_start().strip_prefix(':')?.trim_start();
+    let end = number
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(number.len());
+    number[..end].parse().ok().filter(|pid| *pid > 1)
 }
 
 struct Threads {
@@ -684,6 +729,31 @@ fn watch(
                     needed_kill: kill_sent.is_some(),
                 };
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_process;
+
+    #[test]
+    fn the_first_process_is_read_from_what_bubblewrap_says() {
+        for (said, pid) in [
+            ("{\n    \"child-pid\": 4711\n}\n", Some(4711)),
+            (
+                "{\n    \"child-pid\": 4711,\n    \"net-namespace\": 4026531840\n}\n",
+                Some(4711),
+            ),
+            // It ended before it had said anything, or in the middle.
+            ("", None),
+            ("{\n    \"child-p", None),
+            ("{\n    \"child-pid\":", None),
+            ("{ \"child-pid\": -1 }", None),
+            ("{ \"child-pid\": 1 }", None),
+            ("{ \"child-pid\": 99999999999 }", None),
+        ] {
+            assert_eq!(first_process(said.as_bytes()), pid, "{said}");
         }
     }
 }

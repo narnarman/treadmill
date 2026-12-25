@@ -45,6 +45,7 @@ fn sh(dir: &Path, script: &str) -> Spec {
             stderr: dir.join("stderr"),
             max_bytes: 1024 * 1024,
         },
+        confinement: None,
     }
 }
 
@@ -624,4 +625,40 @@ fn one_cancel_flag_ends_every_child_that_watches_it() {
     });
 
     assert_eq!(ends, vec![End::Cancelled; 4]);
+}
+
+/// The program that sets up a confinement can end before the confinement
+/// has. Here a helper in a session of its own stands in for the first
+/// process of one: it is out of reach of the group's signals.
+#[test]
+fn a_run_is_over_only_when_the_first_process_of_its_confinement_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let word = dir.path().join("word");
+    let last = dir.path().join("last");
+    let mut spec = sh(
+        dir.path(),
+        &format!(
+            "setsid sh -c 'echo \"{{ \\\"child-pid\\\": $$ }}\" > {word}.new; mv {word}.new {word}; \
+             sleep 1; echo done > {last}' >/dev/null 2>&1 </dev/null & \
+             while ! test -e {word}; do sleep 0.01; done; exit 3",
+            word = word.display(),
+            last = last.display(),
+        ),
+    );
+    spec.confinement = Some(word.clone());
+    let outcome = run(&spec, &Cancel::new()).unwrap();
+    assert_eq!(outcome.end, End::Exited { code: 3 });
+    assert_eq!(text(&last), "done\n");
+    assert!(!word.exists());
+
+    // Where nothing was said there is nothing to wait for, and what an
+    // earlier run said does not count.
+    fs::write(
+        &word,
+        format!("{{ \"child-pid\": {} }}", std::process::id()),
+    )
+    .unwrap();
+    let mut spec = sh(dir.path(), "exit 0");
+    spec.confinement = Some(word);
+    assert!(run(&spec, &Cancel::new()).unwrap().end.success());
 }
