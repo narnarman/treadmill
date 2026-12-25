@@ -302,7 +302,7 @@ impl Run<'_> {
     }
 
     pub(crate) fn iteration(&self) -> Option<&IterationState> {
-        self.state().current.as_ref()
+        self.state().current()
     }
 
     /// Records one event.

@@ -328,7 +328,7 @@ impl Run {
         }
         if report.iterations > 0
             && about_the_copy.is_empty()
-            && self.ledger.state().current.is_none()
+            && self.ledger.state().current().is_none()
             && copy.foreign == 0
         {
             assert_eq!(
@@ -390,7 +390,7 @@ impl Run {
     fn drive(&mut self, iterations: u64) -> End {
         let limit = self.ticks + 400 * iterations + 1_000;
         loop {
-            if self.ledger.state().current.is_none() && self.finished() >= iterations {
+            if self.ledger.state().current().is_none() && self.finished() >= iterations {
                 return End::Finished;
             }
             assert!(
@@ -2426,7 +2426,7 @@ fn a_request_made_between_ticks_pauses_before_anything_starts() {
     });
     assert_eq!(run.drive(1), End::Paused);
     assert_eq!(run.finished(), 0);
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
     match &run.ledger.state().status {
         CampaignStatus::Paused { reason, .. } => assert_eq!(reason, "maintenance"),
         other => panic!("{other:?}"),
@@ -2782,7 +2782,7 @@ fn what_was_written_between_ticks_is_copied_before_the_next_iteration_starts() {
     run.options.time_limit = Some(Duration::from_secs(30));
     let report = run.tick().unwrap();
     assert_eq!(report.end, TickEnd::TimeLimit);
-    assert!(run.ledger.state().current.is_some());
+    assert!(run.ledger.state().current().is_some());
     // The copy got what was there when the tick began, and nothing of the
     // iteration that is open.
     assert!(run.records() > before);
@@ -2793,7 +2793,7 @@ fn what_was_written_between_ticks_is_copied_before_the_next_iteration_starts() {
     let report = run.tick().unwrap();
     assert_eq!(report.end, TickEnd::TimeLimit);
     assert_eq!(report.warnings, Vec::<String>::new());
-    assert!(run.ledger.state().current.is_some());
+    assert!(run.ledger.state().current().is_some());
     assert_eq!(run.sim.inner.borrow().mirror_pushes, pushes);
     assert_eq!(run.copy().ours, before);
 
@@ -2865,7 +2865,7 @@ fn a_copy_that_cannot_be_written_is_a_warning_and_holds_nothing_up() {
     let before = run.records();
     let report = run.tick().unwrap();
     assert_eq!(report.warnings, Vec::<String>::new());
-    assert!(run.ledger.state().current.is_some());
+    assert!(run.ledger.state().current().is_some());
     assert_eq!(run.copy().ours, before);
 }
 
@@ -2898,7 +2898,7 @@ fn a_campaign_that_was_taken_up_somewhere_else_halts_before_it_starts_anything()
     // touched, and the copy is the other engine's still.
     assert_eq!(run.ledger.recorded, recorded + 1);
     assert_eq!(run.finished(), 1);
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
     assert_eq!(run.calls(2, Phase::Plan), 0);
     assert_eq!(run.sim.picture(), world);
     assert_eq!(run.copy(), copy);
@@ -2921,7 +2921,7 @@ fn a_campaign_taken_up_while_an_iteration_is_open_halts_where_it_stands() {
     assert_eq!(run.drive(1), End::Finished);
     run.options.time_limit = Some(Duration::from_secs(30));
     run.tick().unwrap();
-    assert!(run.ledger.state().current.is_some());
+    assert!(run.ledger.state().current().is_some());
 
     run.sim.somebody_takes_the_campaign_up();
     let (copy, world, recorded) = (run.copy(), run.sim.picture(), run.ledger.recorded);
@@ -2932,7 +2932,7 @@ fn a_campaign_taken_up_while_an_iteration_is_open_halts_where_it_stands() {
     // The iteration stays open, as far as it had got: no agent was called
     // for it again, and nothing of it reached the base branch.
     assert_eq!(run.ledger.recorded, recorded + 1);
-    assert!(run.ledger.state().current.is_some());
+    assert!(run.ledger.state().current().is_some());
     assert_eq!(run.finished(), 1);
     assert_eq!(
         run.calls(2, Phase::Plan) + run.calls(2, Phase::Build),
@@ -2948,7 +2948,7 @@ fn a_copy_somebody_else_wrote_to_during_an_iteration_halts_the_campaign_after_it
     assert_eq!(run.drive(1), End::Finished);
     run.options.time_limit = Some(Duration::from_secs(30));
     run.tick().unwrap();
-    assert!(run.ledger.state().current.is_some());
+    assert!(run.ledger.state().current().is_some());
     let had = run.copy().ours;
 
     // The other engine shows up at the very moment this one comes to push
@@ -2964,7 +2964,7 @@ fn a_copy_somebody_else_wrote_to_during_an_iteration_halts_the_campaign_after_it
     // there before anybody could know. Nothing was started after it, and
     // nothing of this journal was written over the other one's records.
     assert_eq!(run.finished(), 2);
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
     assert_eq!(run.calls(3, Phase::Plan), 0);
     assert_eq!(
         run.copy(),
@@ -3073,7 +3073,7 @@ fn a_campaign_asked_to_rest_finishes_what_runs_and_starts_nothing_else() {
     assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
     let since = {
         let state = run.ledger.state();
-        let iteration = state.current.as_ref().unwrap();
+        let iteration = state.current().unwrap();
         assert_eq!(iteration.iter, 2);
         assert!(iteration.phase(Phase::Build).has_passed());
         assert_eq!(iteration.current_phase(), Some(Phase::Experiment));
@@ -3181,7 +3181,7 @@ fn a_campaign_asked_to_rest_between_two_iterations_starts_none() {
     let records = run.records();
     let report = run.tick().unwrap();
     assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
     assert_eq!(run.finished(), 1);
     // The wait is all that is on record of it.
     assert_eq!(run.records(), records + 1);
@@ -3215,7 +3215,7 @@ fn a_campaign_asked_to_rest_as_an_iteration_ends_finishes_it_and_starts_no_other
     let records = run.records();
     let report = run.tick().unwrap();
     assert!(rests(&report.end), "{:?}\n{}", report.end, run.story(20));
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
     assert_eq!(run.records(), records + 1);
 
     run.sim.person_lets_it_go_on();
@@ -3293,7 +3293,7 @@ fn what_follows_a_merge_is_not_put_off_for_a_request_to_rest() {
     run.sim.wait_until(*until);
     let report = run.tick().unwrap();
     assert!(rests(&report.end), "{:?}", report.end);
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
     run.sim.person_lets_it_go_on();
     assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
 }
@@ -3356,7 +3356,7 @@ fn a_request_to_rest_is_heard_while_the_campaign_waits_for_a_person() {
         note.contains("found the label `treadmill:stop` here at "),
         "{note}"
     );
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
 
     run.sim.person_lets_it_go_on();
     assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
@@ -3391,7 +3391,7 @@ fn a_place_that_cannot_be_read_while_nothing_would_start_is_a_warning() {
     run.sim.person_closes(1);
     assert!(run.tick().is_err());
     assert_eq!(run.finished(), 1);
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
 }
 
 #[test]
@@ -3427,7 +3427,7 @@ fn a_place_that_cannot_be_read_holds_the_campaign_back_like_a_request_would() {
         run.sim.advance(Duration::from_secs(300));
     }
     // Nothing was started, and nothing written down.
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
     assert_eq!(run.records(), records);
 
     run.sim.inner.borrow_mut().control.unreadable = false;
@@ -3472,7 +3472,7 @@ fn a_forge_out_of_requests_at_the_look_is_waited_for() {
         "{:?}",
         report.end
     );
-    assert!(run.ledger.state().current.is_none());
+    assert!(run.ledger.state().current().is_none());
     assert_eq!(run.drive(3), End::Finished, "{}", run.story(30));
     assert_eq!(run.outcomes(), [IterationOutcome::Merged; 3]);
 }

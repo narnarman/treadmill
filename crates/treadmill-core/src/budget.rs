@@ -335,7 +335,7 @@ impl BudgetPolicy {
         now: Timestamp,
         phase: Option<Phase>,
     ) -> Option<Exhausted> {
-        let in_iteration = state.current.is_some();
+        let in_iteration = state.current().is_some();
         let wide: &[Dimension] = if in_iteration {
             &Dimension::WORK
         } else {
@@ -366,7 +366,7 @@ impl BudgetPolicy {
         phase: Option<Phase>,
         dimension: Dimension,
     ) -> Option<u64> {
-        let in_iteration = state.current.is_some();
+        let in_iteration = state.current().is_some();
         [Scope::Total, Scope::Daily]
             .into_iter()
             .chain(in_iteration.then_some(Scope::Iteration))

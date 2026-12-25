@@ -224,8 +224,7 @@ fn simulate_budgets(seed: u64, rounds: usize, policy: &Policy) -> Result<BudgetR
                     Disposition::Merged
                 };
                 let undisposed = state
-                    .current
-                    .as_ref()
+                    .current()
                     .is_some_and(|iteration| iteration.disposition.is_none());
                 if undisposed {
                     record(&mut state, now, Event::ChangeDisposed { iter, disposition })?;

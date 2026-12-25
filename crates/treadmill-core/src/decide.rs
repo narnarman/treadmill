@@ -256,7 +256,7 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
     let budget = &policy.budget;
     // An open iteration was already counted when it started; from then on
     // only what its work consumes can stop it.
-    let wide: &[Dimension] = if state.current.is_some() {
+    let wide: &[Dimension] = if state.current().is_some() {
         &Dimension::WORK
     } else {
         &Dimension::ALL
@@ -276,7 +276,7 @@ pub fn decide(state: &CampaignState, now: Timestamp, policy: &Policy) -> Action 
             })
     };
 
-    let Some(iteration) = &state.current else {
+    let Some(iteration) = state.current() else {
         if let Some(iter) = state.broken_base {
             return Action::Pause {
                 reason: broken_base_reason(iter),
@@ -478,7 +478,7 @@ mod tests {
     }
 
     fn finish(state: &mut CampaignState, phase: Phase, outcome: PhaseOutcome) {
-        let iter = state.current.as_ref().unwrap().iter;
+        let iter = state.current().unwrap().iter;
         record(
             state,
             Event::PhaseFinished {
@@ -810,7 +810,7 @@ mod tests {
     }
 
     fn charge(state: &mut CampaignState, phase: Option<Phase>, usage: Usage) {
-        let iter = state.current.as_ref().map(|iteration| iteration.iter);
+        let iter = state.current().map(|iteration| iteration.iter);
         record(
             state,
             Event::BudgetCharged {
@@ -848,7 +848,7 @@ mod tests {
                 Action::StartPhase { .. }
             ));
             if phase == Phase::Feedback {
-                let iter = state.current.as_ref().unwrap().iter;
+                let iter = state.current().unwrap().iter;
                 record(state, Event::ChangeDisposed { iter, disposition });
             }
             finish(state, phase, PhaseOutcome::Passed);

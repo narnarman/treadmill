@@ -123,10 +123,9 @@ impl Pulse {
             let mut progress = lock(&self.progress);
             progress.seq = seq;
             progress.last_progress_at = Some(at);
-            progress.iter = state.current.as_ref().map(|current| current.iter);
+            progress.iter = state.current().map(|current| current.iter);
             progress.phase = state
-                .current
-                .as_ref()
+                .current()
                 .and_then(|current| current.running_phase())
                 .map(|phase| phase.as_str().to_owned());
             match event {
@@ -174,7 +173,7 @@ impl Heartbeat {
     ) -> (Self, Pulse) {
         let progress = Arc::new(Mutex::new(Progress {
             seq,
-            iter: state.current.as_ref().map(|current| current.iter),
+            iter: state.current().map(|current| current.iter),
             ..Progress::default()
         }));
         let (signal, signals) = mpsc::channel();
