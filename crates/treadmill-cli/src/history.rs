@@ -122,6 +122,10 @@ pub(crate) struct Row {
 /// One stretch of waiting.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct Wait {
+    /// The iteration that waited, while others could go on. Absent when
+    /// the campaign did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) iter: Option<u64>,
     pub(crate) reason: String,
     pub(crate) since: Timestamp,
     /// `None` while the campaign still waits.
@@ -167,12 +171,13 @@ impl Chronicle {
             .find(|run| run.phase == phase && run.finished_at.is_none())
     }
 
-    fn end_wait(&mut self, at: Timestamp) {
-        if let Some(wait) = self.waits.last_mut()
-            && wait.ended_at.is_none()
-        {
-            wait.ended_at = Some(at);
-        }
+    /// The wait of the iteration `iter`, or of the campaign, that has not
+    /// ended.
+    fn open_wait(&mut self, iter: Option<u64>) -> Option<&mut Wait> {
+        self.waits
+            .iter_mut()
+            .rev()
+            .find(|wait| wait.iter == iter && wait.ended_at.is_none())
     }
 
     /// Takes the next record. Records that say nothing these commands show
@@ -313,22 +318,26 @@ impl Chronicle {
                     }
                 }
             }
-            Event::WaitSet { reason, .. } => {
+            Event::WaitSet { reason, iter, .. } => {
                 // A wait that is set again for the same thing goes on.
-                let goes_on = self
-                    .waits
-                    .last()
-                    .is_some_and(|wait| wait.ended_at.is_none() && wait.reason == *reason);
-                if !goes_on {
-                    self.end_wait(at);
+                let open = self.open_wait(*iter);
+                if open.as_ref().is_none_or(|wait| wait.reason != *reason) {
+                    if let Some(wait) = open {
+                        wait.ended_at = Some(at);
+                    }
                     self.waits.push(Wait {
+                        iter: *iter,
                         reason: reason.clone(),
                         since: at,
                         ended_at: None,
                     });
                 }
             }
-            Event::WaitCleared {} => self.end_wait(at),
+            Event::WaitCleared { iter } => {
+                if let Some(wait) = self.open_wait(*iter) {
+                    wait.ended_at = Some(at);
+                }
+            }
             _ => {}
         }
     }
@@ -1137,6 +1146,7 @@ mod tests {
             Event::WaitSet {
                 until: Some(at(52)),
                 reason: "rate_limited".into(),
+                iter: None,
             },
         );
         tell(
@@ -1144,9 +1154,10 @@ mod tests {
             Event::WaitSet {
                 until: Some(at(52)),
                 reason: "rate_limited".into(),
+                iter: None,
             },
         );
-        tell(52, Event::WaitCleared {});
+        tell(52, Event::WaitCleared { iter: None });
         tell(60, Event::IterationStarted { iter: 2 });
         tell(
             60,
@@ -1193,6 +1204,33 @@ mod tests {
             },
         );
         told
+    }
+
+    #[test]
+    fn iterations_that_wait_at_the_same_time_are_told_apart() {
+        let mut told = Chronicle::default();
+        let set = |iter: u64, reason: &str| Event::WaitSet {
+            until: None,
+            reason: reason.to_owned(),
+            iter: Some(iter),
+        };
+        told.take(at(0), &set(1, "human_review"));
+        told.take(at(5), &set(2, "rate_limit"));
+        told.take(at(6), &set(1, "human_review"));
+        told.take(at(15), &Event::WaitCleared { iter: Some(2) });
+        told.take(at(20), &Event::WaitCleared { iter: Some(1) });
+        let waits: Vec<_> = told
+            .waits
+            .iter()
+            .map(|wait| (wait.iter, wait.since, wait.ended_at))
+            .collect();
+        assert_eq!(
+            waits,
+            [
+                (Some(1), at(0), Some(at(20))),
+                (Some(2), at(5), Some(at(15)))
+            ]
+        );
     }
 
     #[test]
@@ -1257,6 +1295,7 @@ mod tests {
         assert_eq!(
             told.waits,
             vec![Wait {
+                iter: None,
                 reason: "rate_limited".into(),
                 since: at(32),
                 ended_at: Some(at(52)),

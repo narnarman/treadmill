@@ -20,6 +20,8 @@
 
 mod agents;
 mod checks;
+mod lanes;
+mod shared;
 mod world;
 
 use std::fmt::Write as _;
@@ -161,11 +163,15 @@ struct Run {
 }
 
 impl Run {
-    fn new(config: &str, script: impl Fn(u64) -> Act + 'static) -> Self {
+    fn new(config: &str, script: impl Fn(u64) -> Act + Send + Sync + 'static) -> Self {
         Self::build(config, script, true)
     }
 
-    fn build(config: &str, script: impl Fn(u64) -> Act + 'static, keep_events: bool) -> Self {
+    fn build(
+        config: &str,
+        script: impl Fn(u64) -> Act + Send + Sync + 'static,
+        keep_events: bool,
+    ) -> Self {
         Self::from_files(&seed(config), config, script, keep_events)
     }
 
@@ -175,7 +181,7 @@ impl Run {
     fn with_backlog(
         config: &str,
         items: &[(&str, &str, &str)],
-        script: impl Fn(u64) -> Act + 'static,
+        script: impl Fn(u64) -> Act + Send + Sync + 'static,
     ) -> Self {
         let mut files = seed(config);
         for (id, kind, head) in items {
@@ -194,7 +200,7 @@ impl Run {
     fn from_files(
         files: &Files,
         config: &str,
-        script: impl Fn(u64) -> Act + 'static,
+        script: impl Fn(u64) -> Act + Send + Sync + 'static,
         keep_events: bool,
     ) -> Self {
         let parsed = Config::from_toml_str(config).unwrap();
@@ -213,6 +219,7 @@ impl Run {
             options: TickOptions {
                 time_limit: None,
                 max_iterations: Some(1),
+                turns: None,
             },
             stumbling: false,
             ticks: 0,
@@ -223,6 +230,7 @@ impl Run {
     fn tick(&mut self) -> Result<TickReport, EngineError> {
         let cancel = Cancel::new();
         self.ticks += 1;
+        self.ledger.new_tick();
         let finished = self.finished();
         let looks = self.sim.inner.borrow().control.looks;
         let result = tick(
@@ -348,6 +356,24 @@ impl Run {
         let Some(wrong) = self.sim.wrong_with_base() else {
             return;
         };
+        if self.ledger.state().lanes > 1 {
+            // Several iterations may have ended since the last look, and
+            // one may be in the middle of its merge.
+            let state = self.ledger.state();
+            let inner = self.sim.inner.borrow();
+            let undoing = inner
+                .remote
+                .keys()
+                .filter_map(|name| world::revert_of(name))
+                .any(|iter| state.undecided.contains_key(&iter));
+            assert!(
+                state.broken_base.is_some() || undoing || self.ledger.checker().one_is_landing(),
+                "I14: a base branch that fails the gates ({wrong}) is left, and nobody says \
+                 so\n{}",
+                self.story(30)
+            );
+            return;
+        }
         let iter = self.finished();
         let reverting = self
             .sim
@@ -399,6 +425,10 @@ impl Run {
                 self.story(30)
             );
             let before = self.ledger.recorded;
+            if self.options.turns.is_some() {
+                // Several lanes finish several iterations in a tick.
+                self.options.max_iterations = Some(iterations.saturating_sub(self.finished()));
+            }
             let result = self.tick();
             if self.sim.faults.is_dead() {
                 return End::Died;
@@ -439,7 +469,7 @@ impl Run {
                         // seen it rest, and lets it go on.
                         self.sim.person_lets_it_go_on();
                     } else {
-                        self.person_decides(reason);
+                        self.people_decide();
                     }
                     continue;
                 }
@@ -456,21 +486,11 @@ impl Run {
         }
     }
 
-    /// The person a change of the last iteration waits for. What they do
-    /// depends on which change waits, and on what was wrong with it.
-    fn person_decides(&self, reason: &str) {
-        let iter = self.ledger.state().next_iter - 1;
-        if reason == WAIT_REVERT {
-            // What waits is the change that undoes a merge.
-            self.sim.person_merges_revert(iter);
-            return;
-        }
-        // The change with the work of the iteration waits: the engine left
-        // it to a person, or gave the iteration up in a world that stumbles
-        // before it came to a decision.
-        match self.sim.act(iter) {
-            Act::BuildDeletesTest => self.sim.person_merges(iter),
-            _ => self.sim.person_closes(iter),
+    /// The people the changes lie with decide about all of them.
+    fn people_decide(&self) {
+        let lying = self.sim.journal.with_a_person.borrow().clone();
+        for (iter, reason) in lying {
+            self.sim.person_decides(iter, &reason);
         }
     }
 
@@ -532,7 +552,8 @@ impl Run {
     /// to look at.
     fn assert_tidy(&self) {
         let inner = self.sim.inner.borrow();
-        let finished = self.finished();
+        let state = self.ledger.state();
+        let ended = &self.ledger.checker().ended;
         assert!(
             inner.worktrees.is_empty(),
             "working trees are left: {:?}",
@@ -542,17 +563,18 @@ impl Run {
             if branch == BASE {
                 continue;
             }
-            // The change of the last iteration may be waiting for a person:
-            // the one with its work, or the one that undoes its merge.
+            // The change of an iteration may be waiting for a person: the
+            // one with its work, or the one that undoes its merge.
             let iter = world::iteration_of(branch)
                 .or_else(|| world::revert_of(branch))
                 .unwrap();
             assert!(
-                iter == finished && self.outcomes().last() == Some(&IterationOutcome::Escalated),
+                state.undecided.contains_key(&iter)
+                    && ended.get(&iter) == Some(&IterationOutcome::Escalated),
                 "the remote still has the branch {branch}"
             );
         }
-        for (iter, outcome) in (1..).zip(self.outcomes()) {
+        for (iter, outcome) in ended.clone() {
             let kept = inner.local.contains_key(&iter);
             match outcome {
                 // The work is in the history of the base branch.
@@ -1509,18 +1531,17 @@ fn a_merge_the_engine_dies_looking_at_every_time_pauses_the_campaign() {
     assert_eq!(run.outcomes()[2], IterationOutcome::Merged);
 }
 
-/// The waits of the given kind that iteration `iter` went through, as the
-/// time each was set and the time it was to end.
-fn waits(run: &Run, iter: u64, reason: &str) -> Vec<(Timestamp, Timestamp)> {
+/// The waits of the given kind that iteration `iter` went through, or the
+/// whole campaign, as the time each was set and the time it was to end.
+fn waits(run: &Run, iter: Option<u64>, reason: &str) -> Vec<(Timestamp, Timestamp)> {
     let mut found = Vec::new();
-    let mut current = 0;
     for (at, event) in run.ledger.timed_events() {
         match event {
-            Event::IterationStarted { iter } => current = *iter,
             Event::WaitSet {
                 until: Some(until),
                 reason: set,
-            } if current == iter && set == reason => found.push((at, *until)),
+                iter: of,
+            } if *of == iter && set == reason => found.push((at, *until)),
             _ => {}
         }
     }
@@ -1536,7 +1557,7 @@ fn the_forges_checks_are_waited_for_before_a_merge() {
         "passed"
     );
     // Nothing had reported at the first look, which is not a pass.
-    let waits = waits(&run, 2, WAIT_CHECKS);
+    let waits = waits(&run, Some(2), WAIT_CHECKS);
     assert!(waits.len() >= 3, "{waits:?}");
     // The engine asks again after half a minute at first, and less often
     // the longer it has waited.
@@ -1581,7 +1602,7 @@ fn checks_that_never_report_leave_the_change_to_a_person() {
     );
     // The whole of the time allowed was waited, and not more than one
     // look beyond it.
-    let waits = waits(&run, 2, WAIT_CHECKS);
+    let waits = waits(&run, Some(2), WAIT_CHECKS);
     let waited = waits.last().unwrap().1.as_micros() - waits[0].0.as_micros();
     assert!(
         (1_800_000_000..1_800_000_000 + 1_000_000).contains(&waited),
@@ -1605,7 +1626,7 @@ fn a_check_that_hangs_leaves_the_change_to_a_person() {
 fn a_forge_that_takes_no_more_requests_is_left_alone_and_asked_again() {
     let run = around(Act::ForgeLimitedOnce);
     assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
-    let waits = waits(&run, 2, WAIT_RATE_LIMIT);
+    let waits = waits(&run, Some(2), WAIT_RATE_LIMIT);
     assert_eq!(waits.len(), 1, "{waits:?}");
     let seconds = (waits[0].1.as_micros() - waits[0].0.as_micros()) / 1_000_000;
     // What the forge asked for, and a little more.
@@ -1631,7 +1652,7 @@ fn a_forge_out_of_requests_between_two_iterations_is_waited_for() {
     let run = around(Act::ForgeLimitedBetween);
     assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
     // The wait is on record, so no tick asks the forge before its end.
-    let waits = waits(&run, 2, WAIT_RATE_LIMIT);
+    let waits = waits(&run, None, WAIT_RATE_LIMIT);
     assert_eq!(waits.len(), 1, "{waits:?}\n{}", run.story(40));
     let seconds = (waits[0].1.as_micros() - waits[0].0.as_micros()) / 1_000_000;
     assert_eq!(
@@ -2271,7 +2292,7 @@ impl Dice {
 
 /// A script drawn from a seed: mostly good iterations, and every other way
 /// of going now and then.
-fn drawn(seed: u64) -> impl Fn(u64) -> Act + Clone + 'static {
+fn drawn(seed: u64) -> impl Fn(u64) -> Act + Clone + Send + Sync + 'static {
     move |iter| {
         let mut dice = Dice::new(seed ^ iter.wrapping_mul(0x00c2_b2ae_3d27_d4eb));
         dice.roll(7);
@@ -3014,6 +3035,7 @@ fn a_copy_somebody_else_wrote_to_during_an_iteration_halts_the_campaign_after_it
     run.options = TickOptions {
         time_limit: None,
         max_iterations: Some(5),
+        turns: None,
     };
     assert_eq!(run.drive(6), End::Idle(IdleReason::Halted));
     halted_for(&run);

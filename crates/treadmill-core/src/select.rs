@@ -96,12 +96,12 @@ pub struct SetAside {
     pub failures: u32,
 }
 
-/// An item that another open iteration works on.
+/// An item that belongs to another iteration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Taken {
     /// The item.
     pub id: String,
-    /// The iteration that has an accepted plan for it.
+    /// The iteration that has it.
     pub iter: u64,
 }
 
@@ -217,8 +217,8 @@ impl Candidates {
         // know is that it is not theirs to take.
         if let Some(taken) = self.taken.iter().find(|taken| taken.id == id) {
             return Some(format!(
-                "the item {id:?} is being worked on by iteration {}, and one item is worked \
-                 on by one iteration at a time. {}",
+                "the item {id:?} is with iteration {}, which works on it or has just finished \
+                 with it, and one item is worked on by one iteration at a time. {}",
                 taken.iter,
                 self.instead()
             ));
@@ -333,7 +333,7 @@ impl Candidates {
             ));
         }
         if !self.taken.is_empty() {
-            text.push_str("\nBeing worked on by other iterations, and not to be planned:\n\n");
+            text.push_str("\nWith other iterations, and not to be planned:\n\n");
             for taken in &self.taken {
                 text.push_str(&format!("- `{}`: iteration {}\n", taken.id, taken.iter));
             }
@@ -476,18 +476,18 @@ mod tests {
         assert_eq!(beside.refuse("second", true, WorkKind::Feature), None);
         let refusal = beside.refuse("first", true, WorkKind::Bug).unwrap();
         assert!(
-            refusal.starts_with("the item \"first\" is being worked on by iteration 4"),
+            refusal.starts_with("the item \"first\" is with iteration 4"),
             "{refusal}"
         );
         assert!(refusal.ends_with("Plan one of: second"), "{refusal}");
         let told = beside.describe();
         assert!(
             told.contains(
-                "Being worked on by other iterations, and not to be planned:\n\n- `first`: iteration 4"
+                "With other iterations, and not to be planned:\n\n- `first`: iteration 4"
             ),
             "{told}"
         );
-        assert!(!alone.describe().contains("Being worked on"));
+        assert!(!alone.describe().contains("With other"));
 
         // With everything on the base branch in hand, a new item may be
         // planned, and the taken ones still may not.

@@ -60,7 +60,7 @@ fn check_budgets(
         .into_iter()
         .chain(Phase::ALL.into_iter().map(Scope::Phase));
     for scope in scopes {
-        let used = state.usage(scope, now);
+        let used = state.usage(scope, state.current().map(|open| open.iter), now);
         for dimension in Dimension::ALL {
             let Some(limit) = budget.limits(scope).get(dimension) else {
                 continue;
@@ -143,7 +143,7 @@ fn simulate_budgets(seed: u64, rounds: usize, policy: &Policy) -> Result<BudgetR
             }
             _ => {}
         }
-        daily_wait_just_ended = matches!(action, Action::ClearWait)
+        daily_wait_just_ended = matches!(action, Action::ClearWait { .. })
             && state
                 .wait
                 .as_ref()
@@ -162,7 +162,7 @@ fn simulate_budgets(seed: u64, rounds: usize, policy: &Policy) -> Result<BudgetR
         // The phase runs: a few steps, each one asked for and then paid for.
         let mut outcome = Some(PhaseOutcome::Passed);
         for _ in 0..=dice.roll(4) {
-            if let Some(exhausted) = policy.budget.check(&state, now, Some(phase)) {
+            if let Some(exhausted) = policy.budget.check(&state, now, iter, phase) {
                 outcome = match exhausted.scope {
                     // The campaign as a whole has to stop or wait. The phase
                     // stays open and is taken over afterwards.
@@ -181,7 +181,7 @@ fn simulate_budgets(seed: u64, rounds: usize, policy: &Policy) -> Result<BudgetR
             let wanted_ms = dice.roll(STEP_MAX.wall_clock_ms + 1);
             let allowed = policy
                 .budget
-                .remaining_wall_clock(&state, now, Some(phase))
+                .remaining_wall_clock(&state, now, iter, phase)
                 .map_or(wanted_ms, |left| {
                     wanted_ms.min(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
                 });

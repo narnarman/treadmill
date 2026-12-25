@@ -25,7 +25,7 @@ use crate::names::{self, BACKLOG_DIR};
 use crate::report::{bullet_list, section};
 use crate::run::{Flow, Run, clip};
 
-impl Run<'_> {
+impl Run<'_, '_> {
     pub(crate) fn plan(&mut self, iter: u64) -> Result<PhaseOutcome, Flow> {
         let start = self.loaded()?.base.clone();
         self.step(iter, "plan.tree", json!({"start": start.as_str()}), |run| {
@@ -55,7 +55,7 @@ impl Run<'_> {
                     Err(found) => problems = found,
                 }
             }
-            self.require_budget(Phase::Plan)?;
+            self.require_budget(iter, Phase::Plan)?;
 
             let mut values = self.values(iter, attempt)?;
             values.history = self.history(iter);

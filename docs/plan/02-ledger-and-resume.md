@@ -208,8 +208,9 @@ for record in 닻 뒤의 기록:  상태.apply(record)
 | `step.failed` | `iter`, `key`, `error` | 스텝이 작업 밖의 이유로 실패(원격에 닿지 않음, 디스크가 참). 상태가 스텝별 횟수를 센다(7.3). |
 | `change.disposed` | `iter`, `disposition` | 변경의 처분: 병합, 닫음, 사람에게 넘김. |
 | `iteration.finished` | `iter`, `outcome` | 이터레이션 끝. |
-| `wait.set` | `until`, `reason` | 대기 시작. 사유는 `backoff`(실패한 이터레이션 뒤 간격), `budget.daily`(하루 예산이 풀릴 때까지), `rate_limit`(에이전트의 요금제 한도), `error`(실패한 스텝의 재시도 간격), `human_review`(사람이 정할 변경. `until`이 없고, 틱마다 포지를 본다), `revert_review`(사람이 정할 되돌리기 변경. 같은 방식이다)다. |
-| `wait.cleared` | | 대기 해제. |
+| `wait.set` | `until`, `reason`, `iter`(그 이터레이션만 기다릴 때. 없으면 캠페인 전체) | 대기 시작. 사유는 `backoff`(실패한 이터레이션 뒤 간격), `budget.daily`(하루 예산이 풀릴 때까지), `rate_limit`(에이전트의 요금제 한도), `error`(실패한 스텝의 재시도 간격), `human_review`(사람이 정할 변경. `until`이 없고, 틱마다 포지를 본다), `revert_review`(사람이 정할 되돌리기 변경. 같은 방식이다)다. |
+| `wait.cleared` | `iter`(`wait.set`과 같다) | 대기 해제. |
+| `lanes.set` | `lanes` | base의 설정에서 읽은 레인 수가 지금까지와 다르다. 대기 중인 캠페인이 설정을 읽지 않고도 빈 레인이 있는지 알게 한다. |
 | `budget.charged` | `usage`, `source`, 선택: `iter`, `phase`, `estimated` | 사용량 차감(M1). `usage`는 벽시계 밀리초, 입력·출력 토큰, 비용(백만분의 일 달러), 에이전트 실행 횟수다. |
 | `item.released` | `item` | 운영자가 거듭 실패해 격리된 작업 항목을 풂(M3 7부). 그 항목의 실패 횟수가 0이 된다. 캠페인이 만들어진 뒤면 어느 상태에서든 기록할 수 있다([07](07-experiments-and-oracle.md) 6.6절). |
 | `ledger.repaired` | `dropped_bytes` | 찢긴 꼬리를 잘라냄. |

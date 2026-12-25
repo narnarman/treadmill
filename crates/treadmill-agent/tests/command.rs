@@ -65,6 +65,7 @@ impl Bench {
             idle_timeout: None,
             max_output: 256 * 1024 * 1024,
             limit_patterns: Vec::new(),
+            max_concurrent: None,
             sandbox: ExecutorSandbox::default(),
             api: None,
         }

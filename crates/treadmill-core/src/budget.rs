@@ -307,7 +307,8 @@ impl BudgetPolicy {
         }
     }
 
-    /// Whether one scope's budget is used up in any of `dimensions`.
+    /// Whether the budget of the day or of the whole campaign is used up in
+    /// any of `dimensions`.
     #[must_use]
     pub fn exhausted_in(
         &self,
@@ -316,64 +317,67 @@ impl BudgetPolicy {
         now: Timestamp,
         dimensions: &[Dimension],
     ) -> Option<Exhausted> {
+        self.exhausted_for(scope, state, None, now, dimensions)
+    }
+
+    fn exhausted_for(
+        &self,
+        scope: Scope,
+        state: &CampaignState,
+        iter: Option<u64>,
+        now: Timestamp,
+        dimensions: &[Dimension],
+    ) -> Option<Exhausted> {
         self.limits(scope)
-            .exhausted(&state.usage(scope, now), dimensions)
+            .exhausted(&state.usage(scope, iter, now), dimensions)
             .map(|dimension| Exhausted { scope, dimension })
     }
 
-    /// The first used-up budget that covers the next piece of work, widest
-    /// scope first. `None` means the work may start.
+    /// The first used-up budget that covers the next step of `phase` in the
+    /// open iteration `iter`, widest scope first. `None` means the step may
+    /// start.
     ///
-    /// With no open iteration the next piece of work is a new iteration, so
-    /// the total and daily budgets are checked in every dimension. Inside an
-    /// iteration the work is a step of `phase`: the iteration count no longer
-    /// matters, and the iteration's and the phase's own budgets apply too.
+    /// How many iterations there were does not matter inside one: it was
+    /// counted when it started.
     #[must_use]
     pub fn check(
         &self,
         state: &CampaignState,
         now: Timestamp,
-        phase: Option<Phase>,
+        iter: u64,
+        phase: Phase,
     ) -> Option<Exhausted> {
-        let in_iteration = state.current().is_some();
-        let wide: &[Dimension] = if in_iteration {
-            &Dimension::WORK
-        } else {
-            &Dimension::ALL
-        };
-        let narrow = in_iteration.then_some(Scope::Iteration);
-        let narrowest = phase.filter(|_| in_iteration).map(Scope::Phase);
-        [Scope::Total, Scope::Daily]
-            .into_iter()
-            .map(|scope| (scope, wide))
-            .chain(
-                narrow
-                    .into_iter()
-                    .chain(narrowest)
-                    .map(|scope| (scope, &Dimension::WORK[..])),
-            )
-            .find_map(|(scope, dimensions)| self.exhausted_in(scope, state, now, dimensions))
+        Self::covering(phase)
+            .find_map(|scope| self.exhausted_for(scope, state, Some(iter), now, &Dimension::WORK))
     }
 
-    /// How much of one dimension the next step of `phase` may use: the
-    /// smallest remainder among the budgets that cover it. `None` means no
-    /// budget limits that dimension.
+    /// The scopes that cover a step of `phase`, widest first.
+    fn covering(phase: Phase) -> impl Iterator<Item = Scope> {
+        [
+            Scope::Total,
+            Scope::Daily,
+            Scope::Iteration,
+            Scope::Phase(phase),
+        ]
+        .into_iter()
+    }
+
+    /// How much of one dimension the next step of `phase` in the open
+    /// iteration `iter` may use: the smallest remainder among the budgets
+    /// that cover it. `None` means no budget limits that dimension.
     #[must_use]
     pub fn remaining(
         &self,
         state: &CampaignState,
         now: Timestamp,
-        phase: Option<Phase>,
+        iter: u64,
+        phase: Phase,
         dimension: Dimension,
     ) -> Option<u64> {
-        let in_iteration = state.current().is_some();
-        [Scope::Total, Scope::Daily]
-            .into_iter()
-            .chain(in_iteration.then_some(Scope::Iteration))
-            .chain(phase.filter(|_| in_iteration).map(Scope::Phase))
+        Self::covering(phase)
             .filter_map(|scope| {
                 self.limits(scope)
-                    .remaining(&state.usage(scope, now), dimension)
+                    .remaining(&state.usage(scope, Some(iter), now), dimension)
             })
             .min()
     }
@@ -385,9 +389,10 @@ impl BudgetPolicy {
         &self,
         state: &CampaignState,
         now: Timestamp,
-        phase: Option<Phase>,
+        iter: u64,
+        phase: Phase,
     ) -> Option<Duration> {
-        self.remaining(state, now, phase, Dimension::WallClock)
+        self.remaining(state, now, iter, phase, Dimension::WallClock)
             .map(Duration::from_millis)
     }
 }

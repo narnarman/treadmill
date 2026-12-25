@@ -21,7 +21,7 @@ use super::{Judging, judgement_text, metric_problems, unmet_criteria};
 use crate::names;
 use crate::run::{Flow, Run, clip};
 
-impl Run<'_> {
+impl Run<'_, '_> {
     pub(crate) fn experiment(&mut self, iter: u64) -> Result<PhaseOutcome, Flow> {
         let accepted = self.accepted_plan()?;
         let (Some(commit), Some(change)) = (

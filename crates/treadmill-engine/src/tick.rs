@@ -30,33 +30,60 @@
 //!   is failed, so that the circuit breaker gets to see a world that stays
 //!   broken.
 //!
+//! # Several iterations at a time
+//!
+//! With `loop.lanes` above one, every phase runs in a thread of its own, and
+//! the tick itself only gives out the work: it asks
+//! [`decide_all`] what each open iteration
+//! needs, starts what can be started, and waits for the lanes to come back.
+//! How the lanes share the ledger and the repository is in `floor.rs`. A
+//! wait is then the affair of the iteration that waits: the tick ends only
+//! when nothing beside it can go on. When the tick has to end, each lane
+//! lets go of its phase at the next step, and the tick waits for that.
+//!
 //! # Being asked to rest
 //!
 //! Before the tick starts an iteration or a phase, it looks whether a
 //! person asked through the forge that the campaign rest. What it does
 //! about the answer is in [`crate::steering`].
 
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::Arc;
+use std::thread::{self, Scope};
 use std::time::Duration;
 
 use serde::Serialize;
 use treadmill_core::{
-    Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    HaltReason, IdleReason, Phase, PhaseOutcome, StepState, Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT,
-    WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide, rest, waits_for_a_person,
+    Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Disposition, Event,
+    ForgeConfig, HaltReason, IdleReason, Phase, PhaseOutcome, Policy, StepState, Timestamp,
+    WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide_all, rest,
+    waits_for_a_person,
 };
 use treadmill_forge::{ChangeState, Forge, ForgeError};
 use treadmill_git::Oid;
 use treadmill_proc::Cancel;
 
 use crate::error::EngineError;
+use crate::floor::{FOREMAN, Floor, Held, Left};
 use crate::names::{self, CONFIG_FILE};
 use crate::outgoing::Masked;
+use crate::phases::merge_was_asked_for;
 use crate::ports::{
     Forges, Host, JournalMirror, Ledger, MirrorState, Runner, StopRequest, Workspace,
 };
 use crate::prompts::Prompts;
 use crate::run::{Flow, Loaded, MAX_NOTE_BYTES, MirrorProgress, Run, clip};
 use crate::steering::Steering;
+
+/// How long a change that lies with a person is left alone before a tick
+/// that has other work to do looks at it again.
+const LOOK_AT_CHANGES: Duration = Duration::from_secs(2 * 60);
+
+/// How long a campaign with several lanes may go on without a moment in
+/// which no iteration is open, when it keeps a copy of its journal at the
+/// remote. The copy is only written in such a moment.
+const COPY_AT_LEAST_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// Largest mission text that goes into a prompt, in bytes.
 pub const MAX_MISSION_BYTES: usize = 16 * 1024;
@@ -81,6 +108,17 @@ pub struct World<'a> {
     pub cancel: &'a Cancel,
 }
 
+/// The world without the ledger: what every lane has at hand.
+#[derive(Clone, Copy)]
+pub(crate) struct Outside<'a> {
+    pub(crate) host: &'a dyn Host,
+    pub(crate) workspace: &'a dyn Workspace,
+    pub(crate) runner: &'a dyn Runner,
+    pub(crate) forges: &'a dyn Forges,
+    pub(crate) mirror: &'a dyn JournalMirror,
+    pub(crate) cancel: &'a Cancel,
+}
+
 /// Limits of one tick.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickOptions {
@@ -89,6 +127,11 @@ pub struct TickOptions {
     pub time_limit: Option<Duration>,
     /// Iterations after which the tick ends. `None` means no limit.
     pub max_iterations: Option<u64>,
+    /// For simulations, which have to do the same thing twice in the same
+    /// way: the lanes take turns in an order that is drawn from this
+    /// number, and only one thing happens at a time. `None` lets the lanes
+    /// work at the same time.
+    pub turns: Option<u64>,
 }
 
 /// Why a tick ended.
@@ -153,41 +196,88 @@ pub struct TickReport {
 /// next tick goes on from it.
 pub fn tick(world: World<'_>, options: &TickOptions) -> Result<TickReport, EngineError> {
     let started = world.host.now();
-    let mut run = Run {
-        world,
-        options: options.clone(),
-        started,
-        loaded: None,
-        iterations: 0,
-        records: 0,
-        trouble: None,
-        warnings: Vec::new(),
-        mirror: MirrorProgress::default(),
-        steering: Steering::default(),
+    let World {
+        host,
+        ledger,
+        workspace,
+        runner,
+        forges,
+        mirror,
+        cancel,
+    } = world;
+    let world = Outside {
+        host,
+        workspace,
+        runner,
+        forges,
+        mirror,
+        cancel,
     };
-    let mut end = run.work()?;
-    // What the tick wrote after its last iteration, such as a wait or a
-    // pause, reaches the copy at the remote before the engine rests.
-    if run.mirror_at_rest()? {
-        end = TickEnd::Idle {
-            reason: IdleReason::Halted,
-        };
-    }
+    let floor = Floor::new(ledger, options.turns);
+    let worked = thread::scope(|scope| {
+        // The lanes are threads of this scope, and the scope waits for
+        // them. Should the tick itself panic, they have to be told.
+        let worked = catch_unwind(AssertUnwindSafe(|| {
+            let mut run = Run::new(world, floor.take(FOREMAN), options.clone(), started);
+            let mut end = run.work(scope)?;
+            // What the tick wrote after its last iteration, such as a wait
+            // or a pause, reaches the copy at the remote before the engine
+            // rests.
+            if run.mirror_at_rest()? {
+                end = TickEnd::Idle {
+                    reason: IdleReason::Halted,
+                };
+            }
+            Ok::<_, EngineError>((end, run.iterations))
+        }));
+        if worked.is_err() {
+            floor.abandon();
+        }
+        worked
+    });
+    let (end, iterations) = worked.unwrap_or_else(|panic| resume_unwind(panic))?;
+    let common = floor.into_common();
     Ok(TickReport {
         end,
-        iterations: run.iterations,
-        records: run.records,
-        trouble: run.trouble,
-        warnings: run.warnings,
+        iterations,
+        records: common.records,
+        trouble: common.trouble,
+        warnings: common.warnings,
     })
 }
 
+/// Runs a phase in a lane of its own, whose start is on record.
+fn lane<'a>(
+    floor: &Floor<'a>,
+    world: Outside<'a>,
+    options: TickOptions,
+    started: Timestamp,
+    loaded: Arc<Loaded>,
+    iter: u64,
+    phase: Phase,
+) {
+    let left = catch_unwind(AssertUnwindSafe(|| {
+        let mut run = Run::new(world, floor.take(iter), options, started);
+        run.iter = Some(iter);
+        run.loaded = Some(loaded);
+        run.run_phase(iter, phase)
+    }));
+    floor.leave(
+        iter,
+        match left {
+            Ok(Ok(None)) => Left::Settled,
+            Ok(Ok(Some(end))) => Left::Ends(end),
+            Ok(Err(error)) => Left::Failed(error),
+            Err(panic) => Left::Panicked(panic),
+        },
+    );
+}
+
 /// What [`Run::ready`] found.
+#[derive(PartialEq, Eq)]
 enum Readied {
-    /// The tick had the configuration already.
-    Already,
-    /// The configuration was read now.
-    Loaded,
+    /// The configuration is there.
+    Yes,
     /// The configuration was read, and the look at the copy of the journal
     /// that follows the first reading halted the campaign.
     Halted,
@@ -243,182 +333,554 @@ pub(crate) enum Asked<T> {
     LimitedUntil(Timestamp),
 }
 
-impl Run<'_> {
-    fn work(&mut self) -> Result<TickEnd, EngineError> {
-        loop {
-            if let Some(request) = self.world.host.stop_request() {
-                return self.honour(&request);
+impl<'f, 'a> Run<'f, 'a> {
+    fn new(
+        world: Outside<'a>,
+        floor: Held<'f, 'a>,
+        options: TickOptions,
+        started: Timestamp,
+    ) -> Self {
+        Self {
+            world,
+            floor,
+            options,
+            started,
+            iter: None,
+            loaded: None,
+            configs: BTreeMap::new(),
+            looked: BTreeMap::new(),
+            iterations: 0,
+            mirror: MirrorProgress::default(),
+            steering: Steering::default(),
+        }
+    }
+
+    /// Does what there is to do until the campaign comes to rest, and waits
+    /// for the lanes before it says so.
+    fn work<'scope>(&mut self, scope: &'scope Scope<'scope, '_>) -> Result<TickEnd, EngineError>
+    where
+        'f: 'scope,
+        'a: 'scope,
+    {
+        let mut end = loop {
+            match self.next(scope) {
+                Ok(None) => {}
+                Ok(Some(end)) => break Ok(end),
+                Err(error) => break Err(error),
             }
-            if self.world.cancel.is_cancelled() {
-                return Ok(TickEnd::Interrupted);
+        };
+        self.floor.ending = true;
+        while !self.floor.running.is_empty() {
+            self.floor.pause();
+        }
+        for left in std::mem::take(&mut self.floor.left) {
+            match left {
+                Left::Panicked(panic) => resume_unwind(panic),
+                Left::Failed(error) if end.is_ok() => end = Err(error),
+                Left::Failed(_) | Left::Ends(_) | Left::Settled => {}
             }
-            match rest(self.state(), self.now()) {
-                Some(Action::Idle { reason }) => return Ok(TickEnd::Idle { reason }),
-                Some(Action::ClearWait) => {
-                    let for_a_person = self
-                        .state()
-                        .wait
-                        .as_ref()
-                        .map(|wait| wait.reason.clone())
-                        .filter(|reason| waits_for_a_person(reason));
-                    if let Some(reason) = for_a_person {
-                        // The campaign still waits for a person. What ran
-                        // out is the time the forge asked to be left alone
-                        // for, so the look at the change is due again.
-                        self.record(&Event::WaitSet {
-                            until: None,
-                            reason,
-                        })?;
-                    } else {
-                        self.record(&Event::WaitCleared {})?;
-                    }
-                    // Time has passed; the base branch may have moved, and
-                    // somebody may have asked the campaign to rest.
-                    self.loaded = None;
-                    self.steering.clear = false;
-                    continue;
-                }
-                Some(Action::Wait {
-                    until: None,
-                    reason,
-                }) if waits_for_a_person(&reason) => {
-                    // Which forge to ask is in the configuration.
-                    if matches!(self.ready()?, Readied::Halted) {
-                        continue;
-                    }
-                    let over = if reason == WAIT_STOP {
-                        self.stop_is_lifted()
-                    } else {
-                        self.review_is_over()
-                    };
-                    match self.unless_limited(over)? {
-                        Asked::Answer(true) => {
-                            self.record(&Event::WaitCleared {})?;
-                            self.loaded = None;
-                        }
-                        Asked::Answer(false) => {
-                            // Whoever asks the campaign to rest while it
-                            // waits for somebody else reads that they
-                            // were heard.
-                            if reason != WAIT_STOP {
-                                self.glance_at_the_signals();
-                            }
-                            return Ok(TickEnd::Waiting {
-                                until: None,
-                                reason,
-                            });
-                        }
-                        // The wait is for the person still, and it now says
-                        // when the forge may be asked again. A wait for the
-                        // limit alone would forget that there is a change
-                        // to clear away once the person has decided.
-                        Asked::LimitedUntil(until) => self.record(&Event::WaitSet {
-                            until: Some(until),
-                            reason,
-                        })?,
-                    }
-                    continue;
-                }
-                Some(Action::Wait { until, reason }) => {
-                    return Ok(TickEnd::Waiting { until, reason });
-                }
-                _ => {}
-            }
-            if self.out_of_time() {
-                return Ok(TickEnd::TimeLimit);
-            }
-            match self.ready()? {
-                Readied::Already => {}
-                // A forge that cannot be set up is found out now, and not
-                // after an agent has worked for an hour.
-                Readied::Loaded => {
-                    self.forge_between()?;
-                }
-                // The top of the loop finds the halt and ends the tick.
-                Readied::Halted => continue,
-            }
-            let policy = match &self.loaded {
-                Some(loaded) => loaded.config.policy,
-                None => continue,
-            };
-            let action = decide(self.state(), self.now(), &policy);
-            match &action {
-                // `rest` has the first word on these at the top of the loop.
-                Action::Idle { .. } | Action::Wait { .. } | Action::ClearWait => {}
-                Action::StartIteration { iter } => {
-                    // The limit is on iterations. What the last one leads
-                    // to, a halt or a wait, is still put on record: whoever
-                    // looks at the campaign next sees where it stands.
-                    let enough = self
-                        .options
-                        .max_iterations
-                        .is_some_and(|max| self.iterations >= max);
-                    // The top of the loop finds the wait and ends the tick.
-                    if !enough && self.held_back()? {
-                        continue;
-                    }
-                    match self.unless_limited(self.previous_change_is_open(*iter))? {
-                        Asked::Answer(Some(reason)) => self.record(&Event::WaitSet {
-                            until: None,
-                            reason: reason.to_owned(),
-                        })?,
-                        Asked::Answer(None) if enough => return Ok(TickEnd::IterationLimit),
-                        Asked::Answer(None) => {
-                            self.record(&Event::IterationStarted { iter: *iter })?;
-                        }
-                        // The top of the loop finds the wait and ends the
-                        // tick; the iteration starts after it.
-                        Asked::LimitedUntil(until) => self.record(&Event::WaitSet {
-                            until: Some(until),
-                            reason: WAIT_RATE_LIMIT.to_owned(),
-                        })?,
-                    }
-                }
-                Action::StartPhase { iter, phase } | Action::ResumePhase { iter, phase, .. } => {
-                    // What follows a merge of the engine's own goes on
-                    // whoever asks the campaign to rest: the base branch
-                    // is looked at, and the merge undone when it broke it.
-                    let past_the_merge = *phase == Phase::Feedback && self.merge_was_asked_for();
-                    if !past_the_merge && self.held_back()? {
-                        continue;
-                    }
-                    if let Some(event) = action.event() {
-                        self.record(&event)?;
-                    }
-                    if let Some(end) = self.run_phase(*iter, *phase)? {
-                        return Ok(end);
-                    }
-                }
-                Action::FinishIteration { .. } => {
-                    if let Some(event) = action.event() {
-                        self.record(&event)?;
-                    }
-                    self.iterations += 1;
-                    // The next iteration reads the configuration afresh.
-                    self.loaded = None;
-                    // An iteration is whole: this is where the copy of the
-                    // journal moves on. A copy that turns out to be another
-                    // history halts the campaign before the next one starts.
-                    self.sync_mirror()?;
-                }
-                Action::FailPhase { iter, phase, .. } => {
-                    if *phase == Phase::Feedback {
-                        self.dispose_of_a_merge(*iter)?;
-                    }
-                    if let Some(event) = action.event() {
-                        self.record(&event)?;
-                    }
-                }
-                Action::StartWait { .. }
-                | Action::Pause { .. }
-                | Action::Halt { .. }
-                | Action::SkipPhase { .. } => {
-                    if let Some(event) = action.event() {
-                        self.record(&event)?;
-                    }
+        }
+        if matches!(end, Ok(TickEnd::Interrupted | TickEnd::TimeLimit))
+            && let Some(request) = self.world.host.stop_request()
+        {
+            return self.honour(&request);
+        }
+        end
+    }
+
+    /// Does the next thing there is to do, or waits a moment for the lanes
+    /// when there is nothing. Returns the end of the tick when it has come.
+    fn next<'scope>(
+        &mut self,
+        scope: &'scope Scope<'scope, '_>,
+    ) -> Result<Option<TickEnd>, EngineError>
+    where
+        'f: 'scope,
+        'a: 'scope,
+    {
+        while let Some(left) = self.floor.left.pop() {
+            match left {
+                Left::Settled => {}
+                Left::Ends(end) => return Ok(Some(end)),
+                Left::Failed(error) => return Err(error),
+                Left::Panicked(panic) => {
+                    self.floor.left.push(Left::Panicked(panic));
+                    return Ok(Some(TickEnd::Interrupted));
                 }
             }
         }
+        if self.world.host.stop_request().is_some() || self.world.cancel.is_cancelled() {
+            return Ok(Some(TickEnd::Interrupted));
+        }
+        let mut rested = rest(self.state(), self.now());
+        match rested {
+            Some(Action::ClearWait { iter }) => {
+                self.clear_wait(iter)?;
+                return Ok(None);
+            }
+            // The campaign rests as soon as the lanes have come to an end
+            // with what they are doing.
+            Some(Action::Idle { .. }) if self.is_busy() => {
+                self.floor.pause();
+                return Ok(None);
+            }
+            Some(Action::Idle { reason }) => return Ok(Some(TickEnd::Idle { reason })),
+            _ => {}
+        }
+        if self.state().wait.is_some() {
+            if self.is_busy() {
+                self.floor.pause();
+                return Ok(None);
+            }
+            if let Some(Action::Wait {
+                until: None,
+                reason,
+            }) = &rested
+                && reason == WAIT_STOP
+                && !self.still_asked_to_rest()?
+            {
+                return Ok(None);
+            }
+        } else if self.look_at_the_changes()? {
+            // How many lanes there are is known by now, and there may be
+            // one that has nothing to wait for.
+            rested = rest(self.state(), self.now());
+        }
+        match rested {
+            Some(Action::Wait { until, reason }) => {
+                return Ok(Some(TickEnd::Waiting { until, reason }));
+            }
+            Some(_) => return Ok(None),
+            None => {}
+        }
+        if self.out_of_time() {
+            return Ok(Some(TickEnd::TimeLimit));
+        }
+        // The next look finds the halt and ends the tick.
+        if self.ready()? == Readied::Halted {
+            return Ok(None);
+        }
+        let Some(loaded) = &self.loaded else {
+            return Ok(None);
+        };
+        // The number of lanes is the one read last: it is the campaign's,
+        // while the limits are those of the oldest iteration at work.
+        let policy = Policy {
+            lanes: self.state().lanes,
+            ..loaded.config.policy
+        };
+        for action in decide_all(self.state(), self.now(), &policy) {
+            if self.may_be_done_now(&action) {
+                return self.carry_out(&action, scope);
+            }
+        }
+        if self.is_busy() {
+            self.floor.pause();
+            return Ok(None);
+        }
+        // What is left stands back for an iteration that waits.
+        Ok(Some(match self.state().nearest_wait() {
+            Some((_, wait)) => TickEnd::Waiting {
+                until: wait.until,
+                reason: wait.reason.clone(),
+            },
+            None => TickEnd::Interrupted,
+        }))
+    }
+
+    /// Whether a phase runs in a lane of its own right now.
+    fn is_busy(&self) -> bool {
+        !self.floor.running.is_empty()
+    }
+
+    /// Whether something the core says comes next can be begun beside what
+    /// the lanes are doing.
+    ///
+    /// Two of the four phases run in one lane at a time. Of two planners at
+    /// work at the same time neither knows what the other will choose, and
+    /// one would have planned in vain. And of two iterations that merge at
+    /// the same time, neither could answer for what the base branch holds
+    /// afterwards: the feedback phase ends with a look at that, and with
+    /// the undoing of the merge when it broke something. Until an iteration
+    /// that asked for its merge has said that the base branch is sound, or
+    /// has ended, no other begins its feedback, not even while the first one
+    /// waits. No other begins to plan either: a plan starts from the base
+    /// branch, and work that starts from a broken one is turned down for
+    /// what somebody else did.
+    fn may_be_done_now(&self, action: &Action) -> bool {
+        let running = |phase: Phase| self.floor.running.values().any(|other| *other == phase);
+        match action {
+            Action::StartPhase { iter, phase } | Action::ResumePhase { iter, phase, .. } => {
+                !self.floor.running.contains_key(iter)
+                    && match phase {
+                        Phase::Plan | Phase::Feedback => {
+                            !running(*phase)
+                                && self.landing().is_none_or(|landing| landing == *iter)
+                        }
+                        Phase::Build | Phase::Experiment => true,
+                    }
+            }
+            Action::FailPhase { iter, .. }
+            | Action::SkipPhase { iter, .. }
+            | Action::FinishIteration { iter, .. } => !self.floor.running.contains_key(iter),
+            // What the last iterations of the tick lead to is written down
+            // once they are all over.
+            Action::StartIteration { .. } => {
+                self.state().open.is_empty() || !(self.enough() || self.copy_is_overdue())
+            }
+            Action::Wait { .. } => !self.is_busy(),
+            _ => true,
+        }
+    }
+
+    /// The open iteration that has asked the forge to merge its change and
+    /// has not said yet that the base branch is sound with it.
+    fn landing(&self) -> Option<u64> {
+        self.state()
+            .open
+            .values()
+            .find(|iteration| {
+                merge_was_asked_for(iteration)
+                    && matches!(
+                        iteration.disposition,
+                        None | Some(Disposition::Escalated | Disposition::Broken)
+                    )
+            })
+            .map(|iteration| iteration.iter)
+    }
+
+    /// Whether the lanes should come to an end together, so that the copy of
+    /// the journal can move on. An iteration that waits may do so for
+    /// hours, and nobody stands idle for it.
+    fn copy_is_overdue(&self) -> bool {
+        self.mirror.branch.is_some()
+            && !self.mirror.diverged
+            && self.state().waits.is_empty()
+            && self
+                .state()
+                .open_since
+                .and_then(|since| since.checked_add(COPY_AT_LEAST_EVERY))
+                .is_some_and(|due| self.now() >= due)
+    }
+
+    /// Whether the tick has done, or has begun, as many iterations as it
+    /// may.
+    fn enough(&self) -> bool {
+        let open = u64::try_from(self.state().open.len()).unwrap_or(u64::MAX);
+        self.options
+            .max_iterations
+            .is_some_and(|max| self.iterations.saturating_add(open) >= max)
+    }
+
+    /// Does one of the things the core says come next.
+    fn carry_out<'scope>(
+        &mut self,
+        action: &Action,
+        scope: &'scope Scope<'scope, '_>,
+    ) -> Result<Option<TickEnd>, EngineError>
+    where
+        'f: 'scope,
+        'a: 'scope,
+    {
+        match action {
+            // `rest` has the first word on these.
+            Action::Idle { .. } | Action::ClearWait { .. } => {}
+            Action::Wait { until, reason } => {
+                return Ok(Some(TickEnd::Waiting {
+                    until: *until,
+                    reason: reason.clone(),
+                }));
+            }
+            Action::StartIteration { iter } => return self.start_iteration(*iter),
+            Action::StartPhase { iter, phase } | Action::ResumePhase { iter, phase, .. } => {
+                // What follows a merge of the engine's own goes on whoever
+                // asks the campaign to rest: the base branch is looked at,
+                // and the merge undone when it broke it.
+                let past_the_merge = *phase == Phase::Feedback
+                    && self
+                        .state()
+                        .iteration(*iter)
+                        .is_some_and(merge_was_asked_for);
+                if !past_the_merge && self.held_back()? {
+                    return Ok(None);
+                }
+                // A plan starts from the base branch, and the feedback
+                // merges into it.
+                if !past_the_merge
+                    && matches!(phase, Phase::Plan | Phase::Feedback)
+                    && self.ask_about_the_ended()?
+                {
+                    return Ok(None);
+                }
+                let loaded = self.config_of(*iter)?;
+                if let Some(event) = action.event() {
+                    self.record(&event)?;
+                }
+                // A phase takes its time: whatever is started after it is
+                // started after another look at whether the campaign was
+                // asked to rest.
+                self.steering.clear = false;
+                if self.state().lanes <= 1 && !self.is_busy() {
+                    self.iter = Some(*iter);
+                    let mine = self.loaded.replace(loaded);
+                    let left = self.run_phase(*iter, *phase);
+                    self.loaded = mine;
+                    self.iter = None;
+                    return left;
+                }
+                let floor = self.floor.floor();
+                Floor::enter(&mut self.floor, *iter, *phase);
+                let (world, options, started) = (self.world, self.options.clone(), self.started);
+                let (iter, phase) = (*iter, *phase);
+                scope.spawn(move || lane(floor, world, options, started, loaded, iter, phase));
+            }
+            Action::FinishIteration { iter, .. } => {
+                if let Some(event) = action.event() {
+                    self.record(&event)?;
+                }
+                self.iterations += 1;
+                // The next iteration reads the configuration afresh.
+                self.configs.remove(iter);
+                self.loaded = None;
+                // An iteration is whole: this is where the copy of the
+                // journal moves on, unless another one is open. A copy that
+                // turns out to be another history halts the campaign before
+                // the next one starts.
+                if self.state().open.is_empty() {
+                    self.sync_mirror()?;
+                }
+            }
+            Action::FailPhase { iter, phase, .. } => {
+                if *phase == Phase::Feedback {
+                    self.iter = Some(*iter);
+                    let disposed = self.dispose_of_a_merge(*iter);
+                    self.iter = None;
+                    disposed?;
+                }
+                if let Some(event) = action.event() {
+                    self.record(&event)?;
+                }
+            }
+            Action::StartWait { .. }
+            | Action::Pause { .. }
+            | Action::Halt { .. }
+            | Action::SkipPhase { .. } => {
+                if let Some(event) = action.event() {
+                    self.record(&event)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Starts an iteration, unless something turns up that comes first: a
+    /// request to rest, or a change of an earlier iteration that lies with
+    /// a person.
+    fn start_iteration(&mut self, iter: u64) -> Result<Option<TickEnd>, EngineError> {
+        // The limit is on iterations. What the last one leads to, a halt or
+        // a wait, is still put on record: whoever looks at the campaign
+        // next sees where it stands.
+        let enough = self.enough();
+        // The next look finds the wait and ends the tick.
+        if !enough && self.held_back()? {
+            return Ok(None);
+        }
+        if self.ask_about_the_ended()? {
+            // That took a lane, or the forge takes no more requests.
+            // Whether there is something else to do is for the core to say.
+            return Ok(None);
+        }
+        if iter <= 1 {
+            // Nothing came before. The forge is asked all the same, about
+            // the branch this iteration will use: a campaign whose forge
+            // cannot be reached, or does not accept its token, finds that
+            // out here and not after its first agent has done its work.
+            let asked = self
+                .forge_between()
+                .and_then(|forge| Ok(forge.find_change(&names::branch(iter))?));
+            if let Asked::LimitedUntil(until) = self.unless_limited(asked)? {
+                self.wait_for_the_forge(until)?;
+                return Ok(None);
+            }
+        }
+        if enough {
+            return Ok(Some(TickEnd::IterationLimit));
+        }
+        // The configuration at hand is that of the oldest open iteration.
+        // Without one, it was read for this one.
+        let loaded = match &self.loaded {
+            Some(loaded) if self.state().open.is_empty() => Arc::clone(loaded),
+            _ => {
+                let loaded = self.load(None)?;
+                let lanes = self.state().lanes;
+                self.note_lanes(&loaded)?;
+                if self.state().lanes < lanes {
+                    // There may be no room for it any more.
+                    return Ok(None);
+                }
+                loaded
+            }
+        };
+        self.record(&Event::IterationStarted { iter })?;
+        self.configs.insert(iter, loaded);
+        Ok(None)
+    }
+
+    /// Asks about the changes of the iterations that have ended and left
+    /// them to a person, and puts the wait for each on record that is still
+    /// open. Until then nobody knows whether the merge of such an iteration
+    /// is to be undone, and with it whether the base branch is sound.
+    /// Returns true when there is a wait on record that was not there.
+    fn ask_about_the_ended(&mut self) -> Result<bool, EngineError> {
+        let ended: Vec<u64> = self
+            .state()
+            .undecided
+            .keys()
+            .copied()
+            .filter(|ended| !self.state().waits.contains_key(ended))
+            .collect();
+        let mut one_is_open = false;
+        for ended in ended {
+            match self.unless_limited(self.lies_with_a_person(ended))? {
+                Asked::Answer(None) => {}
+                Asked::Answer(Some(reason)) => {
+                    one_is_open = true;
+                    self.record(&Event::WaitSet {
+                        until: None,
+                        reason: reason.to_owned(),
+                        iter: Some(ended),
+                    })?;
+                }
+                Asked::LimitedUntil(until) => {
+                    self.wait_for_the_forge(until)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(one_is_open)
+    }
+
+    /// Nothing goes on before the forge takes requests again.
+    fn wait_for_the_forge(&mut self, until: Timestamp) -> Result<(), EngineError> {
+        self.record(&Event::WaitSet {
+            until: Some(until),
+            reason: WAIT_RATE_LIMIT.to_owned(),
+            iter: None,
+        })
+    }
+
+    /// Records that a wait is over whose time has passed.
+    fn clear_wait(&mut self, iter: Option<u64>) -> Result<(), EngineError> {
+        // Time has passed; the base branch may have moved, and somebody may
+        // have asked the campaign to rest.
+        self.loaded = None;
+        self.steering.clear = false;
+        if let Some(iter) = &iter {
+            self.configs.remove(iter);
+            self.looked.remove(iter);
+        }
+        let wait = match &iter {
+            Some(iter) => self.state().waits.get(iter),
+            None => self.state().wait.as_ref(),
+        };
+        let for_a_person = wait
+            .map(|wait| wait.reason.clone())
+            .filter(|reason| waits_for_a_person(reason));
+        self.record(&match for_a_person {
+            // It still waits for a person. What ran out is the time the
+            // forge asked to be left alone for, so the look at the change
+            // is due again.
+            Some(reason) => Event::WaitSet {
+                until: None,
+                reason,
+                iter,
+            },
+            None => Event::WaitCleared { iter },
+        })
+    }
+
+    /// Looks again for a campaign that rests because it was asked to.
+    /// Returns true when it still does and the tick is over, and false when
+    /// the state has changed.
+    fn still_asked_to_rest(&mut self) -> Result<bool, EngineError> {
+        // Which forge to ask is in the configuration.
+        if self.ready()? == Readied::Halted {
+            return Ok(false);
+        }
+        let lifted = self.stop_is_lifted();
+        match self.unless_limited(lifted)? {
+            Asked::Answer(true) => {
+                self.record(&Event::WaitCleared { iter: None })?;
+                self.loaded = None;
+                Ok(false)
+            }
+            Asked::Answer(false) => Ok(true),
+            Asked::LimitedUntil(until) => {
+                self.record(&Event::WaitSet {
+                    until: Some(until),
+                    reason: WAIT_STOP.to_owned(),
+                    iter: None,
+                })?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Looks at the changes that lie with a person, those it has not looked
+    /// at for a while. Returns true when it looked at one.
+    fn look_at_the_changes(&mut self) -> Result<bool, EngineError> {
+        let now = self.now();
+        let due: Vec<(u64, String)> = self
+            .state()
+            .waits
+            .iter()
+            .filter(|(_, wait)| wait.until.is_none() && waits_for_a_person(&wait.reason))
+            .filter(|(iter, _)| {
+                self.looked.get(iter).is_none_or(|at| {
+                    at.checked_add(LOOK_AT_CHANGES)
+                        .is_some_and(|due| now >= due)
+                })
+            })
+            .map(|(iter, wait)| (*iter, wait.reason.clone()))
+            .collect();
+        if due.is_empty() {
+            return Ok(false);
+        }
+        if self.ready()? == Readied::Halted {
+            return Ok(true);
+        }
+        let mut one_is_open = false;
+        let mut one_is_over = false;
+        for (iter, reason) in due {
+            self.looked.insert(iter, now);
+            match self.unless_limited(self.review_is_over(iter))? {
+                Asked::Answer(true) => {
+                    self.record(&Event::WaitCleared { iter: Some(iter) })?;
+                    one_is_over = true;
+                    self.steering.clear = false;
+                }
+                Asked::Answer(false) => one_is_open = true,
+                // The wait is for the person still, and it now says when
+                // the forge may be asked again. A wait for the limit alone
+                // would forget that there is a change to clear away once
+                // the person has decided.
+                Asked::LimitedUntil(until) => self.record(&Event::WaitSet {
+                    until: Some(until),
+                    reason,
+                    iter: Some(iter),
+                })?,
+            }
+        }
+        // Whoever asks the campaign to rest while it waits for somebody
+        // else reads that they were heard.
+        if one_is_open && self.loaded.is_some() && rest(self.state(), now).is_some() {
+            self.glance_at_the_signals();
+        }
+        // The base branch may have the change now.
+        if one_is_over && self.state().open.is_empty() {
+            self.loaded = None;
+        }
+        Ok(true)
     }
 
     /// Reads the configuration when the tick does not have it. The first
@@ -427,11 +889,17 @@ impl Run<'_> {
     /// taken up somewhere else finds that out before it starts anything.
     fn ready(&mut self) -> Result<Readied, EngineError> {
         if self.loaded.is_some() {
-            return Ok(Readied::Already);
+            return Ok(Readied::Yes);
         }
-        let loaded = self.load()?;
+        let oldest = self.state().open.keys().next().copied();
+        let loaded = match oldest {
+            Some(oldest) => self.config_of(oldest)?,
+            None => self.load(None)?,
+        };
         self.mirror.branch = loaded.config.ledger.mirror_branch.clone();
-        self.mirror.secrets.clone_from(&loaded.secrets);
+        if oldest.is_none() {
+            self.note_lanes(&loaded)?;
+        }
         self.loaded = Some(loaded);
         if !self.mirror.seen {
             self.mirror.seen = true;
@@ -439,7 +907,30 @@ impl Run<'_> {
                 return Ok(Readied::Halted);
             }
         }
-        Ok(Readied::Loaded)
+        // A forge that cannot be set up is found out now, and not after an
+        // agent has worked for an hour.
+        self.forge_between()?;
+        Ok(Readied::Yes)
+    }
+
+    /// The configuration the open iteration `iter` works by.
+    fn config_of(&mut self, iter: u64) -> Result<Arc<Loaded>, EngineError> {
+        if let Some(loaded) = self.configs.get(&iter) {
+            return Ok(Arc::clone(loaded));
+        }
+        let loaded = self.load(Some(iter))?;
+        self.configs.insert(iter, Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    /// Puts on record how many lanes the campaign has by a configuration
+    /// that was just read from the base branch.
+    fn note_lanes(&mut self, loaded: &Loaded) -> Result<(), EngineError> {
+        let lanes = loaded.config.policy.lanes.max(1);
+        if lanes == self.state().lanes.max(1) {
+            return Ok(());
+        }
+        self.record(&Event::LanesSet { lanes })
     }
 
     /// Brings the copy of the journal at the remote up to the end of the
@@ -463,8 +954,8 @@ impl Run<'_> {
         } else {
             // Whether or not this works, it is not tried again in this
             // tick before there is more to copy.
-            self.mirror.records = self.records;
-            let known: Vec<&[u8]> = self.mirror.secrets.iter().map(Vec::as_slice).collect();
+            self.mirror.records = self.floor.records;
+            let known: Vec<&[u8]> = self.floor.secrets.iter().map(Vec::as_slice).collect();
             self.world.mirror.publish(&branch, &known)
         };
         match found {
@@ -499,12 +990,15 @@ impl Run<'_> {
                     ),
                     MAX_NOTE_BYTES,
                 );
-                let said = self.mirror.warned.and_then(|at| self.warnings.get_mut(at));
+                let said = self
+                    .mirror
+                    .warned
+                    .and_then(|at| self.floor.warnings.get_mut(at));
                 if let Some(said) = said {
                     *said = warning;
                 } else {
-                    self.mirror.warned = Some(self.warnings.len());
-                    self.warnings.push(warning);
+                    self.mirror.warned = Some(self.floor.warnings.len());
+                    self.floor.warnings.push(warning);
                 }
                 Ok(false)
             }
@@ -518,7 +1012,7 @@ impl Run<'_> {
     pub(crate) fn mirror_at_rest(&mut self) -> Result<bool, EngineError> {
         if self.world.cancel.is_cancelled()
             || self.state().current().is_some()
-            || self.records == self.mirror.records
+            || self.floor.records == self.mirror.records
         {
             return Ok(false);
         }
@@ -560,9 +1054,6 @@ impl Run<'_> {
     /// ended or why the engine let go of it. Returns the end of the tick
     /// when the tick ends here.
     fn run_phase(&mut self, iter: u64, phase: Phase) -> Result<Option<TickEnd>, EngineError> {
-        // A phase takes its time: whatever is started after it is started
-        // after another look at whether the campaign was asked to rest.
-        self.steering.clear = false;
         let result = match phase {
             Phase::Plan => self.plan(iter),
             Phase::Build => self.build(iter),
@@ -587,7 +1078,7 @@ impl Run<'_> {
             Err(Flow::Trouble { error, .. }) => {
                 // Trouble outside a step: nothing to count, so it is only
                 // written down, and the next tick tries again.
-                self.trouble = Some(error.clone());
+                self.floor.trouble = Some(error.clone());
                 self.record(&Event::PhaseSuspended {
                     iter,
                     phase,
@@ -603,16 +1094,19 @@ impl Run<'_> {
                 self.record(&Event::WaitSet {
                     until,
                     reason: reason.to_owned(),
+                    // Whoever asks for rest asks it of the campaign. The
+                    // rest is this iteration's own affair.
+                    iter: (reason != WAIT_STOP).then_some(iter),
                 })?;
                 if reason == WAIT_ERROR {
-                    self.trouble = Some(note.clone());
+                    self.floor.trouble = Some(note.clone());
                 }
                 self.record(&Event::PhaseSuspended {
                     iter,
                     phase,
                     reason: note,
                 })?;
-                // The top of the loop finds the wait and ends the tick.
+                // The tick ends once there is nothing beside it to do.
                 Ok(None)
             }
             Err(Flow::Interrupted(reason)) => {
@@ -621,9 +1115,7 @@ impl Run<'_> {
                     phase,
                     reason,
                 })?;
-                if let Some(request) = self.world.host.stop_request() {
-                    return self.honour(&request).map(Some);
-                }
+                // A request to stop is honoured when every lane has let go.
                 Ok(Some(if self.world.cancel.is_cancelled() {
                     TickEnd::Interrupted
                 } else if self.out_of_time() {
@@ -655,45 +1147,33 @@ impl Run<'_> {
         }
     }
 
-    /// Whether a change of the iteration before `iter` still waits for a
-    /// person, as the reason of the wait for it: [`WAIT_REVIEW`] for the
-    /// change with its work, [`WAIT_REVERT`] for the change that undoes
-    /// its merge. The next iteration would build on a base that is about
-    /// to change, so it does not start.
-    fn previous_change_is_open(&self, iter: u64) -> Result<Option<&'static str>, EngineError> {
-        if iter <= 1 {
-            // Nothing came before. The forge is asked all the same, about
-            // the branch this iteration will use: a campaign whose forge
-            // cannot be reached, or does not accept its token, finds that
-            // out here and not after its first agent has done its work.
-            self.forge_between()?.find_change(&names::branch(iter))?;
-            return Ok(None);
-        }
+    /// Whether a change of the iteration `ended` still waits for a person,
+    /// as the reason of the wait for it: [`WAIT_REVIEW`] for the change
+    /// with its work, [`WAIT_REVERT`] for the change that undoes its merge.
+    /// What is decided about it changes the base branch, so it holds the
+    /// lane of the iteration.
+    fn lies_with_a_person(&self, ended: u64) -> Result<Option<&'static str>, EngineError> {
         let forge = self.forge_between()?;
-        let change = forge.find_change(&names::branch(iter - 1))?;
+        let change = forge.find_change(&names::branch(ended))?;
         match change.map(|change| change.state) {
             Some(ChangeState::Open) => Ok(Some(WAIT_REVIEW)),
             // A merge the engine wanted undone waits as well, in the change
             // that undoes it.
             Some(ChangeState::Merged { .. }) => Ok(forge
-                .find_change(&names::revert_branch(iter - 1))?
+                .find_change(&names::revert_branch(ended))?
                 .filter(|undoing| undoing.state == ChangeState::Open)
                 .map(|_| WAIT_REVERT)),
             Some(ChangeState::Closed { .. }) | None => Ok(None),
         }
     }
 
-    /// Looks at the change the campaign waits for a person to decide, and
-    /// clears away its branches when the person has decided. After a merge
-    /// the engine could not undo by itself, that change is the one that
-    /// undoes the merge.
-    fn review_is_over(&self) -> Result<bool, EngineError> {
-        let previous = self.state().next_iter.saturating_sub(1);
-        if previous == 0 {
-            return Ok(true);
-        }
+    /// Looks at the change of the iteration `ended` that waits for a person
+    /// to decide, and clears away its branches when the person has decided.
+    /// After a merge the engine could not undo by itself, that change is
+    /// the one that undoes the merge.
+    fn review_is_over(&self, ended: u64) -> Result<bool, EngineError> {
         let forge = self.forge_between()?;
-        let Some(change) = forge.find_change(&names::branch(previous))? else {
+        let Some(change) = forge.find_change(&names::branch(ended))? else {
             return Ok(true);
         };
         match change.state {
@@ -701,30 +1181,38 @@ impl Run<'_> {
             ChangeState::Merged { .. } => {
                 // What waits may be the change that undoes this merge. Its
                 // branch goes once a person has merged or closed it.
-                let undoing = forge.find_change(&names::revert_branch(previous))?;
+                let undoing = forge.find_change(&names::revert_branch(ended))?;
                 if undoing.is_some_and(|undoing| undoing.state == ChangeState::Open) {
                     return Ok(false);
                 }
-                self.world.workspace.drop_revert_branch(previous)?;
-                self.world.workspace.drop_remote_branch(previous)?;
-                self.world.workspace.drop_local_branch(previous)?;
+                self.world.workspace.drop_revert_branch(ended)?;
+                self.world.workspace.drop_remote_branch(ended)?;
+                self.world.workspace.drop_local_branch(ended)?;
                 Ok(true)
             }
             ChangeState::Closed { .. } => {
                 // The local branch stays: the work was not taken, and
                 // somebody may still want to look at it.
-                self.world.workspace.drop_remote_branch(previous)?;
+                self.world.workspace.drop_remote_branch(ended)?;
                 Ok(true)
             }
         }
     }
 
-    fn load(&self) -> Result<Loaded, EngineError> {
-        load(self.state(), self.world.host, self.world.workspace)
+    /// Reads the configuration: the one the open iteration `iter` started
+    /// with, or the one the next iteration will.
+    fn load(&mut self, iter: Option<u64>) -> Result<Arc<Loaded>, EngineError> {
+        let loaded = load(self.state(), iter, self.world.host, self.world.workspace)?;
+        for secret in &loaded.secrets {
+            if !self.floor.secrets.contains(secret) {
+                self.floor.secrets.push(secret.clone());
+            }
+        }
+        Ok(Arc::new(loaded))
     }
 }
 
-impl<'a> Run<'a> {
+impl<'a> Run<'_, 'a> {
     /// The forge of the configuration that is loaded, for what the tick
     /// does between two phases.
     pub(crate) fn forge_between(&self) -> Result<Masked<'a>, EngineError> {
@@ -749,7 +1237,8 @@ pub fn read_configuration(
     host: &dyn Host,
     workspace: &dyn Workspace,
 ) -> Result<(Oid, Config), EngineError> {
-    load(state, host, workspace).map(|loaded| (loaded.base, loaded.config))
+    let oldest = state.current().map(|iteration| iteration.iter);
+    load(state, oldest, host, workspace).map(|loaded| (loaded.base, loaded.config))
 }
 
 /// Reads the configuration and what belongs to it from the base branch.
@@ -759,6 +1248,7 @@ pub fn read_configuration(
 /// whatever has been merged since.
 fn load(
     state: &CampaignState,
+    iter: Option<u64>,
     host: &dyn Host,
     workspace: &dyn Workspace,
 ) -> Result<Loaded, EngineError> {
@@ -768,8 +1258,8 @@ fn load(
     };
     let source = info.source.as_ref().ok_or(EngineError::NotAttached)?;
 
-    let pinned = state
-        .current()
+    let pinned = iter
+        .and_then(|iter| state.iteration(iter))
         .and_then(|iteration| match iteration.steps.get("plan.tree") {
             Some(StepState::Done { result }) => result.get("base")?.as_str()?.parse().ok(),
             _ => None,

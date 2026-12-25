@@ -18,8 +18,10 @@
 //! why the action of every step has to be safe to repeat: it looks at the
 //! world first and does only what is still missing.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -35,13 +37,14 @@ use treadmill_proc::Sandbox;
 
 use crate::error::EngineError;
 use crate::experiments::{ExperimentReport, ExperimentRun};
+use crate::floor::Held;
 use crate::gates::{GateError, GateReport, GateRun};
 use crate::names;
 use crate::outgoing::Masked;
 use crate::ports::{PortError, RecordError};
 use crate::prompts::Prompts;
 use crate::steering::Steering;
-use crate::tick::{TickOptions, World};
+use crate::tick::{Outside, TickOptions};
 
 /// The failpoint between the effect of a step and its `step.done` record.
 /// With a count (`step.effect@3`) it names the third step this process
@@ -192,17 +195,25 @@ pub(crate) struct Loaded {
     pub(crate) secrets: Vec<Vec<u8>>,
 }
 
-/// A tick at work.
-pub(crate) struct Run<'a> {
-    pub(crate) world: World<'a>,
+/// A tick at work, or one lane of it. `'f` is how long the floor is there
+/// (see [`crate::floor`]), `'a` the world around the tick.
+pub(crate) struct Run<'f, 'a> {
+    pub(crate) world: Outside<'a>,
+    /// What the lanes have in common, the ledger above all.
+    pub(crate) floor: Held<'f, 'a>,
     pub(crate) options: TickOptions,
     pub(crate) started: Timestamp,
-    pub(crate) loaded: Option<Loaded>,
+    /// The iteration this is about. `None` between the iterations.
+    pub(crate) iter: Option<u64>,
+    /// The configuration that iteration works by. For the tick itself, the
+    /// one of the oldest open iteration, or of the next to start.
+    pub(crate) loaded: Option<Arc<Loaded>>,
+    /// The configurations of the open iterations, as far as this tick has
+    /// read them.
+    pub(crate) configs: BTreeMap<u64, Arc<Loaded>>,
+    /// When this tick last looked at the changes that lie with a person.
+    pub(crate) looked: BTreeMap<u64, Timestamp>,
     pub(crate) iterations: u64,
-    pub(crate) records: u64,
-    pub(crate) trouble: Option<String>,
-    /// What did not work and does not hold the campaign up.
-    pub(crate) warnings: Vec<String>,
     /// How far this tick has got with the copy of the journal at the
     /// remote.
     pub(crate) mirror: MirrorProgress,
@@ -217,11 +228,6 @@ pub(crate) struct MirrorProgress {
     /// The branch the copy is kept on, from the configuration that was
     /// read last. `None` when the campaign keeps no copy.
     pub(crate) branch: Option<String>,
-    /// The values that configuration trusted the engine with. They are
-    /// kept here because the copy is written when an iteration is over,
-    /// and the configuration is let go of at that moment. Every record is
-    /// looked through with them before it is made, for the same reason.
-    pub(crate) secrets: Vec<Vec<u8>>,
     /// Whether this tick has held the copy against the journal yet.
     pub(crate) seen: bool,
     /// How many records this tick had written when it last set out to
@@ -235,7 +241,7 @@ pub(crate) struct MirrorProgress {
     pub(crate) warned: Option<usize>,
 }
 
-impl<'a> Run<'a> {
+impl<'a> Run<'_, 'a> {
     /// The forge the configuration of this iteration asks for.
     ///
     /// What the engine writes there goes through [`Masked`] and has no
@@ -251,7 +257,7 @@ impl<'a> Run<'a> {
     }
 }
 
-impl Run<'_> {
+impl Run<'_, '_> {
     pub(crate) fn now(&self) -> Timestamp {
         self.world.host.now()
     }
@@ -302,11 +308,11 @@ impl Run<'_> {
     }
 
     pub(crate) fn state(&self) -> &CampaignState {
-        self.world.ledger.state()
+        self.floor.ledger.state()
     }
 
     pub(crate) fn iteration(&self) -> Option<&IterationState> {
-        self.state().current()
+        self.state().iteration(self.iter?)
     }
 
     /// Records one event.
@@ -318,9 +324,9 @@ impl Run<'_> {
     pub(crate) fn record(&mut self, event: &Event) -> Result<(), EngineError> {
         let now = self.now();
         let scrubbed = {
-            // The values of the configuration that was read last: a record
-            // made between two iterations is looked through with them too.
-            let known: Vec<&[u8]> = self.mirror.secrets.iter().map(Vec::as_slice).collect();
+            // The values of every configuration read so far: a record made
+            // between two iterations is looked through with them too.
+            let known: Vec<&[u8]> = self.floor.secrets.iter().map(Vec::as_slice).collect();
             // An event that cannot be written without the text is not
             // written with it.
             event
@@ -333,10 +339,11 @@ impl Run<'_> {
                     ),
                 })?
         };
-        self.world
+        let floor = &mut *self.floor;
+        floor
             .ledger
             .record(now, scrubbed.as_ref().unwrap_or(event))?;
-        self.records += 1;
+        floor.records += 1;
         Ok(())
     }
 
@@ -378,7 +385,7 @@ impl Run<'_> {
 
     /// What the tick read from the repository. A phase never runs before
     /// that has happened.
-    pub(crate) fn loaded(&self) -> Result<&Loaded, Flow> {
+    pub(crate) fn loaded(&self) -> Result<&Arc<Loaded>, Flow> {
         self.loaded.as_ref().ok_or_else(|| {
             Flow::failed(
                 FailureKind::Internal,
@@ -430,6 +437,11 @@ impl Run<'_> {
                 "operator request: {}",
                 clip(&request.reason, 200)
             )));
+        }
+        if self.floor.ending {
+            return Err(Flow::Interrupted(
+                "the tick ends because of something in another lane".to_owned(),
+            ));
         }
         if self.out_of_time() {
             return Err(Flow::Interrupted(
@@ -530,9 +542,9 @@ impl Run<'_> {
     }
 
     /// Fails the phase when a budget that covers its next step is used up.
-    pub(crate) fn require_budget(&self, phase: Phase) -> Result<(), Flow> {
+    pub(crate) fn require_budget(&self, iter: u64, phase: Phase) -> Result<(), Flow> {
         let budget = &self.loaded()?.config.policy.budget;
-        match budget.check(self.state(), self.now(), Some(phase)) {
+        match budget.check(self.state(), self.now(), iter, phase) {
             Some(exhausted) => Err(Flow::failed(
                 FailureKind::BudgetExhausted,
                 exhausted.to_string(),
@@ -556,19 +568,25 @@ impl Run<'_> {
         key: &str,
         prompt: &Rendered,
     ) -> Result<Value, Flow> {
-        let loaded = self.loaded()?;
+        let loaded = Arc::clone(self.loaded()?);
         let Some(executor) = loaded.config.executor_for(phase) else {
             return Err(Flow::failed(
                 FailureKind::ExecutorError,
                 format!("the configuration names no executor for the {phase} phase"),
             ));
         };
+        // Another lane may have as many calls under way as this executor
+        // takes.
+        while !self.floor.may_call(&executor.name, executor.max_concurrent) {
+            self.checkpoint()?;
+            self.floor.pause();
+        }
         let time_left =
             loaded
                 .config
                 .policy
                 .budget
-                .remaining_wall_clock(self.state(), self.now(), Some(phase));
+                .remaining_wall_clock(self.state(), self.now(), iter, phase);
         let out_dir = self
             .world
             .host
@@ -586,10 +604,10 @@ impl Run<'_> {
             sandbox: &sandbox,
         };
         let name = executor.name.clone();
+        let (runner, cancel) = (self.world.runner, self.world.cancel);
         let outcome = self
-            .world
-            .runner
-            .agent(executor, &request, self.world.cancel)
+            .floor
+            .call(&name, || runner.agent(executor, &request, cancel))
             .map_err(|error| Flow::Trouble {
                 kind: FailureKind::ExecutorError,
                 error: clip(&PortError::from_error(&error).message, MAX_NOTE_BYTES),
@@ -669,13 +687,13 @@ impl Run<'_> {
         keep_going: bool,
         source: &str,
     ) -> Result<GateReport, Flow> {
-        let loaded = self.loaded()?;
+        let loaded = Arc::clone(self.loaded()?);
         let time_limit =
             loaded
                 .config
                 .policy
                 .budget
-                .remaining_wall_clock(self.state(), self.now(), Some(phase));
+                .remaining_wall_clock(self.state(), self.now(), iter, phase);
         let out_dir = self.world.host.run_dir(&names::run_dir(iter, part));
         let workdir = self.world.workspace.tree_dir(iter);
         let sandbox = self.sandbox(&loaded.config.sandbox);
@@ -686,7 +704,8 @@ impl Run<'_> {
             sandbox: &sandbox,
             ..GateRun::new(gates, &workdir, &out_dir)
         };
-        let report = self.world.runner.gates(&run, self.world.cancel)?;
+        let (runner, cancel) = (self.world.runner, self.world.cancel);
+        let report = self.floor.apart(|| runner.gates(&run, cancel))?;
         self.charge(
             iter,
             phase,
@@ -721,13 +740,13 @@ impl Run<'_> {
         part: &str,
         source: &str,
     ) -> Result<ExperimentReport, Flow> {
-        let loaded = self.loaded()?;
+        let loaded = Arc::clone(self.loaded()?);
         let time_limit =
             loaded
                 .config
                 .policy
                 .budget
-                .remaining_wall_clock(self.state(), self.now(), Some(phase));
+                .remaining_wall_clock(self.state(), self.now(), iter, phase);
         let out_dir = self.world.host.run_dir(&names::run_dir(iter, part));
         let workdir = self.world.workspace.tree_dir(iter);
         // An experiment no metric reads is not run.
@@ -739,7 +758,8 @@ impl Run<'_> {
             sandbox: &sandbox,
             ..ExperimentRun::new(&experiments, &workdir, &out_dir)
         };
-        let report = self.world.runner.experiments(&run, self.world.cancel)?;
+        let (runner, cancel) = (self.world.runner, self.world.cancel);
+        let report = self.floor.apart(|| runner.experiments(&run, cancel))?;
         self.charge(
             iter,
             phase,

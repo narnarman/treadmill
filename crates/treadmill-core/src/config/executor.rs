@@ -25,6 +25,9 @@ pub const PROMPT_FILE_PLACEHOLDER: &str = "{prompt_file}";
 /// Placeholder in `argv` for a file the program writes its final message to.
 pub const LAST_MESSAGE_FILE_PLACEHOLDER: &str = "{last_message_file}";
 
+/// Most calls of one executor at the same time that can be asked for.
+const MAX_CONCURRENT_CALLS: u32 = 64;
+
 /// Most `limit_patterns` an executor may have.
 pub const MAX_LIMIT_PATTERNS: usize = 20;
 
@@ -175,6 +178,11 @@ pub struct ExecutorConfig {
     /// an allowance is used up and trying again right away is pointless.
     /// Compared without regard to ASCII case.
     pub limit_patterns: Vec<String>,
+    /// How many calls of this executor may run at the same time, for a
+    /// campaign with several lanes (`loop.lanes`). `None` leaves it to the
+    /// number of lanes. A model server has one by default: a machine that
+    /// answers one question well answers four at once badly or not at all.
+    pub max_concurrent: Option<u32>,
     /// What this executor's programs get that the `[sandbox]` table does
     /// not give every command.
     pub sandbox: ExecutorSandbox,
@@ -380,6 +388,7 @@ pub(super) struct RawExecutor {
     idle_timeout: Option<String>,
     max_output: Option<String>,
     limit_patterns: Option<Vec<String>>,
+    max_concurrent: Option<u32>,
     network: Option<String>,
     allow: Option<Vec<String>>,
     read_only: Option<Vec<String>>,
@@ -433,6 +442,7 @@ impl RawExecutor {
             idle_timeout: self.idle_timeout.or(base.idle_timeout),
             max_output: self.max_output.or(base.max_output),
             limit_patterns: self.limit_patterns.or(base.limit_patterns),
+            max_concurrent: self.max_concurrent.or(base.max_concurrent),
             base_url: self.base_url.or(base.base_url),
             model: self.model.or(base.model),
             api_key_env: self.api_key_env.or(base.api_key_env),
@@ -915,6 +925,14 @@ impl RawExecutor {
             writable: paths("writable", raw.writable.take()),
         };
 
+        let max_concurrent = raw.max_concurrent.or(is_api.then_some(1));
+        if max_concurrent.is_some_and(|calls| !(1..=MAX_CONCURRENT_CALLS).contains(&calls)) {
+            problems.add(
+                key("max_concurrent"),
+                format!("must be between 1 and {MAX_CONCURRENT_CALLS}"),
+            );
+        }
+
         ExecutorConfig {
             name: name.to_owned(),
             preset,
@@ -926,6 +944,7 @@ impl RawExecutor {
             idle_timeout,
             max_output,
             limit_patterns,
+            max_concurrent,
             sandbox,
             api,
         }
@@ -1044,6 +1063,24 @@ mod tests {
     }
 
     #[test]
+    fn a_model_server_is_asked_one_thing_at_a_time_unless_the_file_says_otherwise() {
+        let server = "[executor.a]\nkind = \"openai-compat\"\n\
+                      base_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n";
+        let calls = |text: &str| parse(text).executors[0].max_concurrent;
+        assert_eq!(calls(server), Some(1));
+        assert_eq!(calls(&format!("{server}max_concurrent = 4\n")), Some(4));
+        assert_eq!(calls(SCRIPT), None);
+        assert_eq!(calls(&format!("{SCRIPT}max_concurrent = 2\n")), Some(2));
+        for wrong in [0, 65] {
+            assert_problem(
+                &format!("{SCRIPT}max_concurrent = {wrong}\n"),
+                "executor.script.max_concurrent",
+                "between 1 and 64",
+            );
+        }
+    }
+
+    #[test]
     fn every_shipped_preset_is_a_valid_executor() {
         for name in preset_names() {
             let mut problems = Problems::default();
@@ -1118,6 +1155,7 @@ mod tests {
                 idle_timeout: None,
                 max_output: 256 * 1024 * 1024,
                 limit_patterns: vec![],
+                max_concurrent: None,
                 sandbox: ExecutorSandbox::default(),
                 api: None,
             }]
@@ -1162,6 +1200,7 @@ mod tests {
                 idle_timeout: Some(Duration::from_secs(90)),
                 max_output: 1024 * 1024,
                 limit_patterns: vec!["quota".into(), "Try again later".into()],
+                max_concurrent: None,
                 sandbox: ExecutorSandbox::default(),
                 api: None,
             }]
@@ -1469,6 +1508,7 @@ mod tests {
                 idle_timeout: Some(Duration::from_secs(10 * 60)),
                 max_output: 256 * 1024 * 1024,
                 limit_patterns: vec![],
+                max_concurrent: Some(1),
                 sandbox: ExecutorSandbox::default(),
                 api: Some(ApiConfig {
                     // The slash at the end is gone.

@@ -9,7 +9,7 @@ use serde_json::Value;
 use treadmill_core::{
     Action, Backoff, CampaignState, CampaignStatus, Disposition, Event, FailureKind, HaltReason,
     IdleReason, IterationOutcome, Phase, PhaseOutcome, PhaseState, Policy, StepState, Timestamp,
-    Usage, decide, decide_all,
+    Usage, WAIT_REVIEW, decide, decide_all,
 };
 
 const T0: Timestamp = Timestamp::UNIX_EPOCH;
@@ -169,7 +169,7 @@ fn check_actions(
             action,
             Action::Idle { .. }
                 | Action::Wait { .. }
-                | Action::ClearWait
+                | Action::ClearWait { .. }
                 | Action::StartWait { .. }
                 | Action::Pause { .. }
                 | Action::Halt { .. }
@@ -182,7 +182,7 @@ fn check_actions(
     let (start, of_iterations) = match actions.split_last() {
         Some((Action::StartIteration { iter }, rest)) => {
             prop_assert_eq!(*iter, state.next_iter);
-            prop_assert!(state.open.len() < lanes, "{:?}", actions);
+            prop_assert!(state.lanes_in_use() < lanes, "{:?}", actions);
             (true, rest)
         }
         _ => (false, actions),
@@ -198,7 +198,28 @@ fn check_actions(
             _ => None,
         })
         .collect();
-    let open: Vec<u64> = state.open.keys().copied().collect();
+    // An iteration that waits for itself is left alone, and so is one that
+    // would plan on or merge into a base branch known to be broken.
+    let needs_the_base = |phase: Phase| matches!(phase, Phase::Plan | Phase::Feedback);
+    let sound = state.base_is_sound();
+    prop_assert!(sound || !start, "{:?}", actions);
+    for action in of_iterations {
+        if let Action::StartPhase { phase, .. } | Action::ResumePhase { phase, .. } = action {
+            prop_assert!(sound || !needs_the_base(*phase), "{:?}", actions);
+        }
+    }
+    let open: Vec<u64> = state
+        .open
+        .values()
+        .filter(|open| !state.waits.contains_key(&open.iter))
+        .filter(|open| {
+            let next = Phase::ALL
+                .into_iter()
+                .find(|phase| !open.phase(*phase).is_settled());
+            sound || numbers.contains(&open.iter) || !next.is_some_and(needs_the_base)
+        })
+        .map(|open| open.iter)
+        .collect();
     prop_assert_eq!(&numbers, &open, "{:?}", actions);
     prop_assert_eq!(numbers.len(), of_iterations.len(), "{:?}", actions);
     // A full campaign does not start more, and neither does it sit idle.
@@ -219,6 +240,11 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
             .apply(now, &event)
             .map_err(|error| TestCaseError::fail(format!("{event:?} was rejected: {error}")))
     };
+
+    if policy.lanes > 1 {
+        let lanes = policy.lanes;
+        record(&mut state, now, Event::LanesSet { lanes })?;
+    }
 
     for &choice in choices {
         // An operator pauses now and then.
@@ -269,7 +295,11 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
             } => now = *deadline,
             Action::Wait { until: None, .. } => {
                 // The external condition is met.
-                record(&mut state, now, Event::WaitCleared {})?;
+                let (iter, wait) = state
+                    .nearest_wait()
+                    .expect("a campaign that waits has a wait");
+                prop_assert_eq!(wait.until, None);
+                record(&mut state, now, Event::WaitCleared { iter })?;
             }
             Action::StartWait { until, .. } => {
                 // The pause after a failed iteration: it lies in the future
@@ -280,13 +310,21 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
             }
             Action::Pause { .. } => {
                 // Without budgets the engine pauses for one reason only: a
-                // merge it could not undo. That comes between iterations.
+                // merge it could not undo. What is open beside it waits
+                // to plan or to merge.
                 prop_assert!(
                     state.broken_base.is_some(),
                     "a campaign without budgets and with a sound base branch was paused by the \
                      engine"
                 );
-                prop_assert!(state.current().is_none());
+                let going = state.open.values();
+                for iteration in going.filter(|open| !state.waits.contains_key(&open.iter)) {
+                    let plan = iteration.phase(Phase::Plan);
+                    let feedback_is_next = [Phase::Plan, Phase::Build, Phase::Experiment]
+                        .into_iter()
+                        .all(|phase| iteration.phase(phase).is_settled());
+                    prop_assert!(!plan.is_settled() || feedback_is_next);
+                }
             }
             Action::Halt {
                 reason:
@@ -313,6 +351,30 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                 // branch lets new work start beside what is open.
                 prop_assert!(!state.breaker.backoff_due || policy.backoff == Backoff::DISABLED);
                 prop_assert!(state.broken_base.is_none());
+                // The engine looks at the changes of the iterations that
+                // ended before it starts another. Now and then one still
+                // lies with a person, and that holds the lane.
+                let unseen = state
+                    .undecided
+                    .keys()
+                    .copied()
+                    .find(|iter| !state.waits.contains_key(iter));
+                if choice % 5 == 0
+                    && let Some(ended) = unseen
+                {
+                    let used = state.lanes_in_use();
+                    record(
+                        &mut state,
+                        now,
+                        Event::WaitSet {
+                            until: None,
+                            reason: WAIT_REVIEW.to_owned(),
+                            iter: Some(ended),
+                        },
+                    )?;
+                    prop_assert_eq!(state.lanes_in_use(), used + 1);
+                    continue;
+                }
             }
             // Going on with a suspended phase is not counted: nothing died,
             // and what bounds it is the thing it waited for.
@@ -339,9 +401,9 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
         }
         check_invariants(&state)?;
         prop_assert!(
-            state.open.len() <= lanes,
-            "{} iterations are open with {lanes} lanes",
-            state.open.len()
+            state.lanes_in_use() <= lanes,
+            "{} lanes of {lanes} are in use",
+            state.lanes_in_use()
         );
 
         // The phase "runs" and something happens to it.
@@ -373,6 +435,9 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                         Event::WaitSet {
                             until,
                             reason: "rate_limit".into(),
+                            // Mostly the iteration waits, and sometimes
+                            // the whole campaign has to.
+                            iter: (choice % 4 != 0).then_some(iter),
                         },
                     )?;
                     if choice % 3 != 0 {
@@ -575,11 +640,17 @@ fn any_event() -> impl Strategy<Value = Event> {
             ])
         )
             .prop_map(|(iter, outcome)| Event::IterationFinished { iter, outcome }),
-        Just(Event::WaitSet {
-            until: None,
-            reason: "w".into(),
-        }),
-        Just(Event::WaitCleared {}),
+        (
+            prop::option::of(0_u64..4),
+            prop::sample::select(vec!["w", WAIT_REVIEW])
+        )
+            .prop_map(|(iter, reason)| Event::WaitSet {
+                until: None,
+                reason: reason.into(),
+                iter,
+            }),
+        prop::option::of(0_u64..4).prop_map(|iter| Event::WaitCleared { iter }),
+        (0_u32..3).prop_map(|lanes| Event::LanesSet { lanes }),
         (
             prop::option::of(0_u64..4),
             prop::option::of(any_phase()),
@@ -602,6 +673,7 @@ fn any_event() -> impl Strategy<Value = Event> {
         Just(Event::WaitSet {
             until: Some(Timestamp::UNIX_EPOCH),
             reason: treadmill_core::WAIT_BACKOFF.into(),
+            iter: None
         }),
         Just(Event::LedgerRepaired { dropped_bytes: 1 }),
         Just(Event::LedgerRewound {

@@ -327,7 +327,12 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
     row(
         "loop",
         format!(
-            "{} attempts per phase, {}, {}",
+            "{}{} attempts per phase, {}, {}",
+            if policy.lanes > 1 {
+                format!("{} iterations at a time, ", policy.lanes)
+            } else {
+                String::new()
+            },
             policy.max_phase_attempts,
             if policy.breaker_threshold == 0 {
                 "no circuit breaker".to_owned()

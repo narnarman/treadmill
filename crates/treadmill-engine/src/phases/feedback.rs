@@ -108,9 +108,9 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use treadmill_core::{
-    BacklogItem, Concern, Disposition, Event, FailureKind, ItemSource, ItemStatus, MAX_ITEM_BYTES,
-    MergeDecision, MergeInput, PathChange, Phase, PhaseOutcome, PhaseState, StepState, Timestamp,
-    WAIT_CHECKS, evaluate, set_source, set_status,
+    BacklogItem, Concern, Disposition, Event, FailureKind, ItemSource, ItemStatus, IterationState,
+    MAX_ITEM_BYTES, MergeDecision, MergeInput, PathChange, Phase, PhaseOutcome, PhaseState,
+    StepState, Timestamp, WAIT_CHECKS, evaluate, set_source, set_status,
 };
 use treadmill_forge::{
     ChangeId, ChangeSpec, ChangeState, CheckState, Forge as _, ForgeError, MergeRequest,
@@ -224,7 +224,37 @@ fn snake(value: &impl serde::Serialize) -> String {
     }
 }
 
-impl Run<'_> {
+/// The steps in which the engine asked the forge to merge the change of an
+/// iteration, as far as there are any.
+fn merge_steps(iteration: &IterationState) -> impl Iterator<Item = &StepState> {
+    (1..=MAX_MERGE_ROUNDS)
+        .filter_map(|round| iteration.steps.get(&format!("feedback.merge.{round}")))
+}
+
+/// The result of the merge step that merged the change, when one did.
+fn own_merge(iteration: &IterationState) -> Option<&Value> {
+    merge_steps(iteration).find_map(|step| match step {
+        StepState::Done { result } if result["result"].as_str() == Some("merged") => Some(result),
+        _ => None,
+    })
+}
+
+/// Whether a request to merge the change was begun and what became of it is
+/// not on record.
+fn deciding_merge(iteration: &IterationState) -> bool {
+    merge_steps(iteration).any(|step| matches!(step, StepState::Intent | StepState::Failed { .. }))
+}
+
+/// Whether the engine has asked the forge to merge the change of an open
+/// iteration, as far as the ledger can say: a merge of its own is on
+/// record, or a request for one was begun and what became of it is not.
+/// What follows from there is the look at what the merge left on the base
+/// branch, and that is not put off for a request to rest.
+pub(crate) fn merge_was_asked_for(iteration: &IterationState) -> bool {
+    own_merge(iteration).is_some() || deciding_merge(iteration)
+}
+
+impl Run<'_, '_> {
     pub(crate) fn feedback(&mut self, iter: u64) -> Result<PhaseOutcome, Flow> {
         let Some(iteration) = self.iteration() else {
             return Err(Flow::failed(FailureKind::Internal, "no iteration is open"));
@@ -306,7 +336,10 @@ impl Run<'_> {
                 }
                 let kept = u64::from(run.loaded()?.config.run_files_kept);
                 if kept > 0 {
-                    let before = (iter + 1).saturating_sub(kept);
+                    // An older iteration may still be at work in another
+                    // lane.
+                    let oldest = run.state().open.keys().next().copied().unwrap_or(iter);
+                    let before = (iter + 1).saturating_sub(kept).min(oldest);
                     let forgotten = run.world.host.forget_runs(before).unwrap_or(0);
                     if forgotten > 0 {
                         result["run_files_forgotten"] = json!(forgotten);
@@ -341,24 +374,10 @@ impl Run<'_> {
             || self.deciding_merge()
     }
 
-    /// Whether the engine has asked the forge to merge the change of the
-    /// open iteration, as far as the ledger can say: a merge of its own is
-    /// on record, or a request for one was begun and what became of it is
-    /// not. What follows from there is the look at what the merge left on
-    /// the base branch, and that is not put off for a request to rest.
-    pub(crate) fn merge_was_asked_for(&self) -> bool {
-        self.own_merge().is_some() || self.deciding_merge()
-    }
-
     /// Whether a request to merge the change was begun and what became of
     /// it is not on record.
     fn deciding_merge(&self) -> bool {
-        (1..=MAX_MERGE_ROUNDS).any(|round| {
-            matches!(
-                self.step_state(&format!("feedback.merge.{round}")),
-                Some(StepState::Intent | StepState::Failed { .. })
-            )
-        })
+        self.iteration().is_some_and(deciding_merge)
     }
 
     /// What a person did to the change while the engine was not looking.
@@ -480,7 +499,7 @@ impl Run<'_> {
             let within_budget = {
                 let budget = &self.loaded()?.config.policy.budget;
                 budget
-                    .check(self.state(), self.now(), Some(Phase::Feedback))
+                    .check(self.state(), self.now(), iter, Phase::Feedback)
                     .is_none()
             };
             if within_budget {
@@ -1110,10 +1129,7 @@ impl Run<'_> {
 
     /// The result of the merge step that merged the change, when one did.
     fn own_merge(&self) -> Option<&Value> {
-        (1..=MAX_MERGE_ROUNDS).find_map(|round| {
-            self.done(&format!("feedback.merge.{round}"))
-                .filter(|merged| merged["result"].as_str() == Some("merged"))
-        })
+        own_merge(self.iteration()?)
     }
 
     /// What became of a change the engine merged, as far as the records of

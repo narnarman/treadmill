@@ -132,7 +132,7 @@ impl Response {
 }
 
 /// Sends requests.
-pub trait Transport {
+pub trait Transport: Send + Sync {
     /// Sends one request and waits for the answer.
     ///
     /// # Errors
