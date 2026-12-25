@@ -577,9 +577,17 @@ impl Run<'_, '_> {
         };
         // Another lane may have as many calls under way as this executor
         // takes.
+        let mut waited = false;
         while !self.floor.may_call(&executor.name, executor.max_concurrent) {
             self.checkpoint()?;
             self.floor.pause();
+            waited = true;
+        }
+        // The calls that were waited for have cost something, and somebody
+        // may have asked the engine to stop.
+        if waited {
+            self.checkpoint()?;
+            self.require_budget(iter, phase)?;
         }
         let time_left =
             loaded

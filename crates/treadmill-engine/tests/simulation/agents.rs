@@ -112,6 +112,19 @@ pub(crate) enum Act {
     /// base branch just before the merge. What is built here scores three
     /// points less than what it started from.
     BaseGetsBetter,
+    /// The builder also writes the file every builder of this kind writes,
+    /// each with other content: two that start from the same base branch
+    /// conflict.
+    BuildSharesFile,
+    /// The same, and it adds a dependency, which is for a person to decide.
+    BuildSharesFileAndAddsDependency,
+    /// The builder makes a claim that the iteration beside it makes as
+    /// well, in another file. Nothing conflicts, each passes the gates
+    /// alone, and both together do not.
+    BuildSharesClaim,
+    /// The forge's own checks run for a while, and start over for every
+    /// commit.
+    ChecksStartOver,
     /// A person holds the change.
     Held,
     /// The forge cannot be reached for the first merge, and by the time the
@@ -281,6 +294,9 @@ pub(crate) fn claim(iter: u64) -> String {
 pub(crate) fn clashing_file(iter: u64) -> String {
     format!("src/elsewhere-{iter}.txt")
 }
+
+/// The file the builders of [`Act::BuildSharesFile`] all write.
+pub(crate) const SHARED_FILE: &str = "src/shared.txt";
 
 fn item_text(id: &str, iter: u64) -> String {
     format!(
@@ -466,6 +482,18 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
         Act::BuildAddsDependency => {
             write(&path, &good)?;
             write(DEPENDENCY_FILE, "[dependencies]\nleft-pad = \"1\"\n")?;
+        }
+        Act::BuildSharesFile => {
+            write(&path, &good)?;
+            write(SHARED_FILE, &good)?;
+        }
+        Act::BuildSharesFileAndAddsDependency => {
+            write(&path, &good)?;
+            write(SHARED_FILE, &good)?;
+            write(DEPENDENCY_FILE, "[dependencies]\nleft-pad = \"1\"\n")?;
+        }
+        Act::BuildSharesClaim => {
+            write(&path, &format!("{good}{}", claim(1_000 + iter.div_ceil(2))))?;
         }
         Act::BuildLeaksSecret => {
             write(&path, &good)?;
