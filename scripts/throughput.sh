@@ -117,18 +117,19 @@ TOML
         --max-iterations $((count * rounds)) > "$at/engine.log" 2>&1
 }
 
-running=0
+# Each is waited for by its number, the oldest first: `wait -n` may pass
+# over one that ended while nobody was waiting.
+pids=()
 for count in $lanes; do
-    if [ "$running" -ge "$at_once" ]; then
-        wait -n
-        running=$((running - 1))
+    if [ "${#pids[@]}" -ge "$at_once" ]; then
+        wait "${pids[0]}"
+        pids=("${pids[@]:1}")
     fi
     measure "$count" &
-    running=$((running + 1))
+    pids+=("$!")
 done
-while [ "$running" -gt 0 ]; do
-    wait -n
-    running=$((running - 1))
+for pid in "${pids[@]}"; do
+    wait "$pid"
 done
 
 # Reads a journal. Phases of one kind never overlap, so their lengths can
