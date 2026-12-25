@@ -19,9 +19,9 @@
 //! ```
 //!
 //! Agents change the backlog like everything else, through a change that is
-//! merged. The one thing the engine writes itself is the status of the item
-//! an iteration worked on ([`set_status`]), and it puts that into the same
-//! change.
+//! merged. Two things the engine writes itself, into the same change: the
+//! status of the item an iteration worked on ([`set_status`]), and where an
+//! item that an agent added comes from ([`set_source`]).
 //!
 //! This is the format and its checks. Choosing the next item by priority
 //! and source, finding new items when the backlog runs dry, and setting
@@ -146,7 +146,7 @@ pub enum BacklogError {
     Invalid(Vec<Problem>),
     /// The head has no line of the form `status = "..."` that could be
     /// replaced without touching anything else.
-    #[error("the head has no line of its own that sets the status, so it cannot be changed safely")]
+    #[error("the head has no line of its own that sets this, so it cannot be changed safely")]
     NoStatusLine,
 }
 
@@ -402,6 +402,56 @@ pub fn set_status(text: &str, status: ItemStatus) -> Result<String, BacklogError
     if before.status == status {
         return Ok(text.to_owned());
     }
+    let expected = BacklogItem { status, ..before };
+    set_line(text, "status", status.as_str(), &expected)
+}
+
+/// The text of an item file with its source changed and nothing else. An
+/// item that does not state one gets the line at the start of its head.
+///
+/// # Errors
+///
+/// Returns [`BacklogError::Invalid`] when the file is not a valid item and
+/// [`BacklogError::NoStatusLine`] when the source cannot be set by editing
+/// one line.
+pub fn set_source(text: &str, source: ItemSource) -> Result<String, BacklogError> {
+    let (before, _) = BacklogItem::parse(text).map_err(BacklogError::Invalid)?;
+    if before.source == source {
+        return Ok(text.to_owned());
+    }
+    let expected = BacklogItem { source, ..before };
+    match set_line(text, "source", source.as_str(), &expected) {
+        Err(BacklogError::NoStatusLine) => {}
+        done => return done,
+    }
+    let parts = split(text).map_err(|_| BacklogError::NoStatusLine)?;
+    // At the start, before any table the head may have.
+    let at = parts.head_start;
+    let ending = if text[..at].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let edited = format!(
+        "{}source = \"{}\"{ending}{}",
+        &text[..at],
+        source.as_str(),
+        &text[at..]
+    );
+    match BacklogItem::parse(&edited) {
+        Ok((after, _)) if after == expected => Ok(edited),
+        _ => Err(BacklogError::NoStatusLine),
+    }
+}
+
+/// `text` with the one line of its head that sets `key` set to `value`,
+/// when that makes the item `expected`.
+fn set_line(
+    text: &str,
+    key: &str,
+    value: &str,
+    expected: &BacklogItem,
+) -> Result<String, BacklogError> {
     let parts = split(text).map_err(|_| BacklogError::NoStatusLine)?;
 
     let mut offset = parts.head_start;
@@ -409,7 +459,7 @@ pub fn set_status(text: &str, status: ItemStatus) -> Result<String, BacklogError
     for line in parts.head.split_inclusive('\n') {
         let is_status = line
             .trim_start()
-            .strip_prefix("status")
+            .strip_prefix(key)
             .is_some_and(|rest| rest.trim_start().starts_with('='));
         if is_status {
             if target.is_some() {
@@ -433,15 +483,15 @@ pub fn set_status(text: &str, status: ItemStatus) -> Result<String, BacklogError
     let mut edited = String::with_capacity(text.len() + 16);
     edited.push_str(&text[..start]);
     edited.push_str(indent);
-    edited.push_str("status = \"");
-    edited.push_str(status.as_str());
+    edited.push_str(key);
+    edited.push_str(" = \"");
+    edited.push_str(value);
     edited.push('"');
     edited.push_str(ending);
     edited.push_str(&text[start + line.len()..]);
 
-    let expected = BacklogItem { status, ..before };
     match BacklogItem::parse(&edited) {
-        Ok((after, _)) if after == expected => Ok(edited),
+        Ok((after, _)) if after == *expected => Ok(edited),
         _ => Err(BacklogError::NoStatusLine),
     }
 }
@@ -591,6 +641,29 @@ mod tests {
             let text = set_status(ITEM, status).unwrap();
             assert_eq!(BacklogItem::parse(&text).unwrap().0.status, status);
         }
+    }
+
+    #[test]
+    fn the_source_is_set_and_nothing_else() {
+        let edited = set_source(ITEM, ItemSource::Human).unwrap();
+        assert_eq!(
+            edited,
+            ITEM.replace("source = \"ideation\"", "source = \"human\"")
+        );
+        assert_eq!(set_source(&edited, ItemSource::Human).unwrap(), edited);
+
+        // One that does not say gets a line, with the endings it uses, and
+        // outside of any table somebody put into the head.
+        let short = "+++\r\nid = \"a\"\r\ntitle = \"A\"\r\nkind = \"bug\"\r\nstatus = \
+                     \"open\"\r\n[notes]\r\nx = 1\r\n+++\r\nBody\r\n";
+        let edited = set_source(short, ItemSource::Ideation).unwrap();
+        assert_eq!(
+            edited,
+            short.replacen("+++\r\n", "+++\r\nsource = \"ideation\"\r\n", 1)
+        );
+        // Without a line it is a person's already.
+        assert_eq!(set_source(short, ItemSource::Human).unwrap(), short);
+        assert!(set_source("no item", ItemSource::Human).is_err());
     }
 
     #[test]
