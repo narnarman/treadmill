@@ -416,8 +416,13 @@ impl Run<'_, '_> {
         self.done_text(key, field)?.parse().ok()
     }
 
-    /// Whether the tick has used up its time.
+    /// Whether the tick has used up its time. It has not before it took one
+    /// step to its end: where getting ready alone takes longer than the
+    /// limit, tick after tick would end without having come any further.
     pub(crate) fn out_of_time(&self) -> bool {
+        if self.floor.steps == 0 {
+            return false;
+        }
         let Some(limit) = self.options.time_limit else {
             return false;
         };
@@ -482,6 +487,7 @@ impl Run<'_, '_> {
                     key: key.to_owned(),
                     result: result.clone(),
                 })?;
+                self.floor.steps += 1;
                 // This engine goes on with what is on record, as every
                 // engine after it will.
                 Ok(self.done(key).cloned().unwrap_or(result))
@@ -492,6 +498,7 @@ impl Run<'_, '_> {
                     key: key.to_owned(),
                     error: error.clone(),
                 })?;
+                self.floor.steps += 1;
                 let failures = self
                     .iteration()
                     .and_then(|iteration| iteration.step_failures.get(key).copied())

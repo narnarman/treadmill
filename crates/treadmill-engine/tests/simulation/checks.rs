@@ -252,6 +252,13 @@ impl Checker {
                 }
             }
             Event::IterationStarted { iter } => {
+                // I20: an iteration takes the base branch it starts from
+                // and its configuration along when it is begun.
+                assert!(
+                    !self.one_is_landing(),
+                    "I20: iteration {iter} is begun while a merge may still have broken the base \
+                     branch"
+                );
                 let held = self
                     .waiting
                     .keys()

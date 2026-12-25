@@ -122,7 +122,8 @@ pub(crate) struct Outside<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickOptions {
     /// Time after which the tick starts no further step. A step that is
-    /// running is not cut short by it. `None` means no limit.
+    /// running is not cut short by it, and one step is taken however short
+    /// the time is. `None` means no limit.
     pub time_limit: Option<Duration>,
     /// Iterations after which the tick ends. `None` means no limit.
     pub max_iterations: Option<u64>,
@@ -512,7 +513,8 @@ impl<'f, 'a> Run<'f, 'a> {
     /// has ended, no other begins its feedback, not even while the first one
     /// waits. No other begins to plan either: a plan starts from the base
     /// branch, and work that starts from a broken one is turned down for
-    /// what somebody else did.
+    /// what somebody else did. And none is opened: it takes the commit it
+    /// starts from and its configuration along when it is.
     ///
     /// An iteration that was overtaken on its way to the base branch goes
     /// next: see [`holds_the_line`].
@@ -539,7 +541,8 @@ impl<'f, 'a> Run<'f, 'a> {
             // What the last iterations of the tick lead to is written down
             // once they are all over.
             Action::StartIteration { .. } => {
-                self.state().open.is_empty() || !(self.enough() || self.copy_is_overdue())
+                self.state().open.is_empty()
+                    || !(landing(self.state()).is_some() || self.enough() || self.copy_is_overdue())
             }
             Action::Wait { .. } => !self.is_busy(),
             _ => true,

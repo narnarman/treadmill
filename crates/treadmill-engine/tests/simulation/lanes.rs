@@ -493,6 +493,33 @@ fn a_change_that_lies_with_a_person_keeps_one_lane_and_no_more() {
 }
 
 #[test]
+fn a_lane_that_becomes_free_during_a_merge_does_not_start_from_what_it_broke() {
+    for seed in 0..20 {
+        let mut run = taking_turns(&plain(3), seed, |iter| {
+            if iter == 1 {
+                Act::LandsBroken
+            } else {
+                Act::Good
+            }
+        });
+        // One iteration alone, step by step, up to its merge.
+        run.options.max_iterations = Some(1);
+        run.options.time_limit = Some(Duration::ZERO);
+        while !run.ledger.checker().one_is_landing() {
+            assert!(run.ticks < 100, "{}", run.story(40));
+            run.tick().unwrap();
+        }
+        // Now there is room for others, while nobody has looked yet at what
+        // the merge did.
+        run.options.time_limit = None;
+        assert_eq!(run.drive(4), End::Finished, "seed {seed}");
+        let mut expected = vec![IterationOutcome::Merged; 4];
+        expected[0] = IterationOutcome::Reverted;
+        assert_eq!(ends(&run, 4), expected, "seed {seed}\n{}", run.story(40));
+    }
+}
+
+#[test]
 fn nothing_is_built_on_a_merge_whose_undoing_lies_with_a_person() {
     // The rule is the checker's (I14). Here is what comes of it: the
     // iterations beside the broken merge are held up and not turned down.
