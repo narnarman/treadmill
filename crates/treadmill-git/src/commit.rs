@@ -3,6 +3,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
@@ -47,6 +48,13 @@ pub enum Ignored {
     Remove,
 }
 
+/// The path in one entry of `git ls-files --stage -z`, which has the mode,
+/// the object and the stage in front of it.
+fn path_of_entry(entry: &[u8]) -> Option<&[u8]> {
+    let tab = entry.iter().position(|byte| *byte == b'\t')?;
+    Some(&entry[tab + 1..])
+}
+
 impl Git {
     /// Writes `message` to a file of its own in the scratch directory.
     pub(crate) fn message_file(&self, message: &str) -> Result<MessageFile, Error> {
@@ -72,12 +80,43 @@ impl Git {
     ///
     /// Returns an error when git fails.
     pub fn stage_all(&self, worktree: &Path) -> Result<Oid, Error> {
+        self.forget_nested(worktree)?;
         self.run_ok(worktree, &["add", "--all", "--", "."], Reach::Local)?;
         let output = self.run_ok(worktree, &["write-tree"], Reach::Local)?;
         output
             .text()
             .parse()
             .map_err(|_| output.unexpected("not an object id"))
+    }
+
+    /// Takes repositories that lie inside the working tree out of the index.
+    /// `git add` puts them in again, as the commit each is on.
+    ///
+    /// For one that is in the index already, `git add` would look for
+    /// changes by running git inside it. The engine has no business in a
+    /// repository it did not make.
+    fn forget_nested(&self, worktree: &Path) -> Result<(), Error> {
+        let listed = self.run_ok(worktree, &["ls-files", "--stage", "-z"], Reach::Local)?;
+        let mut nested: Vec<&[u8]> = listed
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| entry.starts_with(b"160000 "))
+            .filter_map(path_of_entry)
+            .filter(|path| {
+                fs::symlink_metadata(worktree.join(OsStr::from_bytes(path)).join(".git")).is_ok()
+            })
+            .collect();
+        nested.dedup();
+        for path in nested {
+            let args: [&OsStr; 4] = [
+                "update-index".as_ref(),
+                "--force-remove".as_ref(),
+                "--".as_ref(),
+                OsStr::from_bytes(path),
+            ];
+            self.run_ok(worktree, &args, Reach::Local)?;
+        }
+        Ok(())
     }
 
     /// Commits everything in the working tree, if anything has changed.
@@ -299,17 +338,18 @@ impl Git {
             // Exit code 1 with a merge under way is a conflict. Anything
             // else is git refusing to start.
             1 if self.merge_in_progress(worktree)? => {
-                let unmerged = self.run_ok(
-                    worktree,
-                    &["diff", "--name-only", "--diff-filter=U", "-z"],
-                    Reach::Local,
-                )?;
-                let paths = unmerged
+                // From the index alone: a look at the files would run git
+                // in repositories that lie among them.
+                let unmerged =
+                    self.run_ok(worktree, &["ls-files", "--unmerged", "-z"], Reach::Local)?;
+                let mut paths: Vec<String> = unmerged
                     .stdout
                     .split(|byte| *byte == 0)
-                    .filter(|path| !path.is_empty())
+                    .filter_map(path_of_entry)
                     .map(|path| String::from_utf8_lossy(path).into_owned())
                     .collect();
+                // One entry for each side that has the file.
+                paths.dedup();
                 self.run_ok(worktree, &["merge", "--abort"], Reach::Local)?;
                 Ok(Merged::Conflict { paths })
             }

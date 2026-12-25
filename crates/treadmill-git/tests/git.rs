@@ -1035,6 +1035,184 @@ fn programs_named_by_the_repository_are_not_run() {
     assert!(!mark.exists(), "a program named by the repository was run");
 }
 
+/// A repository of somebody else's in `dir`, with one commit of its own.
+fn strangers_repository(fixture: &Fixture, dir: &Path) -> String {
+    fs::create_dir_all(dir).unwrap();
+    fixture.raw(dir, &["init", "--quiet", "--initial-branch=main"]);
+    fs::write(dir.join("theirs.txt"), "theirs\n").unwrap();
+    fixture.raw(dir, &["add", "--all"]);
+    fixture.raw(dir, &["commit", "--quiet", "-m", "Theirs"]);
+    fixture.raw(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn a_working_tree_cannot_say_that_it_belongs_to_another_repository() {
+    type Change = fn(&Path, &Path);
+    let changes: [(&str, Change); 5] = [
+        ("a link to another", |link, other| {
+            fs::remove_file(link).unwrap();
+            fs::write(link, format!("gitdir: {}\n", other.display())).unwrap();
+        }),
+        ("another in its place", |link, other| {
+            fs::remove_file(link).unwrap();
+            fs::rename(other, link).unwrap();
+        }),
+        ("a symbolic link", |link, other| {
+            fs::remove_file(link).unwrap();
+            symlink(other, link).unwrap();
+        }),
+        ("nothing", |link, _| fs::remove_file(link).unwrap()),
+        ("no link at all", |link, _| {
+            fs::write(link, "x".repeat(100_000)).unwrap();
+        }),
+    ];
+    for (name, change) in changes {
+        let fixture = Fixture::new();
+        fixture
+            .git
+            .own_trees(&fixture.repo(), &fixture.dir.path().join("worktrees"));
+        let (tree, base) = fixture.worktree();
+        let link = tree.join(".git");
+        let as_made = fs::read_to_string(&link).unwrap();
+        let stranger = fixture.dir.path().join("stranger");
+        let theirs = strangers_repository(&fixture, &stranger);
+
+        // Right before a look, a commit, and git's own bookkeeping.
+        change(&link, &stranger.join(".git"));
+        assert_eq!(fixture.git.head(&tree).unwrap(), base, "{name}");
+        assert_eq!(fs::read_to_string(&link).unwrap(), as_made, "{name}");
+
+        let again = fixture.dir.path().join("again");
+        strangers_repository(&fixture, &again);
+        change(&link, &again.join(".git"));
+        write(&tree, "ours.txt", "ours\n");
+        let done = fixture.git.commit_all(&tree, "Ours\n").unwrap();
+        assert!(done.created, "{name}");
+        assert_eq!(
+            fixture.git.branch_head(&fixture.repo(), BRANCH).unwrap(),
+            Some(done.commit),
+            "{name}"
+        );
+
+        let last = fixture.dir.path().join("last");
+        strangers_repository(&fixture, &last);
+        change(&link, &last.join(".git"));
+        let outcome = fixture
+            .git
+            .ensure_worktree(&fixture.repo(), &tree, BRANCH, &base)
+            .unwrap();
+        assert_eq!(outcome, WorktreeOutcome::Existing, "{name}");
+        assert_eq!(fs::read_to_string(&link).unwrap(), as_made, "{name}");
+
+        if stranger.join(".git").exists() {
+            assert_eq!(fixture.raw(&stranger, &["rev-parse", "HEAD"]), theirs);
+        }
+        assert!(fixture.git.remove_worktree(&fixture.repo(), &tree).unwrap());
+    }
+}
+
+#[test]
+fn git_is_told_where_the_repository_of_a_working_tree_is() {
+    let fixture = Fixture::new();
+    // Stands in for git and says what it was told.
+    let program = fixture.dir.path().join("bin").join("says");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::write(
+        &program,
+        "#!/bin/sh\necho \"dir=$GIT_DIR tree=$GIT_WORK_TREE\" >&2\nexit 9\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut options = Options::new(fixture.dir.path().join("scratch"));
+    options.program = program.into();
+    let git = Git::new(options, Cancel::new());
+    git.own_trees(&fixture.repo(), &fixture.dir.path().join("worktrees"));
+
+    let (tree, _) = fixture.worktree();
+    let said = git.stage_all(&tree).unwrap_err().to_string();
+    let expected = format!(
+        "dir={} tree={}",
+        fixture.repo().join("worktrees/i000001").display(),
+        tree.display()
+    );
+    assert!(said.contains(&expected), "{said}");
+    // The repository itself is found by being where the command runs.
+    let said = git.worktrees(&fixture.repo()).unwrap_err().to_string();
+    assert!(said.contains("dir= tree="), "{said}");
+}
+
+#[test]
+fn a_directory_among_the_working_trees_that_is_none_is_refused() {
+    let fixture = Fixture::new();
+    fixture
+        .git
+        .own_trees(&fixture.repo(), &fixture.dir.path().join("worktrees"));
+    let (tree, _) = fixture.worktree();
+    let stranger = fixture.tree("i000002");
+    strangers_repository(&fixture, &stranger);
+    for dir in [&stranger, &tree.join("below"), &fixture.tree("nowhere")] {
+        let error = fixture.git.head(dir).unwrap_err();
+        assert!(matches!(error, Error::NotAWorktree { .. }), "{error}");
+    }
+    // What is not among them is as before.
+    let elsewhere = fixture.dir.path().join("elsewhere");
+    let theirs = strangers_repository(&fixture, &elsewhere);
+    assert_eq!(fixture.git.head(&elsewhere).unwrap().as_str(), theirs);
+}
+
+#[test]
+fn git_is_not_run_inside_a_repository_that_lies_in_the_working_tree() {
+    let fixture = Fixture::new();
+    // Git as the engine runs it, writing down every program it starts.
+    let trace = fixture.dir.path().join("trace");
+    let program = fixture.dir.path().join("bin").join("traced-git");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nGIT_TRACE='{}' exec git \"$@\"\n",
+            trace.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut options = Options::new(fixture.dir.path().join("scratch"));
+    options.home = Some(fixture.dir.path().join("home"));
+    options.program = program.into();
+    let git = Git::new(options, Cancel::new());
+
+    let (tree, _) = fixture.worktree();
+    let inner = tree.join("vendor").join("a library");
+    strangers_repository(&fixture, &inner);
+    let first = git.stage_all(&tree).unwrap();
+    // The second look finds the inner repository in the index.
+    write(&inner, "theirs.txt", "changed\n");
+    assert_eq!(git.stage_all(&tree).unwrap(), first);
+    let done = git.commit_all(&tree, "Vendor a library\n").unwrap();
+    assert!(done.created);
+    assert_eq!(git.stage_all(&tree).unwrap(), first);
+
+    // A conflict elsewhere: git looks at the files to say where it is.
+    write(&tree, "README.md", "# Ours\n");
+    git.commit_all(&tree, "Ours\n").unwrap();
+    let moved = fixture.others_push("README.md", "# Theirs\n");
+    fixture.base();
+    write(&inner, "theirs.txt", "changed again\n");
+    let merged = git
+        .merge_into_worktree(&tree, &moved, "Catch up\n")
+        .unwrap();
+    assert_eq!(
+        merged,
+        Merged::Conflict {
+            paths: vec!["README.md".to_owned()]
+        }
+    );
+
+    let trace = fs::read_to_string(&trace).unwrap();
+    assert!(trace.contains("built-in: git add"), "{trace}");
+    assert!(!trace.contains("git status"), "{trace}");
+}
+
 // ---------------------------------------------------------------------------
 // Pushing.
 // ---------------------------------------------------------------------------

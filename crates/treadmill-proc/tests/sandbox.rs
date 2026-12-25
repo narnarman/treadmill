@@ -233,6 +233,52 @@ fn a_confined_child_sees_and_changes_only_what_it_was_given() {
 }
 
 #[test]
+fn a_confined_child_cannot_change_which_repository_its_tree_belongs_to() {
+    if !bwrap_runs() {
+        return;
+    }
+    let places = places();
+    let sandbox = Sandbox::Bwrap(sandbox_of(&places));
+    let link = places.tree.join(".git");
+    fs::write(&link, "gitdir: /the/repository\n").unwrap();
+    let script = r#"
+        try() { if "$@" 2>/dev/null; then echo "did $1"; else echo "failed $1"; fi; }
+        cat .git
+        try sh -c 'echo "gitdir: elsewhere" >.git'
+        try rm -f .git
+        try mv .git moved
+        echo "gitdir: elsewhere" >other
+        try mv -f other .git
+        try ln -sf other .git
+    "#;
+    let run = confined(&sandbox, script, &[&places.tree]);
+    assert_eq!(
+        lines(&run.stdout),
+        [
+            "gitdir: /the/repository",
+            "failed sh",
+            "failed rm",
+            "failed mv",
+            "failed mv",
+            "failed ln",
+        ],
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(&link).unwrap(),
+        "gitdir: /the/repository\n"
+    );
+
+    // A repository of its own is the child's to use, as before.
+    fs::remove_file(&link).unwrap();
+    fs::create_dir(&link).unwrap();
+    let run = confined(&sandbox, "echo x >.git/index", &[&places.tree]);
+    assert_eq!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stderr);
+    assert!(link.join("index").is_file());
+}
+
+#[test]
 fn a_confined_child_has_a_home_and_a_temporary_directory_of_its_own() {
     if !bwrap_runs() {
         return;
