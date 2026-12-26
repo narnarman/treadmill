@@ -26,13 +26,14 @@ impl Hollow {
     /// Whether work of `kind` can come down to this.
     ///
     /// Documents, refactoring and chores can. A defect can lie in the
-    /// name of a file, and so can a test that is never run; a new feature
-    /// or a faster program does not come from one.
+    /// name of a file, in a blank line of a text the program prints, or in
+    /// whether a script may be run, and so can one of a test; a new
+    /// feature or a faster program does not come from any of these.
     #[must_use]
     pub const fn fits(self, kind: WorkKind) -> bool {
         match kind {
             WorkKind::Docs | WorkKind::Refactor | WorkKind::Chore => true,
-            WorkKind::Bug | WorkKind::Test => matches!(self, Self::Moved),
+            WorkKind::Bug | WorkKind::Test => !matches!(self, Self::Nothing),
             WorkKind::Feature | WorkKind::Perf => false,
         }
     }
@@ -154,7 +155,7 @@ mod tests {
             for kind in WorkKind::ALL {
                 let expected = match kind {
                     WorkKind::Docs | WorkKind::Refactor | WorkKind::Chore => true,
-                    WorkKind::Bug | WorkKind::Test => hollow == Hollow::Moved,
+                    WorkKind::Bug | WorkKind::Test => hollow != Hollow::Nothing,
                     WorkKind::Feature | WorkKind::Perf => false,
                 };
                 assert_eq!(hollow.fits(kind), expected, "{hollow:?} {kind:?}");
