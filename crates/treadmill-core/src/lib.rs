@@ -50,6 +50,7 @@ mod secrets;
 mod select;
 mod state;
 mod substance;
+mod surface;
 mod time;
 mod verdict;
 
@@ -69,7 +70,7 @@ pub use config::{
     DEFAULT_GITHUB_API_URL, DEFAULT_MIRROR_BRANCH, ENGINE_BRANCH_PREFIX, ExecutorConfig,
     ExecutorSandbox, ForgeConfig, ForgeKind, GateConfig, GithubConfig, Instructions,
     LAST_MESSAGE_FILE_PLACEHOLDER, LedgerConfig, MAX_GATE_RETRIES, MAX_LIMIT_PATTERN_LEN,
-    MAX_LIMIT_PATTERNS, MAX_NAME_LEN, MAX_PROTECTED_PATTERNS, MAX_RUN_ALLOW,
+    MAX_LIMIT_PATTERNS, MAX_NAME_LEN, MAX_PROTECTED_PATTERNS, MAX_RUN_ALLOW, Measurements,
     PROMPT_FILE_PLACEHOLDER, PhaseExecutors, Problem, PromptVia, SandboxConfig, SandboxKind,
     SandboxNetwork, Stage, UsageParser, is_loopback_http, is_valid_campaign_name,
     is_valid_gate_name, is_valid_mirror_branch, parse_duration, parse_size, preset_names,
@@ -125,5 +126,8 @@ pub use state::{
     STATE_VERSION, Source, StepState, Totals, TransitionError, Wait, WorkHistory,
 };
 pub use substance::{Hollow, refuse_duplicate, same_but_for_blanks, same_title};
+pub use surface::{
+    Capability, Cell, Coverage, MAX_SCENARIOS, SURFACE, SURFACE_FILE, SURFACE_PASSING, Surface,
+};
 pub use time::{ParseTimestampError, Timestamp, TimestampRangeError};
 pub use verdict::{GateOutcome, GateStatus, Verdict, gate_verdict};

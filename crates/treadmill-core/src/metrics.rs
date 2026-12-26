@@ -39,7 +39,8 @@ pub const MAX_METRIC_KEY_LEN: usize = 100;
 
 /// Names an experiment may not have. They are kept for numbers the engine
 /// collects by itself.
-pub const RESERVED_EXPERIMENT_NAMES: [&str; 5] = ["gate", "gates", "flaky", "tests", "diff"];
+pub const RESERVED_EXPERIMENT_NAMES: [&str; 6] =
+    ["gate", "gates", "flaky", "tests", "diff", "surface"];
 
 /// One `[[experiment]]` entry: a command that reports numbers.
 #[derive(Clone, Debug, PartialEq, Eq)]

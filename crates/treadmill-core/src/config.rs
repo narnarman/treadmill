@@ -46,15 +46,18 @@ const MAX_LANES: u32 = 16;
 /// planner is shown the summaries of the latest iterations, and a person
 /// looking into a failure wants more than the last one.
 const MIN_RUN_FILES_KEPT: u32 = 16;
+use crate::fingerprint::Fingerprint;
 use crate::merge::{DependencyPolicy, MergeConfig, MergeMode, pattern_problem};
 use crate::metrics::{
-    Aggregate, Direction, ExperimentConfig, MAX_EXPERIMENTS, MAX_METRICS, MAX_TRIALS, MetricConfig,
-    RESERVED_EXPERIMENT_NAMES, is_valid_metric_key,
+    Aggregate, Direction, ExperimentConfig, MAX_EXPERIMENTS, MAX_METRICS, MAX_TRIALS, Measured,
+    MetricConfig, RESERVED_EXPERIMENT_NAMES, Trials, is_valid_metric_key, measurement_fingerprint,
+    summarize,
 };
 use crate::phase::Phase;
 use crate::plan::WorkKind;
 use crate::progress::NoProgressPolicy;
 use crate::select::SelectionPolicy;
+use crate::surface::{Coverage, SURFACE, SURFACE_FILE, SURFACE_PASSING, Surface};
 
 pub use executor::{
     AGENT_PHASES, ApiConfig, DEFAULT_API_IDLE_TIMEOUT, DEFAULT_API_MAX_TOKENS,
@@ -116,6 +119,9 @@ pub struct Config {
     pub experiments: Vec<ExperimentConfig>,
     /// The metrics, in the order they are declared.
     pub metrics: Vec<MetricConfig>,
+    /// What the product says it can do, when the campaign keeps a table of
+    /// it. See [`Config::from_files`].
+    pub surface: Option<Surface>,
     /// How gates and experiments are confined.
     pub sandbox: SandboxConfig,
     /// The agent programs, in name order.
@@ -429,6 +435,16 @@ fn list(problems: &[Problem]) -> String {
         .join("\n")
 }
 
+/// What was measured on one commit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Measurements {
+    /// One value per metric, in the order of the metrics.
+    pub metrics: Vec<Measured>,
+    /// The campaign's surface filled in. `None` when it has none, or when
+    /// an experiment that tries its scenarios gave nothing.
+    pub surface: Option<Coverage>,
+}
+
 impl Config {
     /// Parses and checks the text of a `treadmill.toml`.
     ///
@@ -438,6 +454,21 @@ impl Config {
     /// format at all, and [`ConfigError::Invalid`] with every problem found
     /// when it can be read but not accepted.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
+        Self::from_files(text, None)
+    }
+
+    /// Parses and checks the text of a `treadmill.toml` together with that
+    /// of the campaign's [`SURFACE_FILE`], when it has
+    /// one. Problems with the second begin with its name.
+    ///
+    /// With a surface the metric [`SURFACE_PASSING`] is always there. A
+    /// campaign that does not define it itself has it written down, and
+    /// nothing is decided by it.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_toml_str`](Self::from_toml_str).
+    pub fn from_files(text: &str, surface: Option<&str>) -> Result<Self, ConfigError> {
         let syntax = |error: toml::de::Error| ConfigError::Syntax(error.to_string());
 
         // Credentials first, on the untyped document: a secret in an unknown
@@ -454,7 +485,44 @@ impl Config {
         }
 
         let raw: RawConfig = toml::from_str(text).map_err(syntax)?;
-        let config = raw.check(&mut problems);
+        let mut config = raw.check(&mut problems);
+        let defined = config
+            .metrics
+            .iter()
+            .position(|metric| metric.experiment() == SURFACE);
+        match surface.map(|text| Surface::from_toml_str(text, &config.experiments)) {
+            None => {
+                if let Some(index) = defined {
+                    problems.add(
+                        format!("metric[{index}].name"),
+                        format!(
+                            "{:?} counts what {SURFACE_FILE} lists, and there is no such file",
+                            config.metrics[index].name
+                        ),
+                    );
+                }
+            }
+            Some(Err(found)) => {
+                for (key, message) in found {
+                    let colon = if key.is_empty() { "" } else { ": " };
+                    problems.add(format!("{SURFACE_FILE}{colon}{key}"), message);
+                }
+            }
+            Some(Ok(surface)) => {
+                config.surface = Some(surface);
+                if defined.is_none() {
+                    config.metrics.push(MetricConfig {
+                        name: SURFACE_PASSING.to_owned(),
+                        direction: Direction::Up,
+                        aggregate: Aggregate::Mean,
+                        ratchet: false,
+                        tolerance: 0.0,
+                        at_least: None,
+                        at_most: None,
+                    });
+                }
+            }
+        }
         if problems.0.is_empty() {
             Ok(config)
         } else {
@@ -467,7 +535,8 @@ impl Config {
         self.gates.iter().filter(move |gate| gate.stage == stage)
     }
 
-    /// The experiments at least one metric reads, in declaration order.
+    /// The experiments at least one metric or capability reads, in
+    /// declaration order.
     /// The others are not run in a campaign: nobody would look at what
     /// they report.
     #[must_use]
@@ -478,9 +547,55 @@ impl Config {
                 self.metrics
                     .iter()
                     .any(|metric| metric.experiment() == experiment.name)
+                    || self
+                        .surface
+                        .iter()
+                        .flat_map(|surface| &surface.capabilities)
+                        .any(|capability| capability.experiment == experiment.name)
             })
             .cloned()
             .collect()
+    }
+
+    /// What the trials of the campaign's experiments come to: a value for
+    /// each metric, in their order, and the surface filled in.
+    #[must_use]
+    pub fn summarize(&self, trials: &[Trials<'_>]) -> Measurements {
+        let mut metrics = summarize(&self.metrics, &self.experiments, trials);
+        let filled = self.surface.as_ref().map(|surface| surface.fill_in(trials));
+        for measured in &mut metrics {
+            if measured.name != SURFACE_PASSING {
+                continue;
+            }
+            let (value, note) = match &filled {
+                #[allow(clippy::cast_precision_loss, reason = "at most a thousand")]
+                Some(Ok(coverage)) => (Some(coverage.passing() as f64), None),
+                Some(Err(why)) => (None, Some(why.clone())),
+                None => (None, Some(format!("there is no {SURFACE_FILE}"))),
+            };
+            (measured.value, measured.note) = (value, note);
+        }
+        Measurements {
+            metrics,
+            surface: filled.and_then(Result::ok),
+        }
+    }
+
+    /// A name for what this campaign measures and how: equal for two
+    /// configurations whose measurements of the same commit mean the same.
+    #[must_use]
+    pub fn measurement_fingerprint(&self) -> Fingerprint {
+        let numbers = measurement_fingerprint(&self.experiments, &self.metrics);
+        let Some(surface) = &self.surface else {
+            return numbers;
+        };
+        let mut fields = vec![numbers.to_string(), SURFACE.to_owned()];
+        for capability in &surface.capabilities {
+            fields.push(capability.id.clone());
+            fields.push(capability.experiment.clone());
+            fields.push(capability.scenarios.join("\n"));
+        }
+        Fingerprint::of(&fields)
     }
 
     /// The executor that does the work of `phase`. `None` for the
@@ -1032,6 +1147,7 @@ impl RawConfig {
             gates,
             experiments,
             metrics,
+            surface: None,
             sandbox,
             executors,
             phases,
@@ -1566,7 +1682,27 @@ impl RawMetric {
                     Some((experiment, number))
                         if !experiment.is_empty() && is_valid_metric_key(number) =>
                     {
-                        if !experiments.iter().any(|one| one.name == experiment) {
+                        if experiment == SURFACE {
+                            if name != SURFACE_PASSING {
+                                problems.add(
+                                    key("name"),
+                                    format!(
+                                        "{name:?} is not something the engine counts; the \
+                                         metric over {SURFACE_FILE} is {SURFACE_PASSING:?}"
+                                    ),
+                                );
+                            } else if self.direction.as_deref() == Some("down") {
+                                problems.add(
+                                    key("direction"),
+                                    "must be \"up\": it counts the scenarios that pass",
+                                );
+                            } else if self.aggregate.is_some() {
+                                problems.add(
+                                    key("aggregate"),
+                                    "has no effect: a scenario passes when every trial says so",
+                                );
+                            }
+                        } else if !experiments.iter().any(|one| one.name == experiment) {
                             problems.add(
                                 key("name"),
                                 format!(
@@ -2893,6 +3029,91 @@ mod tests {
                 "must be a whole number from 0 to 262144",
             );
         }
+    }
+
+    #[test]
+    fn a_surface_is_read_with_the_configuration_and_counted() {
+        let text = format!("{MINIMAL}[[experiment]]\nname = \"play\"\nrun = \"x\"\ntrials = 2\n");
+        let table = "[[capability]]\nid = \"dice\"\nscenarios = [\"plain\", \"lucky\"]\n";
+        let config = Config::from_files(&text, Some(table)).unwrap();
+        // Nobody asked for the metric, and it is written down all the same.
+        assert_eq!(config.metrics.len(), 1);
+        assert_eq!(config.metrics[0].name, SURFACE_PASSING);
+        assert!(!config.metrics[0].decides());
+        assert_eq!(config.measured_experiments().len(), 1);
+
+        let some = BTreeMap::from([("dice.plain".to_owned(), 1.0)]);
+        let mut trials = [Trials {
+            experiment: "play",
+            values: vec![Some(&some), Some(&some)],
+            gave_nothing: None,
+        }];
+        let measured = config.summarize(&trials);
+        assert_eq!(measured.metrics[0].value, Some(1.0));
+        assert_eq!(measured.surface.unwrap().passing(), 1);
+        trials[0].gave_nothing = Some((2, "it fell over"));
+        let measured = config.summarize(&trials);
+        assert_eq!(measured.metrics[0].value, None);
+        assert!(
+            measured.metrics[0]
+                .note
+                .as_ref()
+                .unwrap()
+                .contains("fell over")
+        );
+        assert_eq!(measured.surface, None);
+
+        // What was measured with one table is no measurement for another.
+        let more = table.replace("\"lucky\"", "\"lucky\", \"cursed\"");
+        let other = Config::from_files(&text, Some(&more)).unwrap();
+        assert_ne!(
+            other.measurement_fingerprint(),
+            config.measurement_fingerprint()
+        );
+        let plain = Config::from_toml_str(&text).unwrap();
+        assert_eq!(
+            plain.measurement_fingerprint(),
+            measurement_fingerprint(&plain.experiments, &plain.metrics)
+        );
+    }
+
+    #[test]
+    fn a_campaign_can_hold_on_to_its_surface() {
+        let with = |metric: &str| {
+            format!("{MINIMAL}[[experiment]]\nname = \"play\"\nrun = \"x\"\n[[metric]]\n{metric}\n")
+        };
+        let table = "[[capability]]\nid = \"dice\"\nscenarios = [\"plain\"]\n";
+        let ratchet = with("name = \"surface.passing\"\ndirection = \"up\"\nratchet = true");
+        let config = Config::from_files(&ratchet, Some(table)).unwrap();
+        assert_eq!(config.metrics.len(), 1);
+        assert!(config.metrics[0].ratchet);
+
+        let said = |text: &str, table: Option<&str>| {
+            Config::from_files(text, table).unwrap_err().to_string()
+        };
+        assert!(said(&ratchet, None).contains("there is no such file"));
+        assert!(
+            said(
+                &with("name = \"surface.share\"\ndirection = \"up\""),
+                Some(table)
+            )
+            .contains("not something the engine counts")
+        );
+        assert!(
+            said(
+                &with("name = \"surface.passing\"\ndirection = \"down\""),
+                Some(table)
+            )
+            .contains("must be \"up\"")
+        );
+        assert!(
+            said(
+                &ratchet,
+                Some("[[capability]]\nid = \"a\"\nscenarios = []\n")
+            )
+            .contains(".treadmill/surface.toml: capability[0].scenarios: must name")
+        );
+        assert!(said(&ratchet, Some("nonsense")).contains(".treadmill/surface.toml"));
     }
 
     #[test]

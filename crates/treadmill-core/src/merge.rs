@@ -41,12 +41,13 @@ use serde::Serialize;
 /// agent programs that start hooks, servers or plugins; settings that make
 /// an editor, a shell or a commit on a person's machine run something;
 /// files that change how git treats the repository; licence texts.
-pub const DEFAULT_PROTECTED_PATHS: [&str; 41] = [
+pub const DEFAULT_PROTECTED_PATHS: [&str; 42] = [
     // What the engine itself reads and obeys.
     "treadmill.toml",
     ".treadmill/MISSION.md",
     ".treadmill/prompts/**",
     ".treadmill/oracle/**",
+    ".treadmill/surface.toml",
     // Continuous integration: runs with the forge's secrets.
     ".github/**",
     ".gitlab-ci.yml",

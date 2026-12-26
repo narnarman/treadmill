@@ -887,6 +887,46 @@ metrics     playthrough.completion_rate: mean of 3 trials, higher is better, may
 
 캠페인은 멈추지 않는다. 지표가 더 오를 데가 없는 것일 수도 있기 때문이다. 알림을 받으면 `history`로 무엇을 해 왔는지 보고, 할 일이 끝났으면 `pause`로 세우고, 아니면 백로그에 방향을 적은 항목을 올리거나 아직 재지 않던 것을 재는 지표를 더한다. 새 래칫 지표를 더하는 것도 진전으로 쳐서 다시 센다. 0이면 끈다. 래칫 지표가 없는 캠페인에서는 세지 않는다.
 
+### 무엇이 되고 무엇이 비었는지 적어 두기
+
+제품이 할 수 있다고 말하는 것을 표로 적어 두면(사양 표면), 엔진이 되는 것과 빈칸을 세고 기획 에이전트가 가장 큰 빈칸부터 본다. 레포의 `.treadmill/surface.toml`에 적는다.
+
+```toml
+[[capability]]
+id = "combat.melee"
+experiment = "play"                       # 이 시나리오들을 시험하는 실험. 하나뿐이면 뺀다
+scenarios = ["1v1", "group", "zero-hp"]
+```
+
+그 실험은 지표 파일에 시나리오마다 1(된다)이나 0(안 된다)을 적는다. 적지 않은 것은 "시험하지 않음"이 된다.
+
+```json
+{"combat.melee.1v1": 1, "combat.melee.group": 0}
+```
+
+`treadmill experiment run`이 표를 보여 준다.
+
+```
+`.treadmill/surface.toml` lists what the product says it can do. Of its 3 scenarios, 1 pass.
+
+The gaps, the largest first:
+
+- `combat.melee`; failing: group; not tried: zero-hp
+```
+
+되는 시나리오의 수는 `surface.passing`이라는 지표다. 줄어드는 변경을 막으려면 `treadmill.toml`에 적는다.
+
+```toml
+[[metric]]
+name = "surface.passing"
+direction = "up"
+ratchet = true
+```
+
+- 세는 것은 수뿐이다. 하나를 잃고 다른 하나를 얻은 변경은 통과한다. 꼭 지켜야 하는 시나리오는 `play.combat.melee.1v1`처럼 따로 지표로 적고 `at_least = 1`을 준다.
+- 이 파일은 보호 경로다. 에이전트가 표를 고친 변경은 사람을 기다린다.
+- `surface`는 실험 이름으로 쓸 수 없다.
+
 ### 수치가 남는 곳
 
 수치와 출력은 상태 디렉터리에 남는다. `metrics/<커밋>.json`이 그 커밋에서 잰 지표이고, `runs/i000007/experiment/metrics-<커밋 앞 12자>/`에 시행별 출력과 `experiments.json`이 있다.

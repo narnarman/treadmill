@@ -12,9 +12,9 @@ use serde::Serialize;
 use serde_json::json;
 use treadmill_core::{
     CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, DependencyPolicy, Event,
-    ForgeConfig, GithubConfig, IdleReason, MergeMode, Policy, SandboxKind, Source, StepState,
-    Timestamp, WAIT_CHECKS, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, address_holds_credential,
-    is_valid_mirror_branch, parse_duration,
+    ForgeConfig, GithubConfig, IdleReason, MergeMode, Policy, SURFACE_FILE, SandboxKind, Source,
+    StepState, Timestamp, WAIT_CHECKS, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP,
+    address_holds_credential, is_valid_mirror_branch, parse_duration,
 };
 use treadmill_engine::mirror::{MirrorError, Mirrored};
 use treadmill_engine::ports::{
@@ -331,7 +331,11 @@ pub(crate) fn policy_on_disk(
     else {
         return Err(format!("no {} on the base branch", names::CONFIG_FILE));
     };
-    Config::from_toml_str(&String::from_utf8_lossy(&bytes))
+    let surface = git
+        .read_file(&repo, &commit, SURFACE_FILE)
+        .map_err(|error| error.to_string())?;
+    let surface = surface.as_deref().map(String::from_utf8_lossy);
+    Config::from_files(&String::from_utf8_lossy(&bytes), surface.as_deref())
         .map(|config| Some(config.policy))
         .map_err(|error| error.to_string())
 }

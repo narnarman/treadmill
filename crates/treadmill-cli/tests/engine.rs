@@ -1768,6 +1768,99 @@ fn a_campaign_that_measures_closes_work_that_measures_worse() {
     bench.assert_tidy(&["treadmill/i000001"], &[]);
 }
 
+/// An experiment that tries the scenarios of [`SURFACE_TABLE`], and a
+/// campaign that holds on to those that pass.
+const SURFACE_MEASURES: &str = r#"
+[[experiment]]
+name = "play"
+run = """
+plain=1; if grep -rq PADDING src; then plain=0; fi
+printf '{"files.plain": %s, "files.first": 1, "files.hundred": 0}' "$plain" \
+  > "$TREADMILL_OUT/metrics.json"
+"""
+
+[[metric]]
+name = "surface.passing"
+direction = "up"
+ratchet = true
+"#;
+
+const SURFACE_TABLE: &str = r#"
+[[capability]]
+id = "words"
+scenarios = ["long"]
+
+[[capability]]
+id = "files"
+scenarios = ["plain", "first", "hundred", "none"]
+"#;
+
+/// A campaign with a surface, attached.
+fn with_surface(builder: &'static str) -> Bench {
+    let bench = Bench::unattached(&Cast {
+        measures: SURFACE_MEASURES,
+        ..Cast::builder(builder)
+    });
+    let seed = bench.path("seed");
+    fs::write(seed.join(".treadmill/surface.toml"), SURFACE_TABLE).unwrap();
+    bench.git(&seed, &["add", "--all"]);
+    bench.git(&seed, &["commit", "--quiet", "--message", "the surface"]);
+    let remote = bench.remote();
+    bench.git(
+        &seed,
+        &["push", "--quiet", remote.to_str().unwrap(), "main"],
+    );
+    Bench::attached(bench)
+}
+
+#[test]
+fn a_campaign_with_a_surface_shows_its_planner_the_gaps() {
+    let bench = with_surface("good");
+    let check = bench
+        .ok(&["config", "check", "--config", "seed/treadmill.toml"])
+        .stdout;
+    assert!(
+        check.contains("5 scenarios of 2 capabilities, from .treadmill/surface.toml"),
+        "{check}"
+    );
+    assert!(
+        check.contains("surface.passing: higher is better"),
+        "{check}"
+    );
+    let table = "- `files`; failing: hundred; not tried: none\n- `words`; not tried: long\n";
+    let run = bench
+        .ok(&["experiment", "run", "--config", "seed/treadmill.toml"])
+        .stdout;
+    assert!(run.contains("Of its 5 scenarios, 2 pass."), "{run}");
+    assert!(run.contains(table), "{run}");
+
+    bench.ok(&["tick", "--max-iterations", "2"]);
+    assert_eq!(bench.outcomes(), ["merged"; 2]);
+    let metric = &bench.step(1, "experiment.gates")["metrics"][0];
+    assert_eq!(metric["name"], "surface.passing");
+    assert_eq!(metric["value"], json!(2.0));
+    // The first planner starts from a commit nobody has measured. The next
+    // one is shown what passes and what does not, the largest gap first.
+    let first = bench.run_file(1, "plan/plan.1.prompt.md");
+    assert!(!first.contains("The gaps"), "{first}");
+    let second = bench.run_file(2, "plan/plan.1.prompt.md");
+    assert!(second.contains(table), "{second}");
+    assert!(second.contains("take the largest gap first"), "{second}");
+}
+
+#[test]
+fn a_change_that_loses_a_scenario_is_closed_and_told_which() {
+    let bench = with_surface("bloater");
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["rejected"]);
+    let outcome = bench.outcome(1, "experiment");
+    assert_eq!(outcome["reason"], "regression", "{outcome}");
+    assert_eq!(
+        outcome["detail"],
+        "surface.passing is 1, worse than the 2 it was before (no longer passing: files.plain)"
+    );
+}
+
 #[test]
 fn a_campaign_that_measures_merges_good_work_and_measures_no_commit_twice() {
     let bench = Bench::new(&Cast {

@@ -56,8 +56,9 @@ use std::time::Duration;
 use serde::Serialize;
 use treadmill_core::{
     Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    HaltReason, IdleReason, Phase, PhaseOutcome, Policy, StepState, Timestamp, WAIT_ERROR,
-    WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide_each, rest, waits_for_a_person,
+    HaltReason, IdleReason, Phase, PhaseOutcome, Policy, SURFACE_FILE, StepState, Timestamp,
+    WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide_each, rest,
+    waits_for_a_person,
 };
 use treadmill_forge::{ChangeState, Forge, ForgeError};
 use treadmill_git::Oid;
@@ -1302,8 +1303,18 @@ fn load(
         .ok_or_else(|| config_error(format!("there is no {at}")))?;
     let text =
         String::from_utf8(bytes).map_err(|_| config_error(format!("{at} is not UTF-8 text")))?;
-    let config =
-        Config::from_toml_str(&text).map_err(|error| config_error(format!("{at}:\n{error}")))?;
+    let surface = workspace
+        .file_at(&base, SURFACE_FILE)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| {
+            config_error(format!(
+                "{SURFACE_FILE} at commit {} is not UTF-8 text",
+                base.short(12)
+            ))
+        })?;
+    let config = Config::from_files(&text, surface.as_deref())
+        .map_err(|error| config_error(format!("{at}:\n{error}")))?;
 
     let mut problems = Vec::new();
     if config.campaign.name != info.name {
