@@ -524,4 +524,10 @@ scenarios = ["1v1", "group", "zero-hp"]
         assert_eq!(coverage.lost_since(&full).len(), 4);
         assert!(full.lost_since(&coverage).is_empty());
     }
+
+    #[test]
+    fn a_person_decides_about_the_table() {
+        // Else an agent could make its work look complete by listing less.
+        assert!(crate::DEFAULT_PROTECTED_PATHS.contains(&SURFACE_FILE));
+    }
 }

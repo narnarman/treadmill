@@ -458,7 +458,7 @@ impl Config {
     }
 
     /// Parses and checks the text of a `treadmill.toml` together with that
-    /// of the campaign's [`SURFACE_FILE`](crate::SURFACE_FILE), when it has
+    /// of the campaign's [`SURFACE_FILE`], when it has
     /// one. Problems with the second begin with its name.
     ///
     /// With a surface the metric [`SURFACE_PASSING`] is always there. A
