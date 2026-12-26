@@ -4092,7 +4092,7 @@ fn a_hundred_thousand_iterations_stay_in_bounds() {
 /// time for:
 /// `cargo test --release -p treadmill-engine --test simulation -- --ignored a_million`
 #[test]
-#[ignore = "takes the better part of an hour"]
+#[ignore = "takes more than an hour"]
 fn a_million_iterations_stay_in_bounds() {
     long_run(1_000_000);
 }
