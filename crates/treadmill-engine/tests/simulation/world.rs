@@ -1279,6 +1279,7 @@ impl Sim {
             .audit
             .agent_calls
             .retain(|(iter, _), _| *iter >= oldest);
+        inner.audit.prompts.retain(|(iter, _), _| *iter >= oldest);
         inner.happened.retain(|(iter, _)| *iter >= oldest);
         let old_branch = |branch: &str| {
             iteration_of(branch)
@@ -1353,6 +1354,22 @@ impl Sim {
     pub(crate) fn objects(&self) -> usize {
         let inner = self.inner.borrow();
         inner.commits.len() + inner.trees.len()
+    }
+
+    /// How many things are written down beside them. A run of a million
+    /// iterations has no room for what is kept of each.
+    pub(crate) fn notes(&self) -> usize {
+        let inner = self.inner.borrow();
+        let audit = &inner.audit;
+        inner.records.len()
+            + inner.changes.len()
+            + inner.control.notes.len()
+            + inner.happened.len()
+            + audit.agent_calls.len()
+            + audit.prompts.len()
+            + audit.gate_runs.len()
+            + audit.measurements.len()
+            + audit.merges.len()
     }
 
     // -- What the world looks like, for comparing two runs -------------------

@@ -789,7 +789,7 @@ PR 32의 리뷰 지적 둘도 여기서 고쳤다(core, 단위). 여러 줄짜�
 10만 이터레이션은 통과했다. 레인 하나짜리와 함께 돌려 647초가 걸렸다.
 
 ```
-cargo test --release -p treadmill-engine --test simulation -- --ignored
+cargo test --release -p treadmill-engine --test simulation -- --ignored --skip a_million
 ```
 
 처음 돌렸을 때는 불변식은 지켜졌지만 상태가 176KB로 자라 한도(64KB)를 넘었다. 한 번 실패하고 다시 나오지 않는 항목을 영원히 기억했기 때문이다. 레인 수와는 상관이 없었다.
@@ -897,6 +897,25 @@ cargo test --release -p treadmill-engine --test simulation -- --ignored
 | 설정과 함께 읽기(core) | `surface.passing`이 저절로 들어가고, 래칫을 주면 판정에 끼고, 파일이 없는데 쓰면 오류다. 파일이 없는 캠페인의 측정 기록은 그대로 쓰인다 |
 | 표면을 둔 캠페인(CLI) | `config check`와 `experiment run`이 표를 보여 주고, 둘째 이터레이션의 기획자가 가장 큰 빈칸부터 읽는다 |
 | 시나리오를 잃은 변경(CLI) | 닫히고, 사유에 그 시나리오의 이름이 있다 |
+
+### 4.35 M9 3부가 더한 것
+
+| 시험 | 기대 |
+|---|---|
+| 옛 원장 읽기(CLI, 매 커밋) | M2, M6, M7의 엔진이 도중에 죽으면서 남긴 원장 셋을 읽는다. 스냅샷이 있어도 없어도 같은 상태가 나오고, 확인을 통과하고, 이어서 쓸 수 있다. `crates/treadmill-cli/tests/journals/`에 있고 다시 만들지 않는다 |
+| 옛 엔진에서 이어받기(`scripts/upgrade.sh`, 릴리즈 때) | 옛 엔진을 기획, 빌드, 게이트, 피드백 도중에 `SIGKILL`로 죽이고 새 엔진이 이어받는다. 하던 이터레이션을 새로 시작하지 않고 끝내고, 하나를 더 병합하고, 원장이 확인을 통과한다. 사람을 기다리던 캠페인은 사람이 병합한 것을 알아보고 다음으로 간다 |
+| 100만 이터레이션(손으로, 릴리즈 빌드) | 10만과 같은 규칙. 세계가 기억하는 것의 수도 이터레이션 수에 따라 늘지 않는다 |
+| 래칫을 없앤 캠페인(시뮬레이션) | 정체 말이 기획 프롬프트에서 사라지고 다시 적히지 않는다 |
+
+```
+cargo build --release
+scripts/upgrade.sh --old <옛 엔진>
+cargo test --release -p treadmill-engine --test simulation -- --ignored a_million
+```
+
+M2, M3, M4, M6, M7, M8이 끝났을 때의 엔진으로 이어받기를 모두 통과했다. local 포지만 본다. GitHub 포지로 열어 둔 PR을 이어받는 것은 시험하지 않았다. 옛 엔진으로 돌아가는 것은 약속하지 않는다.
+
+100만 이터레이션은 돌리는 중이다.
 
 ## 5. 충돌 주입
 

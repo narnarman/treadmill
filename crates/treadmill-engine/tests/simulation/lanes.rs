@@ -783,3 +783,10 @@ fn two_thousand_iterations_in_four_lanes_stay_in_bounds() {
 fn a_hundred_thousand_iterations_in_four_lanes_stay_in_bounds() {
     long_run_with_four_lanes(100_000);
 }
+
+/// What 1.0 asks for, in four lanes.
+#[test]
+#[ignore = "takes hours"]
+fn a_million_iterations_in_four_lanes_stay_in_bounds() {
+    long_run_with_four_lanes(1_000_000);
+}

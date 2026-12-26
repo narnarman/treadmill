@@ -535,6 +535,18 @@ impl Config {
         self.gates.iter().filter(move |gate| gate.stage == stage)
     }
 
+    /// The rules for choosing work as they hold with these metrics. A
+    /// campaign that ratchets none cannot stand still, whatever was counted
+    /// while it did.
+    #[must_use]
+    pub fn selection_in_force(&self) -> SelectionPolicy {
+        let mut policy = self.selection.clone();
+        if !self.metrics.iter().any(|metric| metric.ratchet) {
+            policy.stall_after = 0;
+        }
+        policy
+    }
+
     /// The experiments at least one metric or capability reads, in
     /// declaration order.
     /// The others are not run in a campaign: nobody would look at what

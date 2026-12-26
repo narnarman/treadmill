@@ -946,7 +946,7 @@ impl<'f, 'a> Run<'f, 'a> {
         };
         let work = &self.state().work;
         let told = work.headway.as_ref().is_some_and(|headway| headway.told);
-        match loaded.config.selection.stalled(work) {
+        match loaded.config.selection_in_force().stalled(work) {
             Some(merged) if !told => self.record(&Event::CampaignStalled { merged }),
             _ => Ok(()),
         }

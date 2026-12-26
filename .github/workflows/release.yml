@@ -40,6 +40,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   # The simulation of 100,000 iterations, which is too long for every commit.
+  # The one of a million is for a person to run; see docs/plan/09-testing.md.
   long:
     name: long simulation
     runs-on: ubuntu-latest
@@ -49,7 +50,30 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal --no-self-update
-      - run: cargo "+$RELEASE_TOOLCHAIN" test --release --locked --package treadmill-engine --test simulation -- --ignored
+      - run: cargo "+$RELEASE_TOOLCHAIN" test --release --locked --package treadmill-engine --test simulation -- --ignored --skip a_million
+
+  # Whether this version carries on with what the last one left behind.
+  # Until there is a last one, an engine from before the first release.
+  upgrade:
+    name: upgrade
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FIRST: b6a24fb4cc434a1a6b72a1f289fe8bb9ad4d1f74 # the end of milestone 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal --no-self-update
+      - run: |
+          old=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2> /dev/null || echo "$FIRST")
+          echo "The version before this one: $old"
+          cargo "+$RELEASE_TOOLCHAIN" build --locked --package treadmill-cli --target-dir "$RUNNER_TEMP/new"
+          git worktree add --detach "$RUNNER_TEMP/before" "$old"
+          cd "$RUNNER_TEMP/before"
+          cargo "+$RELEASE_TOOLCHAIN" build --locked --package treadmill-cli --target-dir "$RUNNER_TEMP/old"
+      - run: scripts/upgrade.sh --old "$RUNNER_TEMP/old/debug/treadmill" --new "$RUNNER_TEMP/new/debug/treadmill"
 
   # Runs the build scripts of all dependencies, so it is given no right to
   # write anything, and no cache that another run has filled.
@@ -77,7 +101,7 @@ jobs:
   draft:
     name: draft release
     if: github.ref_type == 'tag'
-    needs: [notes, ci, long, build]
+    needs: [notes, ci, long, upgrade, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write # the draft

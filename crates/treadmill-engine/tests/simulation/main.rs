@@ -2874,6 +2874,21 @@ fn a_campaign_that_ratchets_nothing_is_never_said_to_stand_still() {
 }
 
 #[test]
+fn a_campaign_that_stops_ratcheting_no_longer_stands_still() {
+    let before = soon_stalled();
+    let after = before.replace("ratchet = true\ntolerance = 5\n", "");
+    assert_ne!(after, before);
+    let mut run = Run::new(&before, |_| Act::Good);
+    assert_eq!(run.drive(5), End::Finished);
+    assert!(told_of_a_stall(&run, 5));
+    run.sim.person_pushes("treadmill.toml", &after);
+    assert_eq!(run.drive(7), End::Finished);
+    assert!(!told_of_a_stall(&run, 6));
+    assert!(!told_of_a_stall(&run, 7));
+    assert_eq!(stalls(&run), [3]);
+}
+
+#[test]
 fn dying_again_and_again_changes_nothing_in_a_campaign_that_stands_still() {
     // Every death takes one of the attempts a phase has.
     let config = soon_stalled();
@@ -3989,6 +4004,7 @@ fn long_run(iterations: u64) {
 fn long_run_of(mut run: Run, iterations: u64) -> Run {
     const WINDOW: u64 = 40;
     let mut most_objects = 0;
+    let mut most_notes = 0;
     let mut most_files = 0;
     let mut done = 0;
     while done < iterations {
@@ -4016,6 +4032,7 @@ fn long_run_of(mut run: Run, iterations: u64) -> Run {
         });
         run.sim.forget_before(oldest);
         most_objects = most_objects.max(run.sim.objects());
+        most_notes = most_notes.max(run.sim.notes());
         most_files = most_files.max(run.sim.base_files().len());
     }
 
@@ -4035,6 +4052,7 @@ fn long_run_of(mut run: Run, iterations: u64) -> Run {
     // What the world and the ledger hold does not depend on how long the
     // campaign has been running.
     assert!(most_objects < 4_000, "{most_objects} objects");
+    assert!(most_notes < 4_000, "{most_notes} notes");
     assert!(most_files < 1_000, "{most_files} files on the base branch");
     let state = serde_json::to_string(run.ledger.state()).unwrap();
     assert!(
@@ -4056,4 +4074,13 @@ fn two_thousand_iterations_stay_in_bounds() {
 #[ignore = "takes minutes without optimisation"]
 fn a_hundred_thousand_iterations_stay_in_bounds() {
     long_run(100_000);
+}
+
+/// What 1.0 asks for. More than a machine that checks every commit has
+/// time for:
+/// `cargo test --release -p treadmill-engine --test simulation -- --ignored a_million`
+#[test]
+#[ignore = "takes the better part of an hour"]
+fn a_million_iterations_stay_in_bounds() {
+    long_run(1_000_000);
 }

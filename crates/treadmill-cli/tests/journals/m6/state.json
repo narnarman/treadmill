@@ -1,0 +1,176 @@
+{
+  "format": 1,
+  "written_at": "2026-12-26T09:24:20.048382Z",
+  "ledger": {
+    "seq": 140,
+    "hash": "fc2a9b2e2a46eda9a3f81a3c4092924032f4b2cc74503480d06d76b7c1ff493e"
+  },
+  "resume": {
+    "state_version": 1,
+    "seal": "236d2be827605690324d5b7def55eca81ce9cf94401986656abfce777079b2a3",
+    "verified_at": "2026-12-26T09:24:14.547360Z"
+  },
+  "state": {
+    "campaign": {
+      "name": "upgrade",
+      "mission": "Keep adding small pieces of work.",
+      "created_at": "2026-12-26T09:24:14.547360Z",
+      "source": {
+        "repo": "/tmp/treadmill-m6/build/remote.git",
+        "base": "main"
+      }
+    },
+    "status": {
+      "state": "active"
+    },
+    "next_iter": 3,
+    "current": {
+      "iter": 3,
+      "started_at": "2026-12-26T09:24:19.820554Z",
+      "phases": [
+        {
+          "state": "finished",
+          "outcome": {
+            "status": "passed"
+          },
+          "attempts": 1
+        },
+        {
+          "state": "running",
+          "attempt": 1,
+          "started_at": "2026-12-26T09:24:20.022987Z"
+        },
+        {
+          "state": "pending"
+        },
+        {
+          "state": "pending"
+        }
+      ],
+      "steps": {
+        "build.agent.1": {
+          "state": "intent"
+        },
+        "build.start": {
+          "state": "done",
+          "result": {
+            "tree": "bc2bd45da07460aac00e2fc36d66925a45a2639b"
+          }
+        },
+        "plan.accept": {
+          "state": "done",
+          "result": {
+            "file": "{\n  \"item\": \"task-000003\",\n  \"title\": \"Do the work of task-000003\",\n  \"kind\": \"feature\",\n  \"rationale\": \"The backlog asks for task-000003.\",\n  \"acceptance\": [\n    {\"text\": \"the fast gate passes\", \"gate\": \"build\"},\n    {\"text\": \"the work is there\", \"file\": \"src/task-000003.txt\"}\n  ],\n  \"scope\": [\"src/task-000003.txt\"],\n  \"risk\": \"low\"\n}\n",
+            "item": "task-000003",
+            "item_file": "task-000003.md",
+            "kind": "feature",
+            "title": "Do the work of task-000003"
+          }
+        },
+        "plan.agent.1": {
+          "state": "done",
+          "result": {
+            "executor": "agent",
+            "prompt": "0abba5707003cb38172a4840bf49e726e5fe1905c1ad97fc067fe1664b8da585",
+            "status": "completed",
+            "template": "fae75517f41f93a027f073688e46371fbd55a575b90e4c132a28fe467f882617"
+          }
+        },
+        "plan.tree": {
+          "state": "done",
+          "result": {
+            "base": "cd125eb7ec8b951a69de63dc280db79baf88ee83"
+          }
+        }
+      },
+      "disposition": null,
+      "usage": {
+        "wall_clock_ms": 21,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "cost_micros": 0,
+        "agent_runs": 1,
+        "iterations": 0
+      },
+      "phase_usage": [
+        {
+          "wall_clock_ms": 21,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 1,
+          "iterations": 0
+        },
+        {
+          "wall_clock_ms": 0,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 0,
+          "iterations": 0
+        },
+        {
+          "wall_clock_ms": 0,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 0,
+          "iterations": 0
+        },
+        {
+          "wall_clock_ms": 0,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 0,
+          "iterations": 0
+        }
+      ]
+    },
+    "wait": null,
+    "breaker": {
+      "consecutive_failures": 0,
+      "probation": false,
+      "backoff_due": false
+    },
+    "totals": {
+      "iterations": 2,
+      "merged": 2,
+      "rejected": 0,
+      "abandoned": 0,
+      "escalated": 0,
+      "reverted": 0,
+      "broken": 0
+    },
+    "budget": {
+      "total": {
+        "wall_clock_ms": 119,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "cost_micros": 0,
+        "agent_runs": 7,
+        "iterations": 3
+      },
+      "window": [
+        {
+          "at": "2026-12-26T09:24:19.952905Z",
+          "usage": {
+            "wall_clock_ms": 119,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 7,
+            "iterations": 3
+          }
+        }
+      ]
+    },
+    "work": {
+      "kind_streak": {
+        "kind": "feature",
+        "merged": 2
+      }
+    },
+    "last_event_at": "2026-12-26T09:24:20.048382Z"
+  }
+}

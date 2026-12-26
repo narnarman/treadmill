@@ -117,7 +117,7 @@ impl Run<'_, '_> {
         let candidates = Candidates::beside(
             &items,
             &self.state().work,
-            &self.loaded()?.config.selection,
+            &self.loaded()?.config.selection_in_force(),
             self.state().taken_beside(iter),
         );
         Ok((candidates, items))
