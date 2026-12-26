@@ -116,6 +116,34 @@ fn a_normal_exit_reports_the_code_and_both_streams() {
 }
 
 #[test]
+fn a_program_that_is_still_being_written_is_waited_for() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("program");
+    fs::write(&program, "#!/bin/sh\necho written\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut spec = sh(dir.path(), "");
+    spec.program = program.clone().into();
+    spec.args.clear();
+
+    let writer = fs::OpenOptions::new().append(true).open(&program).unwrap();
+    let writing = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        drop(writer);
+    });
+    let outcome = run(&spec, &Cancel::new()).unwrap();
+    writing.join().unwrap();
+    assert_eq!(outcome.end, End::Exited { code: 0 });
+    assert_eq!(text(&dir.path().join("stdout")), "written\n");
+
+    // One that never is finished is an error and not a wait without end.
+    let _writer = fs::OpenOptions::new().append(true).open(&program).unwrap();
+    let error = run(&spec, &Cancel::new()).unwrap_err();
+    assert!(error.to_string().contains("cannot start"), "{error}");
+}
+
+#[test]
 fn exit_code_zero_is_the_only_success() {
     let (_dir, outcome) = run_sh("exit 0");
     assert_eq!(outcome.end, End::Exited { code: 0 });

@@ -29,6 +29,9 @@ const TICK: Duration = Duration::from_millis(50);
 /// Only a process stuck inside the kernel survives that signal.
 const UNKILLABLE_AFTER: Duration = Duration::from_secs(30);
 
+/// How long to wait for a program that somebody has open for writing.
+const BUSY_FOR: Duration = Duration::from_secs(5);
+
 /// How long to wait for killed group members to actually be gone.
 const SETTLE: Duration = Duration::from_secs(5);
 
@@ -408,7 +411,7 @@ pub fn run(spec: &Spec, cancel: &Cancel) -> Result<Outcome, Error> {
     }
 
     let started = Instant::now();
-    let mut child = command.spawn().map_err(|source| Error::Spawn {
+    let mut child = start(&mut command).map_err(|source| Error::Spawn {
         program: spec.program.clone(),
         source,
     })?;
@@ -530,6 +533,27 @@ struct Threads {
     stdout: JoinHandle<StreamReport>,
     stderr: JoinHandle<StreamReport>,
     waiter: JoinHandle<()>,
+}
+
+/// Starts the child, waiting a little for a program that is being written.
+///
+/// The kernel starts no file that is open for writing anywhere. That passes
+/// by itself: an update of the program is finished, or, where this process
+/// wrote the file, a child another thread was just starting lets go of the
+/// copy of the descriptor it was born with. Nothing ran yet, so trying
+/// again repeats nothing.
+fn start(command: &mut Command) -> io::Result<Child> {
+    let until = Instant::now() + BUSY_FOR;
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < until =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            started => return started,
+        }
+    }
 }
 
 fn start_threads(
