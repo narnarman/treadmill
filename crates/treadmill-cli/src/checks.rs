@@ -14,9 +14,9 @@ use std::time::Duration;
 use serde_json::json;
 use treadmill_core::{
     AGENT_PHASES, Config, Dimension, ExecutorConfig, ExperimentConfig, GateConfig, GateStatus,
-    Instructions, Limits, Measured, MetricConfig, Phase, SandboxKind, Scope, Stage, Timestamp,
-    UsageParser, Verdict, judge_metric, parse_duration, show_number, strip_control_sequences,
-    summarize as put_together,
+    Instructions, Limits, Measured, MetricConfig, Phase, SURFACE, SURFACE_FILE, SandboxKind, Scope,
+    Stage, Timestamp, UsageParser, Verdict, judge_metric, parse_duration, show_number,
+    strip_control_sequences,
 };
 use treadmill_engine::experiments::{ExperimentReport, ExperimentRun, run_experiments};
 use treadmill_engine::gates::{GateReport, GateResult, GateRun, run_gates};
@@ -37,7 +37,19 @@ fn load(path: &Path) -> Result<Config, CliError> {
         path: path.to_owned(),
         source,
     })?;
-    Config::from_toml_str(&text).map_err(|error| CliError::Config {
+    // The campaign's other file is where it would be in the repository.
+    let beside = path.with_file_name("").join(SURFACE_FILE);
+    let surface = match fs::read_to_string(&beside) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(CliError::ConfigFile {
+                path: beside,
+                source,
+            });
+        }
+    };
+    Config::from_files(&text, surface.as_deref()).map_err(|error| CliError::Config {
         path: path.to_owned(),
         error,
     })
@@ -290,6 +302,16 @@ pub(crate) fn config_check(path: &Path, io: &mut Io<'_>) -> Result<(), CliError>
             .find(|experiment| experiment.name == metric.experiment())
             .map_or(1, |experiment| experiment.trials);
         row(key, describe_metric(metric, trials))?;
+    }
+    if let Some(surface) = &config.surface {
+        row(
+            "surface",
+            format!(
+                "{} scenarios of {} capabilities, from {SURFACE_FILE}",
+                surface.scenarios(),
+                surface.capabilities.len()
+            ),
+        )?;
     }
 
     let budget = &config.policy.budget;
@@ -774,13 +796,24 @@ pub(crate) fn experiment_run(
         .metrics
         .iter()
         .filter(|metric| {
-            experiments
-                .iter()
-                .any(|experiment| experiment.name == metric.experiment())
+            let ran = |name: &str| experiments.iter().any(|experiment| experiment.name == name);
+            match &config.surface {
+                // The surface is filled in when everything that tries its
+                // scenarios ran.
+                Some(surface) if metric.experiment() == SURFACE => {
+                    surface.capabilities.iter().all(|one| ran(&one.experiment))
+                }
+                _ => ran(metric.experiment()),
+            }
         })
         .cloned()
         .collect();
-    let measured = put_together(&metrics, &experiments, &report.by_experiment());
+    let summary = config.summarize(&report.by_experiment());
+    let measured: Vec<Measured> = summary
+        .metrics
+        .into_iter()
+        .filter(|measured| metrics.iter().any(|metric| metric.name == measured.name))
+        .collect();
     let troubles: Vec<Option<String>> = metrics
         .iter()
         .zip(&measured)
@@ -809,8 +842,12 @@ pub(crate) fn experiment_run(
             "out_dir": out_dir,
             "report": report,
             "metrics": metrics,
+            "surface": summary.surface,
         }))?;
     } else {
+        if let (Some(surface), Some(coverage)) = (&config.surface, &summary.surface) {
+            io.say(format_args!("{}", surface.describe(coverage)))?;
+        }
         for line in render_experiments(&report, &metrics, &measured, &troubles, &out_dir) {
             io.say(format_args!("{line}"))?;
         }

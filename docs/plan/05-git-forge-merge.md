@@ -228,6 +228,7 @@ treadmill.toml
 .treadmill/MISSION.md
 .treadmill/prompts/**
 .treadmill/oracle/**
+.treadmill/surface.toml
 .github/**            (워크플로, CODEOWNERS, 액션)
 .gitlab-ci.yml
 .claude/**  .mcp.json (에이전트 CLI가 스스로 실행하는 훅과 서버 설정)
@@ -236,7 +237,7 @@ LICENSE*  COPYING*
 
 마지막에서 둘째 줄은 M2 2부에서 더했다. `claude -p`는 워크트리의 `.claude/settings.json`에 적힌 훅과 `.mcp.json`의 MCP 서버를 묻지 않고 실행한다([06](06-executors.md) 2.1절). 이 파일이 병합되면 이후의 모든 에이전트 호출에서, 그리고 그 레포를 여는 사람의 기계에서 명령이 실행된다. 같은 종류의 파일(편집기의 자동 실행 작업, 개발 컨테이너 정의, 다른 에이전트 CLI의 프로젝트 설정, `.gitmodules`)을 기본 목록에 더 넣을지는 머지 정책을 구현하는 3부로 넘겼다.
 
-3부에서 정한 기본 목록은 41개 패턴이고 `treadmill-core`의 `DEFAULT_PROTECTED_PATHS`가 원본이다. 여섯 묶음이다. 엔진이 읽고 따르는 파일. CI 정의(GitHub, GitLab, Forgejo, Gitea, CircleCI, Buildkite, Woodpecker 등). 에이전트 프로그램이 훅, 서버, 플러그인을 띄우는 설정. 사람의 기계에서 편집기, 셸, 커밋이 무언가를 실행하게 만드는 설정. git이 저장소를 다루는 방식을 바꾸는 파일(`.gitmodules`, `.gitattributes` 등). 라이선스 문서. 패턴은 대소문자를 가리지 않고, `/`가 없는 패턴은 깊이에 상관없이 마지막 이름과 비교한다. `merge.protected_paths`로 더할 수 있고, 기본 항목을 빼는 방법은 아직 없다.
+3부에서 정한 기본 목록은 41개 패턴이고 `treadmill-core`의 `DEFAULT_PROTECTED_PATHS`가 원본이다(M9 2부에서 사양 표면 파일이 들어가 42개가 됐다). 여섯 묶음이다. 엔진이 읽고 따르는 파일. CI 정의(GitHub, GitLab, Forgejo, Gitea, CircleCI, Buildkite, Woodpecker 등). 에이전트 프로그램이 훅, 서버, 플러그인을 띄우는 설정. 사람의 기계에서 편집기, 셸, 커밋이 무언가를 실행하게 만드는 설정. git이 저장소를 다루는 방식을 바꾸는 파일(`.gitmodules`, `.gitattributes` 등). 라이선스 문서. 패턴은 대소문자를 가리지 않고, `/`가 없는 패턴은 깊이에 상관없이 마지막 이름과 비교한다. `merge.protected_paths`로 더할 수 있고, 기본 항목을 빼는 방법은 아직 없다.
 
 보호 경로를 건드린 PR은 자동 병합하지 않는다. `treadmill:needs-human` 라벨과 사유 코멘트를 달고 사람을 기다린다(라벨은 M3 6부에서 넣었다. 7.2절). 이유는 [08 보안](08-security.md)의 판정 기준 변조 항목을 참고.
 

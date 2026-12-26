@@ -95,6 +95,8 @@
 
 `[[experiment]]`와 `[[metric]]`의 키는 아래 전체 초안의 "M3 4부" 블록에 적힌 것이 지금 받는 전부다.
 
+사양 표면은 `treadmill.toml`이 아니라 그 옆의 `.treadmill/surface.toml`에 적는다(M9 2부, 선택). 키는 `[[capability]]`의 `id`, `scenarios`, `experiment` 셋이고, `experiment`는 실험이 하나뿐이면 뺄 수 있다. 이 파일이 있을 때만 `[[metric]]`에 `surface.passing`을 쓸 수 있다. 뜻은 [07](07-experiments-and-oracle.md) 6.5절에 있다.
+
 `merge`의 세 상한은 예산과 달리 `0`이 진짜 한도다. "이런 것은 하나도 보지 않고 들이지 않는다"는 뜻이고, "한도 없음"으로 읽을 사람이 없다. 상한을 넘은 변경은 실패가 아니다. 엔진은 변경을 열어 둔 채 사람의 결정을 기다린다([05](05-git-forge-merge.md) 5.2절).
 
 실행기 이름은 게이트 이름과 같은 규칙을 따른다(소문자, 숫자, 하이픈, 밑줄, 63바이트 이하). 실행기가 하나도 없는 설정도 유효하다. 그 설정으로는 게이트만 돌릴 수 있다. `experiment` 단계는 에이전트를 부르지 않으므로 `phase.experiment`는 오류다. 프리셋을 쓰면서 같은 표에 키를 적으면 그 키가 프리셋의 값을 통째로 바꾼다. 목록도 합치지 않고 바꾼다. 최종 결과는 `treadmill config check`가 보여 준다. 실행기의 동작은 [06](06-executors.md) 2.1절에 있다.
@@ -209,7 +211,7 @@ max_output = "256MiB"                # 출력이 이만큼 쌓이면 종료
 
 # ── 실험과 지표 ──────────────────────────────────────── M3 4부
 [[experiment]]                       # 20개까지
-name = "playthrough"                 # 게이트 이름과 같은 규칙. gate, gates, flaky, tests, diff는 못 쓴다
+name = "playthrough"                 # 게이트 이름과 같은 규칙. gate, gates, flaky, tests, diff, surface는 못 쓴다
 run = ".treadmill/oracle/playthrough.sh"
 timeout = "30m"                      # 시행 하나의 제한 시간. 기본 10m
 trials = 8                           # 1~100. 기본 1. 차례로 돈다

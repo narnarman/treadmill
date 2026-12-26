@@ -8,8 +8,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use treadmill_core::{
-    Config, DependencyPolicy, GateStatus, IterationOutcome, Measured, MergeMode, show_number,
-    strip_control_sequences,
+    Config, Coverage, DependencyPolicy, GateStatus, IterationOutcome, Measured, MergeMode,
+    show_number, strip_control_sequences,
 };
 
 use crate::gates::GateReport;
@@ -157,7 +157,11 @@ pub(crate) fn merge_rules(config: &Config) -> String {
 /// The planner is told the numbers so that it can choose work that moves
 /// them, and stay away from work that cannot keep to them. Nothing is
 /// measured for this: a commit without a record is said to have none.
-pub(crate) fn metrics_now(config: &Config, measured: Option<&[Measured]>) -> String {
+pub(crate) fn metrics_now(
+    config: &Config,
+    measured: Option<&[Measured]>,
+    coverage: Option<&Coverage>,
+) -> String {
     if config.metrics.is_empty() {
         return String::new();
     }
@@ -202,6 +206,17 @@ pub(crate) fn metrics_now(config: &Config, measured: Option<&[Measured]>) -> Str
             "- And {} more.",
             config.metrics.len() - LISTED_METRICS
         );
+    }
+    if let (Some(surface), Some(coverage)) = (&config.surface, coverage) {
+        text.push('\n');
+        text.push_str(&surface.describe(coverage));
+        if coverage.passing() < surface.scenarios() {
+            text.push_str(
+                "\nWhen you write a new item, take the largest gap first. A scenario that is not \
+                 tried needs somebody to teach the experiment to try it, and what is under a \
+                 protected path goes to a person.\n",
+            );
+        }
     }
     text.trim_end().to_owned()
 }
@@ -527,7 +542,7 @@ mod tests {
             .unwrap()
         };
         // A campaign that measures nothing has no such section.
-        assert_eq!(metrics_now(&parsed(""), None), "");
+        assert_eq!(metrics_now(&parsed(""), None, None), "");
 
         let config = parsed(
             "\n[[experiment]]\nname = \"play\"\nrun = \"true\"\n\n\
@@ -549,7 +564,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            metrics_now(&config, Some(&measured)),
+            metrics_now(&config, Some(&measured), None),
             "## Where the measurements stand\n\n\
              On the commit this iteration starts from, the campaign measured:\n\n\
              - `play.rate`: 0.75 (higher is better, may not fall by more than 0.02)\n\
@@ -557,7 +572,7 @@ mod tests {
              and decides nothing)\n\
              - `play.time`: (lower is better, at most 30)"
         );
-        let unmeasured = metrics_now(&config, None);
+        let unmeasured = metrics_now(&config, None, None);
         assert!(
             unmeasured.contains("has not been measured yet. The campaign measures:"),
             "{unmeasured}"

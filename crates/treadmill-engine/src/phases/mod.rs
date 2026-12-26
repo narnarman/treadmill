@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use treadmill_agent::Rendered;
 use treadmill_core::{
-    Check, FailureKind, FileSeen, Lessons, MAX_FINDINGS, MAX_LEARNINGS_MAX_BYTES, Measured,
-    PathChange, Phase, Plan, judge_metric, measurement_fingerprint, refused_file, scan_secrets,
-    show_number, summarize,
+    Check, Coverage, FailureKind, FileSeen, Lessons, MAX_FINDINGS, MAX_LEARNINGS_MAX_BYTES,
+    Measured, Measurements, PathChange, Phase, Plan, SURFACE_PASSING, judge_metric, refused_file,
+    scan_secrets, show_number,
 };
 use treadmill_git::Oid;
 
@@ -49,10 +49,14 @@ pub(crate) struct Measurement {
     /// The commit the numbers are about.
     pub(crate) commit: String,
     /// What was measured and how
-    /// ([`measurement_fingerprint`]).
+    /// ([`treadmill_core::Config::measurement_fingerprint`]).
     pub(crate) fingerprint: String,
     /// One value per metric.
     pub(crate) metrics: Vec<Measured>,
+    /// The campaign's surface, filled in, when it has one and its
+    /// experiments gave something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) surface: Option<Coverage>,
     /// The commit the experiments ran on, when that is another one: a
     /// commit that holds the same apart from an iteration's own documents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,11 +180,12 @@ impl Run<'_, '_> {
         if config.metrics.is_empty() {
             return Ok(String::new());
         }
-        let fingerprint = measurement_fingerprint(&config.experiments, &config.metrics).to_string();
+        let fingerprint = config.measurement_fingerprint().to_string();
         let found = self.measurement_on_record(base, &fingerprint);
         Ok(metrics_now(
             config,
             found.as_ref().map(|found| found.metrics.as_slice()),
+            found.as_ref().and_then(|found| found.surface.as_ref()),
         ))
     }
 
@@ -323,13 +328,16 @@ impl Run<'_, '_> {
         iter: u64,
         at: Judging<'_>,
         commit: &Oid,
-    ) -> Result<Vec<Measured>, Flow> {
+    ) -> Result<Measurements, Flow> {
         let fingerprint = {
             let config = &self.loaded()?.config;
-            measurement_fingerprint(&config.experiments, &config.metrics).to_string()
+            config.measurement_fingerprint().to_string()
         };
         if let Some(found) = self.measurement_on_record(commit, &fingerprint) {
-            return Ok(found.metrics);
+            return Ok(Measurements {
+                metrics: found.metrics,
+                surface: found.surface,
+            });
         }
 
         let workspace = self.world.workspace;
@@ -342,14 +350,7 @@ impl Run<'_, '_> {
         let report = report?;
         restored?;
 
-        let metrics = {
-            let config = &self.loaded()?.config;
-            summarize(
-                &config.metrics,
-                &config.experiments,
-                &report.by_experiment(),
-            )
-        };
+        let measured = self.loaded()?.config.summarize(&report.by_experiment());
         // The whole report is kept next to the output of the trials.
         if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
             let path = format!("{}/experiments.json", names::run_dir(iter, &part));
@@ -358,7 +359,8 @@ impl Run<'_, '_> {
         let record = Measurement {
             commit: commit.as_str().to_owned(),
             fingerprint,
-            metrics: metrics.clone(),
+            metrics: measured.metrics.clone(),
+            surface: measured.surface.clone(),
             measured_on: None,
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
@@ -367,7 +369,7 @@ impl Run<'_, '_> {
                 .host
                 .write_record(&names::measurement_file(commit.as_str()), &bytes);
         }
-        Ok(metrics)
+        Ok(measured)
     }
 
     /// Notes that `commit` measures as `like` does: it holds the same apart
@@ -382,7 +384,7 @@ impl Run<'_, '_> {
         if config.metrics.is_empty() || commit == like {
             return;
         }
-        let fingerprint = measurement_fingerprint(&config.experiments, &config.metrics).to_string();
+        let fingerprint = config.measurement_fingerprint().to_string();
         let Some(found) = self.measurement_on_record(like, &fingerprint) else {
             return;
         };
@@ -478,9 +480,34 @@ impl Run<'_, '_> {
                     })
             };
             for metric in &defined {
-                let (value, baseline) = (of(&now, &metric.name), of(&before, &metric.name));
-                let problem = judge_metric(metric, value.value, baseline.value)
-                    .map(|problem| format!("{} {problem}", metric.name));
+                let (value, baseline) = (
+                    of(&now.metrics, &metric.name),
+                    of(&before.metrics, &metric.name),
+                );
+                let problem = judge_metric(metric, value.value, baseline.value).map(|problem| {
+                    // Which ones, and not only how many.
+                    let lost = match (&now.surface, &before.surface) {
+                        (Some(now), Some(before)) if metric.name == SURFACE_PASSING => {
+                            now.lost_since(before)
+                        }
+                        _ => Vec::new(),
+                    };
+                    if lost.is_empty() {
+                        format!("{} {problem}", metric.name)
+                    } else {
+                        let named: Vec<&str> = lost.iter().take(10).copied().collect();
+                        format!(
+                            "{} {problem} (no longer passing: {}{})",
+                            metric.name,
+                            named.join(", "),
+                            if lost.len() > named.len() {
+                                ", …"
+                            } else {
+                                ""
+                            }
+                        )
+                    }
+                });
                 metrics.push(json!({
                     "name": metric.name,
                     "value": value.value,
