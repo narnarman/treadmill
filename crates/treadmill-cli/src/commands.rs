@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use clap::CommandFactory as _;
 use serde::Serialize;
 use serde_json::json;
 use treadmill_core::{
@@ -126,6 +127,15 @@ pub(crate) fn run(cli: &Cli, env: &Env, now: Timestamp, io: &mut Io<'_>) -> Resu
                 engine::restore(&layout()?, campaign, repo, branch, now, io)
             }
         },
+        Command::Completions { shell } => {
+            // Into memory first: a reader that goes away is no reason to
+            // panic, which is what the generator does on a failed write.
+            let mut script = Vec::new();
+            clap_complete::generate(*shell, &mut Cli::command(), "treadmill", &mut script);
+            io.out.write_all(&script).map_err(CliError::Output)
+        }
+        Command::ManPages { dir } => clap_mangen::generate_to(Cli::command(), dir)
+            .map_err(CliError::io(format!("cannot write to {}", dir.display()))),
         Command::Config {
             command: ConfigCommand::Check { file },
         } => checks::config_check(&file.config, io),

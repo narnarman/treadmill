@@ -2,7 +2,12 @@
 
 [graph]
 # The platforms we ship for. Crates only used elsewhere are not our concern.
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
 all-features = true
 
 [advisories]
@@ -20,8 +25,8 @@ allow = [
 confidence-threshold = 0.9
 
 [licenses.private]
-# Our own crates are unpublished until the license decision is made.
-ignore = true
+# Our own crates name their license like everything else.
+ignore = false
 
 [bans]
 multiple-versions = "warn"

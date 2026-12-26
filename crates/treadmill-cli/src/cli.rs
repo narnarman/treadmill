@@ -192,6 +192,21 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: ExperimentCommand,
     },
+    /// Print the completion script of a shell.
+    ///
+    /// For bash: `treadmill completions bash >
+    /// ~/.local/share/bash-completion/completions/treadmill`. The packages
+    /// bring the scripts of bash, zsh and fish along.
+    Completions {
+        /// The shell.
+        shell: clap_complete::Shell,
+    },
+    /// Write the manual pages into a directory, for whoever makes a package.
+    #[command(hide = true)]
+    ManPages {
+        /// A directory that exists.
+        dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
