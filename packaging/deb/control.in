@@ -1,0 +1,15 @@
+Package: treadmill
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: The Treadmill contributors <treadmill@example.invalid>
+Installed-Size: @SIZE@
+Depends: git, curl
+Recommends: bubblewrap
+Section: devel
+Priority: optional
+Homepage: https://github.com/narnarman/treadmill
+Description: engine that runs coding agents in an endless, bounded loop
+ Treadmill plans, builds, tries out and judges changes to a repository, one
+ iteration after the other, for as long as its budgets allow. The work is done
+ by a coding agent or a local model; the engine keeps the record, runs the
+ gates and decides what is merged.

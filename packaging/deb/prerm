@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+# On removal, not on an upgrade: an engine that is running goes on with the
+# program it was started from.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl --no-reload disable treadmill@.timer treadmill-watchdog@.timer \
+        treadmill-run@.service treadmill-run-all.service >/dev/null 2>&1 || :
+    systemctl stop 'treadmill@*' 'treadmill-watchdog@*' 'treadmill-run@*' \
+        treadmill-run-all.service >/dev/null 2>&1 || :
+fi

@@ -182,11 +182,26 @@ jobs:
           command: check
           arguments: --workspace --locked
 
-  # What a release hands out, made the way a release makes it, and tried.
-  # Nothing is published from here.
+  # What a release hands out, made the way a release makes it, installed on
+  # clean systems and tried there. Nothing is published from here. The
+  # 64-bit Arm runner is here so that the Arm binary is run somewhere.
   package:
-    name: package
-    runs-on: ubuntu-latest
+    name: package (${{ matrix.machine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: x86_64
+            runner: ubuntu-latest
+            targets: --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+            images: >-
+              almalinux:8 almalinux:9 almalinux:10 rockylinux/rockylinux:9
+              rockylinux/rockylinux:10 fedora:latest debian:stable ubuntu:22.04 ubuntu:24.04
+          - machine: aarch64
+            runner: ubuntu-24.04-arm
+            targets: --target aarch64-unknown-linux-musl
+            images: almalinux:9 almalinux:10 fedora:latest debian:stable
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -195,14 +210,37 @@ jobs:
           rustup toolchain install "$LINT_TOOLCHAIN" --profile minimal --no-self-update \
             --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
           echo "RUSTUP_TOOLCHAIN=$LINT_TOOLCHAIN" >> "$GITHUB_ENV"
+          command -v rpmbuild || { sudo apt-get update && sudo apt-get install --yes --no-install-recommends rpm; }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: packaging/build.sh --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+      - run: packaging/build.sh $TARGETS
+        env:
+          TARGETS: ${{ matrix.targets }}
+      - run: packaging/packages.sh
       - name: The archive is complete and its binary runs a campaign
         run: |
           (cd dist && sha256sum --check SHA256SUMS)
           mkdir unpacked
-          tar --extract --file dist/*-x86_64-unknown-linux-musl.tar.gz --directory unpacked
+          tar --extract --file dist/*-"$MACHINE"-unknown-linux-musl.tar.gz --directory unpacked
           packaging/smoke.sh unpacked/*/treadmill
+        env:
+          MACHINE: ${{ matrix.machine }}
+      - name: The packages install, run a campaign and go away again
+        run: |
+          failed=""
+          for image in $IMAGES; do
+            case "$image" in
+              debian*|ubuntu*) package=$(ls dist/*_"$(dpkg --print-architecture)".deb) ;;
+              *) package=$(ls dist/*."$MACHINE".rpm) ;;
+            esac
+            echo "::group::$image"
+            docker run --rm --volume "$PWD:/treadmill:ro" "$image" \
+              /treadmill/packaging/install-test.sh "/treadmill/$package" || failed="$failed $image"
+            echo "::endgroup::"
+          done
+          test -z "$failed" || { echo "::error::failed on:$failed"; exit 1; }
+        env:
+          IMAGES: ${{ matrix.images }}
+          MACHINE: ${{ matrix.machine }}
 
   # One name to require in branch protection, whatever jobs exist above.
   ok:
