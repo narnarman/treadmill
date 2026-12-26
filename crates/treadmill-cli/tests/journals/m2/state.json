@@ -1,0 +1,163 @@
+{
+  "format": 1,
+  "written_at": "2026-12-26T09:24:19.302773Z",
+  "ledger": {
+    "seq": 136,
+    "hash": "c9a98480612785ce8e436d8d863ae8ca393d98bc78a02fc2cd1345f6877c5c69"
+  },
+  "state": {
+    "campaign": {
+      "name": "upgrade",
+      "mission": "Keep adding small pieces of work.",
+      "created_at": "2026-12-26T09:24:14.169745Z",
+      "source": {
+        "repo": "/tmp/treadmill-m2/build/remote.git",
+        "base": "main"
+      }
+    },
+    "status": {
+      "state": "active"
+    },
+    "next_iter": 3,
+    "current": {
+      "iter": 3,
+      "started_at": "2026-12-26T09:24:19.149682Z",
+      "phases": [
+        {
+          "state": "finished",
+          "outcome": {
+            "status": "passed"
+          },
+          "attempts": 1
+        },
+        {
+          "state": "running",
+          "attempt": 1,
+          "started_at": "2026-12-26T09:24:19.275925Z"
+        },
+        {
+          "state": "pending"
+        },
+        {
+          "state": "pending"
+        }
+      ],
+      "steps": {
+        "build.agent.1": {
+          "state": "intent"
+        },
+        "build.start": {
+          "state": "done",
+          "result": {
+            "tree": "11009b30c4442c53cd0bbc6c3202100877725ceb"
+          }
+        },
+        "plan.accept": {
+          "state": "done",
+          "result": {
+            "file": "{\n  \"item\": \"task-000003\",\n  \"title\": \"Do the work of task-000003\",\n  \"kind\": \"feature\",\n  \"rationale\": \"The backlog asks for task-000003.\",\n  \"acceptance\": [\n    {\"text\": \"the fast gate passes\", \"gate\": \"build\"},\n    {\"text\": \"the work is there\", \"file\": \"src/task-000003.txt\"}\n  ],\n  \"scope\": [\"src/task-000003.txt\"],\n  \"risk\": \"low\"\n}\n",
+            "item": "task-000003",
+            "item_file": "task-000003.md",
+            "kind": "feature",
+            "title": "Do the work of task-000003"
+          }
+        },
+        "plan.agent.1": {
+          "state": "done",
+          "result": {
+            "executor": "agent",
+            "prompt": "76a1cf24a2f623d9fcd74caadd076add3f593f0dc37b5be14253f000f2f72cbe",
+            "status": "completed",
+            "template": "aa3cee164c35dfe7aaaee8d87e55c8e4c9542de1472a651afe0b48f65311c1bf"
+          }
+        },
+        "plan.tree": {
+          "state": "done",
+          "result": {
+            "base": "6828152d4dfe6a8299795faf82242ae4988ebac4"
+          }
+        }
+      },
+      "disposition": null,
+      "usage": {
+        "wall_clock_ms": 16,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "cost_micros": 0,
+        "agent_runs": 1,
+        "iterations": 0
+      },
+      "phase_usage": [
+        {
+          "wall_clock_ms": 16,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 1,
+          "iterations": 0
+        },
+        {
+          "wall_clock_ms": 0,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 0,
+          "iterations": 0
+        },
+        {
+          "wall_clock_ms": 0,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 0,
+          "iterations": 0
+        },
+        {
+          "wall_clock_ms": 0,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 0,
+          "iterations": 0
+        }
+      ]
+    },
+    "wait": null,
+    "breaker": {
+      "consecutive_failures": 0,
+      "probation": false,
+      "backoff_due": false
+    },
+    "totals": {
+      "iterations": 2,
+      "merged": 2,
+      "rejected": 0,
+      "abandoned": 0,
+      "escalated": 0
+    },
+    "budget": {
+      "total": {
+        "wall_clock_ms": 105,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "cost_micros": 0,
+        "agent_runs": 7,
+        "iterations": 3
+      },
+      "window": [
+        {
+          "at": "2026-12-26T09:24:19.234979Z",
+          "usage": {
+            "wall_clock_ms": 105,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 7,
+            "iterations": 3
+          }
+        }
+      ]
+    },
+    "last_event_at": "2026-12-26T09:24:19.302773Z"
+  }
+}

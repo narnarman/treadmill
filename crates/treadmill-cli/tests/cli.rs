@@ -396,6 +396,58 @@ fn wrong_usage_is_told_apart_from_failure() {
     assert_eq!(sandbox.run(&["pause", "--reason", " "]).code, USAGE);
 }
 
+/// Ledgers that earlier versions of the engine wrote, each up to the moment
+/// it was killed in the middle of its work. `tests/journals/README.md` says
+/// how they were made. They are never to be written anew: what is tested is
+/// that this version still reads what is out there.
+#[test]
+fn ledgers_of_earlier_versions_are_carried_on() {
+    for (version, records, merged, open) in
+        [("m2", 136, 2, 1), ("m6", 140, 2, 1), ("m7", 220, 3, 3)]
+    {
+        let sandbox = Sandbox::new();
+        fs::create_dir_all(sandbox.ledger()).unwrap();
+        let kept = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/journals")
+            .join(version);
+        for entry in fs::read_dir(&kept).unwrap() {
+            let entry = entry.unwrap();
+            fs::write(
+                sandbox.ledger().join(entry.file_name()),
+                fs::read(entry.path()).unwrap(),
+            )
+            .unwrap();
+        }
+        // With the snapshot that version left, and from the journal alone.
+        for snapshot in [true, false] {
+            if !snapshot {
+                fs::remove_file(sandbox.snapshot()).unwrap();
+            }
+            let status = sandbox.status_json();
+            assert_eq!(
+                status["state"]["totals"]["merged"], merged,
+                "{version}: {status}"
+            );
+            assert_eq!(
+                status["state"]["open"].as_object().unwrap().len(),
+                open,
+                "{version}: {status}"
+            );
+        }
+        let verify: Value =
+            serde_json::from_str(&sandbox.ok(&["ledger", "verify", "--json"]).stdout).unwrap();
+        assert_eq!(verify["records"], records, "{version}: {verify}");
+        let history = sandbox.ok(&["history"]).stdout;
+        assert_eq!(history.matches("  merged  ").count(), merged, "{history}");
+        sandbox.ok(&["report"]);
+
+        // And it can be written on.
+        sandbox.ok(&["pause"]);
+        sandbox.ok(&["ledger", "verify"]);
+        assert_eq!(sandbox.status_json()["state"]["totals"]["merged"], merged);
+    }
+}
+
 #[test]
 fn the_state_directory_is_derived_from_the_campaign_name() {
     let sandbox = Sandbox::new();

@@ -2874,6 +2874,21 @@ fn a_campaign_that_ratchets_nothing_is_never_said_to_stand_still() {
 }
 
 #[test]
+fn a_campaign_that_stops_ratcheting_no_longer_stands_still() {
+    let before = soon_stalled();
+    let after = before.replace("ratchet = true\ntolerance = 5\n", "");
+    assert_ne!(after, before);
+    let mut run = Run::new(&before, |_| Act::Good);
+    assert_eq!(run.drive(5), End::Finished);
+    assert!(told_of_a_stall(&run, 5));
+    run.sim.person_pushes("treadmill.toml", &after);
+    assert_eq!(run.drive(7), End::Finished);
+    assert!(!told_of_a_stall(&run, 6));
+    assert!(!told_of_a_stall(&run, 7));
+    assert_eq!(stalls(&run), [3]);
+}
+
+#[test]
 fn dying_again_and_again_changes_nothing_in_a_campaign_that_stands_still() {
     // Every death takes one of the attempts a phase has.
     let config = soon_stalled();
@@ -3989,6 +4004,7 @@ fn long_run(iterations: u64) {
 fn long_run_of(mut run: Run, iterations: u64) -> Run {
     const WINDOW: u64 = 40;
     let mut most_objects = 0;
+    let mut most_notes = 0;
     let mut most_files = 0;
     let mut done = 0;
     while done < iterations {
@@ -4009,13 +4025,26 @@ fn long_run_of(mut run: Run, iterations: u64) -> Run {
                 .strip_prefix("src/task-")
                 .or_else(|| path.strip_prefix("src/elsewhere-"))
                 .or_else(|| path.strip_prefix(".treadmill/backlog/task-"))
+                .or_else(|| path.strip_prefix(".treadmill/backlog/again-"))
                 .and_then(|rest| rest.split('.').next())
                 .and_then(|number| number.parse::<u64>().ok())
                 .is_some_and(|iter| iter <= oldest);
             !old_document && !old_work
         });
         run.sim.forget_before(oldest);
+        // Whatever an act leaves for each iteration has to be on the list
+        // above. What is not makes a short run no worse and a long one
+        // fail in its last minute.
+        for path in run.sim.base_files().keys() {
+            let of_an_old_one = path
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|digits| digits.len() == 6)
+                .filter_map(|digits| digits.parse::<u64>().ok())
+                .any(|iter| iter <= oldest);
+            assert!(!of_an_old_one, "{path} is left after {done} iterations");
+        }
         most_objects = most_objects.max(run.sim.objects());
+        most_notes = most_notes.max(run.sim.notes());
         most_files = most_files.max(run.sim.base_files().len());
     }
 
@@ -4034,8 +4063,9 @@ fn long_run_of(mut run: Run, iterations: u64) -> Run {
     assert!(totals.merged * 2 > iterations, "{totals:?}");
     // What the world and the ledger hold does not depend on how long the
     // campaign has been running.
-    assert!(most_objects < 4_000, "{most_objects} objects");
-    assert!(most_files < 1_000, "{most_files} files on the base branch");
+    assert!(most_objects < 1_000, "{most_objects} objects");
+    assert!(most_notes < 2_000, "{most_notes} notes");
+    assert!(most_files < 500, "{most_files} files on the base branch");
     let state = serde_json::to_string(run.ledger.state()).unwrap();
     assert!(
         state.len() < 64 * 1024,
@@ -4056,4 +4086,13 @@ fn two_thousand_iterations_stay_in_bounds() {
 #[ignore = "takes minutes without optimisation"]
 fn a_hundred_thousand_iterations_stay_in_bounds() {
     long_run(100_000);
+}
+
+/// What 1.0 asks for. More than a machine that checks every commit has
+/// time for:
+/// `cargo test --release -p treadmill-engine --test simulation -- --ignored a_million`
+#[test]
+#[ignore = "takes more than an hour"]
+fn a_million_iterations_stay_in_bounds() {
+    long_run(1_000_000);
 }

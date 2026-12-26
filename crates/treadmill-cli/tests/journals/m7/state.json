@@ -1,0 +1,313 @@
+{
+  "format": 1,
+  "written_at": "2026-12-26T09:24:51.676013Z",
+  "ledger": {
+    "seq": 220,
+    "hash": "994da298fc6d813872adedc884e9c9cbc5b00c638b3fb479b9736294eae7530d"
+  },
+  "resume": {
+    "state_version": 4,
+    "seal": "2a20673c931ccdcc6f66cb372b80826d09f5a58231ffe73b676d4c5747123661",
+    "verified_at": "2026-12-26T09:24:34.433100Z"
+  },
+  "state": {
+    "campaign": {
+      "name": "upgrade",
+      "mission": "Keep adding small pieces of work.",
+      "created_at": "2026-12-26T09:24:34.433100Z",
+      "source": {
+        "repo": "/tmp/treadmill-m7/remote.git",
+        "base": "main"
+      }
+    },
+    "status": {
+      "state": "active"
+    },
+    "next_iter": 7,
+    "open": {
+      "4": {
+        "iter": 4,
+        "started_at": "2026-12-26T09:24:49.669535Z",
+        "phases": [
+          {
+            "state": "finished",
+            "outcome": {
+              "status": "passed"
+            },
+            "attempts": 1
+          },
+          {
+            "state": "running",
+            "attempt": 1,
+            "started_at": "2026-12-26T09:24:51.458304Z"
+          },
+          {
+            "state": "pending"
+          },
+          {
+            "state": "pending"
+          }
+        ],
+        "steps": {
+          "build.agent.1": {
+            "state": "intent"
+          },
+          "build.start": {
+            "state": "done",
+            "result": {
+              "tree": "296a88f0752350c8d6e13e93b855366782101672"
+            }
+          },
+          "plan.accept": {
+            "state": "done",
+            "result": {
+              "file": "{\n  \"item\": \"task-000004\",\n  \"title\": \"Do the work of task-000004\",\n  \"kind\": \"feature\",\n  \"rationale\": \"The backlog asks for task-000004.\",\n  \"acceptance\": [\n    {\"text\": \"the fast gate passes\", \"gate\": \"build\"},\n    {\"text\": \"the work is there\", \"file\": \"src/task-000004.txt\"}\n  ],\n  \"scope\": [\"src/task-000004.txt\"],\n  \"risk\": \"low\"\n}\n",
+              "item": "task-000004",
+              "item_file": "task-000004.md",
+              "kind": "feature",
+              "title": "Do the work of task-000004"
+            }
+          },
+          "plan.agent.1": {
+            "state": "done",
+            "result": {
+              "executor": "agent",
+              "prompt": "a3dd4e00be95f6e07e9024420d8b06969ad95493789adc60b3498cc68dae2308",
+              "status": "completed",
+              "template": "18aebbe68d1d371a1bf220d0c44b4a3eded1140a4abc41acefcfe07a8150c5da"
+            }
+          },
+          "plan.tree": {
+            "state": "done",
+            "result": {
+              "base": "9621614c35915360c83f900ec8026836bf801ae1"
+            }
+          }
+        },
+        "disposition": null,
+        "usage": {
+          "wall_clock_ms": 1015,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 1,
+          "iterations": 0
+        },
+        "phase_usage": [
+          {
+            "wall_clock_ms": 1015,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 1,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          }
+        ]
+      },
+      "5": {
+        "iter": 5,
+        "started_at": "2026-12-26T09:24:49.786395Z",
+        "phases": [
+          {
+            "state": "running",
+            "attempt": 1,
+            "started_at": "2026-12-26T09:24:51.459475Z"
+          },
+          {
+            "state": "pending"
+          },
+          {
+            "state": "pending"
+          },
+          {
+            "state": "pending"
+          }
+        ],
+        "steps": {
+          "plan.tree": {
+            "state": "done",
+            "result": {
+              "base": "9621614c35915360c83f900ec8026836bf801ae1"
+            }
+          }
+        },
+        "disposition": null,
+        "usage": {
+          "wall_clock_ms": 0,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 0,
+          "iterations": 0
+        },
+        "phase_usage": [
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          }
+        ]
+      },
+      "6": {
+        "iter": 6,
+        "started_at": "2026-12-26T09:24:49.903457Z",
+        "phases": [
+          {
+            "state": "pending"
+          },
+          {
+            "state": "pending"
+          },
+          {
+            "state": "pending"
+          },
+          {
+            "state": "pending"
+          }
+        ],
+        "steps": {},
+        "disposition": null,
+        "usage": {
+          "wall_clock_ms": 0,
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "cost_micros": 0,
+          "agent_runs": 0,
+          "iterations": 0
+        },
+        "phase_usage": [
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          },
+          {
+            "wall_clock_ms": 0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 0,
+            "iterations": 0
+          }
+        ]
+      }
+    },
+    "wait": null,
+    "open_since": "2026-12-26T09:24:49.669535Z",
+    "lanes": 3,
+    "breaker": {
+      "consecutive_failures": 0,
+      "probation": false,
+      "backoff_due": false
+    },
+    "totals": {
+      "iterations": 3,
+      "merged": 3,
+      "rejected": 0,
+      "abandoned": 0,
+      "escalated": 0,
+      "reverted": 0,
+      "broken": 0
+    },
+    "budget": {
+      "total": {
+        "wall_clock_ms": 10176,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "cost_micros": 0,
+        "agent_runs": 10,
+        "iterations": 6
+      },
+      "window": [
+        {
+          "at": "2026-12-26T09:24:51.142932Z",
+          "usage": {
+            "wall_clock_ms": 10176,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cost_micros": 0,
+            "agent_runs": 10,
+            "iterations": 6
+          }
+        }
+      ]
+    },
+    "work": {
+      "kind_streak": {
+        "kind": "feature",
+        "merged": 3
+      }
+    },
+    "last_event_at": "2026-12-26T09:24:51.676013Z"
+  }
+}

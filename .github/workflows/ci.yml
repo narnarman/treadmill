@@ -239,6 +239,12 @@ jobs:
               *) package=$(ls dist/*."$MACHINE".rpm) ;;
             esac
             echo "::group::$image"
+            # The registry has its bad moments. Only the download is tried
+            # again, never the test.
+            for pause in 5 20 60 0; do
+              docker pull --quiet "$image" && break
+              sleep "$pause"
+            done
             docker run --rm --volume "$PWD:/treadmill:ro" "$image" \
               /treadmill/packaging/install-test.sh "/treadmill/$package" || failed="$failed $image"
             echo "::endgroup::"
