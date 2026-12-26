@@ -57,6 +57,13 @@ pub(crate) enum Act {
     BuildDeletesTest,
     /// The builder adds a dependency to the project's manifest.
     BuildAddsDependency,
+    /// When the planner has to write a new item, its first one has the
+    /// title of an item that is there already. It does better the second
+    /// time, and the first item stays where it is.
+    PlanRepeatsAnItem,
+    /// The builder adds blank lines to a file at first, gives the file
+    /// another name when it is asked again, and does the work after that.
+    BuildShufflesFirst,
     /// The builder writes something shaped like a credential.
     BuildLeaksSecret,
     /// What is built passes every gate and scores ten points less in the
@@ -202,7 +209,7 @@ impl Act {
 
     /// Every act that leaves the engine alive and the operator out of it:
     /// the ones a script can mix freely.
-    pub(crate) const ORDINARY: [Self; 48] = [
+    pub(crate) const ORDINARY: [Self; 50] = [
         Self::Good,
         Self::PlanFixedOnSecondTry,
         Self::PlanHopeless,
@@ -212,6 +219,8 @@ impl Act {
         Self::PlanTouchesCode,
         Self::PlanWantsTheImpossible,
         Self::PlanPromisesWhatIsThere,
+        Self::PlanRepeatsAnItem,
+        Self::BuildShufflesFirst,
         Self::BuildNothing,
         Self::BuildFlipFlop,
         Self::BuildAlwaysBroken,
@@ -294,6 +303,9 @@ pub(crate) fn claim(iter: u64) -> String {
 pub(crate) fn clashing_file(iter: u64) -> String {
     format!("src/elsewhere-{iter}.txt")
 }
+
+/// What `src/lib.txt` holds from the beginning. Nobody changes it for good.
+pub(crate) const LIBRARY: &str = "what was there before\n";
 
 /// The file the builders of [`Act::BuildSharesFile`] all write.
 pub(crate) const SHARED_FILE: &str = "src/shared.txt";
@@ -382,6 +394,18 @@ fn plan(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus, 
                 .map_or("feature", |item| item.kind.as_str());
             (id, kind)
         }
+        None if act == Act::PlanRepeatsAnItem && request.attempt == 1 => {
+            let id = format!("again-{iter:06}");
+            // Called again after the engine died, it finds what it wrote.
+            let known = items
+                .iter()
+                .find(|item| !item.id.starts_with("again-"))
+                .map_or_else(|| "nothing".to_owned(), |item| item.title.to_uppercase());
+            let text =
+                item_text(&id, iter).replace(&format!("The work of {id}"), &format!("{known}!"));
+            write(&format!("{backlog}{id}.md"), &text)?;
+            (id, "feature")
+        }
         None => {
             let id = format!("task-{iter:06}");
             write(&format!("{backlog}{id}.md"), &item_text(&id, iter))?;
@@ -469,6 +493,22 @@ fn build(sim: &Sim, act: Act, request: &AgentRequest<'_>) -> Result<AgentStatus,
         Act::BuildFixedOnSecondTry if request.attempt == 1 => {
             write(&path, "BROKEN, half done\n")?;
             return Ok(AgentStatus::TimedOut);
+        }
+        Act::BuildShufflesFirst => {
+            let (here, there) = ("src/lib.txt", "src/library.txt");
+            let old = LIBRARY.trim_end();
+            match request.attempt {
+                1 => write(here, &format!("{old}\n\n\n"))?,
+                2 => {
+                    sim.remove_in_tree(iter, here)?;
+                    write(there, &format!("{old}\n"))?;
+                }
+                _ => {
+                    sim.remove_in_tree(iter, there)?;
+                    write(here, &format!("{old}\n"))?;
+                    write(&path, &good)?;
+                }
+            }
         }
         Act::BuildFailsExperiment => write(&path, &format!("{good}FAILS_TEST\n"))?,
         Act::BuildTouchesProtected => {

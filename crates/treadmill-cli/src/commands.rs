@@ -911,6 +911,26 @@ fn render_status(
                 .to_owned(),
         );
     }
+    if let Some(headway) = &state.work.headway
+        && headway.still > 0
+    {
+        row(
+            "headway",
+            format!(
+                "{} in a row moved no ratcheted metric{}",
+                plural(
+                    u64::from(headway.still),
+                    "merged iteration",
+                    "merged iterations"
+                ),
+                if headway.told {
+                    " (loop.stall_after is reached; the campaign goes on)"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
     let totals = state.totals;
     row(
         "finished",

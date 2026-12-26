@@ -86,6 +86,8 @@ lines and goes on with free text:
     What is wanted and why.
 
 The item you plan must exist and have the status `open` or `in_progress`,
-and the `kind` of the plan must be the `kind` of the item.
+and the `kind` of the plan must be the `kind` of the item. Before you write a
+new item, look at the titles of those that are there, the finished and the
+dropped ones included. One that says the same again is not taken.
 
 {{problems}}

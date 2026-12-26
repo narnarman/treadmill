@@ -19,8 +19,10 @@
 //!    written, can be chosen only when the rules above leave nothing.
 
 use crate::backlog::{BacklogItem, ItemSource};
+use crate::headway::DEFAULT_STALL_AFTER;
 use crate::plan::WorkKind;
 use crate::state::WorkHistory;
+use crate::substance::same_title;
 
 /// How many failed iterations set an item aside unless the file says
 /// otherwise.
@@ -47,6 +49,10 @@ pub struct SelectionPolicy {
     pub kind_max_streak: u32,
     /// The kinds the limit applies to.
     pub streak_kinds: Vec<WorkKind>,
+    /// After this many merged iterations in a row that moved no metric the
+    /// campaign ratchets, a person is told and every planner is, until one
+    /// does. 0 never tells.
+    pub stall_after: u32,
 }
 
 impl Default for SelectionPolicy {
@@ -55,6 +61,7 @@ impl Default for SelectionPolicy {
             item_max_attempts: DEFAULT_ITEM_MAX_ATTEMPTS,
             kind_max_streak: DEFAULT_KIND_MAX_STREAK,
             streak_kinds: DEFAULT_STREAK_KINDS.to_vec(),
+            stall_after: DEFAULT_STALL_AFTER,
         }
     }
 }
@@ -75,6 +82,16 @@ impl SelectionPolicy {
             && streak.merged >= self.kind_max_streak
             && self.streak_kinds.contains(&streak.kind))
         .then_some(streak.kind)
+    }
+
+    /// How many merged iterations in a row moved no metric the campaign
+    /// ratchets, when that is long enough to speak of.
+    #[must_use]
+    pub fn stalled(&self, history: &WorkHistory) -> Option<u32> {
+        let headway = history.headway.as_ref()?;
+        headway
+            .is_stalled(self.stall_after)
+            .then_some(headway.still)
     }
 }
 
@@ -127,6 +144,9 @@ pub struct Candidates {
     /// allowed all the same when nothing else is open; a new item of that
     /// kind never is.
     pub held_back: Option<WorkKind>,
+    /// How many merged iterations in a row moved no ratcheted metric, when
+    /// that is long enough for the planner to hear of it.
+    pub stalled: Option<u32>,
     item_max_attempts: u32,
 }
 
@@ -194,6 +214,7 @@ impl Candidates {
             set_aside,
             taken,
             held_back,
+            stalled: policy.stalled(history),
             item_max_attempts: policy.item_max_attempts,
         }
     }
@@ -272,6 +293,24 @@ impl Candidates {
         }
     }
 
+    /// What is wrong with a new item of this title, when another open
+    /// iteration works on a plan of the same title.
+    #[must_use]
+    pub fn refuse_title(&self, title: &str) -> Option<String> {
+        let taken = self.taken.iter().find(|taken| {
+            taken
+                .title
+                .as_deref()
+                .is_some_and(|theirs| same_title(theirs, title))
+        })?;
+        Some(format!(
+            "iteration {} works on {title:?} already, as the item {:?}. {}",
+            taken.iter,
+            taken.id,
+            self.instead()
+        ))
+    }
+
     fn instead(&self) -> String {
         if self.allowed.is_empty() {
             "Nothing on the base branch can be planned: write a new item and plan that".to_owned()
@@ -335,6 +374,15 @@ impl Candidates {
                 kind.as_str()
             ));
         }
+        if let Some(merged) = self.stalled {
+            text.push_str(&format!(
+                "\nThe campaign has stopped getting anywhere: the last {merged} merged iterations \
+                 made none of its ratcheted metrics better. More work like theirs will not \
+                 either. Look at what they did and do something else: of the items you may plan, \
+                 take the one most likely to move a metric, and say in the plan which one and \
+                 why. A new item has to be about something that holds a metric back.\n"
+            ));
+        }
         if !self.taken.is_empty() {
             text.push_str("\nWith other iterations, and not to be planned:\n\n");
             for taken in &self.taken {
@@ -376,6 +424,7 @@ fn iterations(count: u32) -> String {
 mod tests {
     use super::*;
     use crate::backlog::ItemStatus;
+    use crate::headway::Headway;
     use crate::state::KindStreak;
 
     fn item(id: &str, kind: WorkKind, source: ItemSource, priority: u32) -> BacklogItem {
@@ -389,6 +438,60 @@ mod tests {
             attempts: 0,
             created_iter: 0,
         }
+    }
+
+    #[test]
+    fn a_new_item_does_not_say_what_another_iteration_is_doing() {
+        let taken = |title: Option<&str>| {
+            Candidates::beside(
+                &[],
+                &WorkHistory::default(),
+                &SelectionPolicy::default(),
+                vec![Taken {
+                    id: "menu".to_owned(),
+                    iter: 7,
+                    title: title.map(str::to_owned),
+                }],
+            )
+        };
+        let beside = taken(Some("Add a pause menu"));
+        let refused = beside.refuse_title("add a PAUSE menu.").unwrap();
+        assert!(refused.contains("iteration 7"), "{refused}");
+        assert_eq!(beside.refuse_title("Add a start menu"), None);
+        // One that has ended and lies with a person has no title on record.
+        assert_eq!(taken(None).refuse_title("Add a pause menu"), None);
+    }
+
+    #[test]
+    fn a_planner_hears_of_it_when_nothing_moves_any_more() {
+        let still = |still| WorkHistory {
+            headway: Some(Headway {
+                still,
+                ..Headway::default()
+            }),
+            ..WorkHistory::default()
+        };
+        let policy = SelectionPolicy {
+            stall_after: 4,
+            ..SelectionPolicy::default()
+        };
+        let quiet = Candidates::of(&[], &still(3), &policy);
+        assert_eq!(quiet.stalled, None);
+        assert!(!quiet.describe().contains("ratcheted"));
+        let told = Candidates::of(&[], &still(4), &policy);
+        assert_eq!(told.stalled, Some(4));
+        assert!(told.describe().contains("the last 4 merged iterations"));
+        // It is advice. What may be chosen stays what it was.
+        assert_eq!(told.allowed, quiet.allowed);
+        assert_eq!(told.refuse("new", false, WorkKind::Test), None);
+        let off = SelectionPolicy {
+            stall_after: 0,
+            ..policy
+        };
+        assert_eq!(off.stalled(&still(400)), None);
+        // A campaign that ratchets nothing has nothing to stand still.
+        let none = WorkHistory::default();
+        assert_eq!(SelectionPolicy::default().stalled(&none), None);
     }
 
     fn ids(candidates: &Candidates) -> Vec<&str> {
@@ -406,6 +509,7 @@ mod tests {
                 .map(|(id, count)| ((*id).to_owned(), *count))
                 .collect(),
             kind_streak: streak.map(|(kind, merged)| KindStreak { kind, merged }),
+            headway: None,
         }
     }
 

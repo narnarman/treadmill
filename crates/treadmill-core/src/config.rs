@@ -771,6 +771,7 @@ struct RawLoop {
     item_max_attempts: Option<i64>,
     kind_max_streak: Option<i64>,
     streak_kinds: Option<Vec<String>>,
+    stall_after: Option<i64>,
     learnings_max_bytes: Option<i64>,
     run_files_kept: Option<i64>,
     no_progress: Option<RawNoProgress>,
@@ -1254,6 +1255,12 @@ impl RawLoop {
             defaults.kind_max_streak,
             problems,
         );
+        let stall_after = small_count(
+            "loop.stall_after",
+            self.stall_after.take(),
+            defaults.stall_after,
+            problems,
+        );
         let streak_kinds = match self.streak_kinds.take() {
             None => defaults.streak_kinds,
             Some(names) => {
@@ -1285,6 +1292,7 @@ impl RawLoop {
             item_max_attempts,
             kind_max_streak,
             streak_kinds,
+            stall_after,
         }
     }
 
@@ -2890,7 +2898,7 @@ mod tests {
     #[test]
     fn the_choice_of_work_can_be_tuned_and_switched_off() {
         let config = parse(&format!(
-            "{MINIMAL}[loop]\nitem_max_attempts = 5\nkind_max_streak = 0\n\
+            "{MINIMAL}[loop]\nitem_max_attempts = 5\nkind_max_streak = 0\nstall_after = 25\n\
              streak_kinds = [\"test\", \"docs\"]\n"
         ));
         assert_eq!(
@@ -2899,6 +2907,7 @@ mod tests {
                 item_max_attempts: 5,
                 kind_max_streak: 0,
                 streak_kinds: vec![WorkKind::Test, WorkKind::Docs],
+                stall_after: 25,
             }
         );
         assert!(
@@ -2915,6 +2924,11 @@ mod tests {
         assert_problem(
             "[loop]\nkind_max_streak = -1\n",
             "loop.kind_max_streak",
+            "whole number",
+        );
+        assert_problem(
+            "[loop]\nstall_after = -1\n",
+            "loop.stall_after",
             "whole number",
         );
         assert_problem(

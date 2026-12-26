@@ -308,6 +308,16 @@ pub enum Event {
         /// The identifier of the backlog item.
         item: String,
     },
+    /// The campaign merges changes and gets nowhere: none of the merged
+    /// iterations since it last made progress moved a metric it ratchets.
+    ///
+    /// Recorded once, and again only after there was progress in between.
+    /// The campaign goes on; a person is told.
+    #[serde(rename = "campaign.stalled")]
+    CampaignStalled {
+        /// How many merged iterations in a row that is.
+        merged: u32,
+    },
 }
 
 /// For `skip_serializing_if`, which passes a reference.
@@ -477,7 +487,7 @@ pub enum EventCodecError {
 }
 
 /// Every kind string, in declaration order.
-const KINDS: [&str; 24] = [
+const KINDS: [&str; 25] = [
     "campaign.created",
     "campaign.paused",
     "campaign.resumed",
@@ -502,6 +512,7 @@ const KINDS: [&str; 24] = [
     "ledger.restored",
     "item.released",
     "lanes.set",
+    "campaign.stalled",
 ];
 
 impl Event {
@@ -533,6 +544,7 @@ impl Event {
             Self::LedgerRestored { .. } => KINDS[21],
             Self::ItemReleased { .. } => KINDS[22],
             Self::LanesSet { .. } => KINDS[23],
+            Self::CampaignStalled { .. } => KINDS[24],
         }
     }
 
@@ -849,6 +861,11 @@ mod tests {
                 },
                 "item.released",
                 json!({"item": "0012-advantage"}),
+            ),
+            (
+                Event::CampaignStalled { merged: 10 },
+                "campaign.stalled",
+                json!({"merged": 10}),
             ),
             (
                 Event::BudgetCharged {

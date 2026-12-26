@@ -128,13 +128,14 @@
 //! [`names::is_bookkeeping`]). Anything else, and all gates run again on
 //! the head.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 use treadmill_core::{
     BacklogItem, CLOSE_STEP, CampaignState, Concern, Disposition, Event, FailureKind, ItemSource,
-    ItemStatus, IterationState, MAX_ITEM_BYTES, MergeDecision, MergeInput, PathChange, Phase,
-    PhaseOutcome, PhaseState, StepState, Timestamp, WAIT_CHECKS, evaluate, set_source, set_status,
+    ItemStatus, IterationState, MAX_ITEM_BYTES, MergeDecision, MergeInput, MetricConfig,
+    PathChange, Phase, PhaseOutcome, PhaseState, STANDING_FIELD, Standing, StepState, Timestamp,
+    WAIT_CHECKS, evaluate, refuse_duplicate, set_source, set_status,
 };
 use treadmill_forge::{
     ChangeId, ChangeSpec, ChangeState, CheckState, Forge as _, ForgeError, MergeRequest,
@@ -830,20 +831,27 @@ impl Run<'_, '_> {
                 }
             }
         };
-        let sources = self.set_sources(iter)?;
+        let (sources, repeated) = self.tidy_backlog(iter)?;
         // The plan stays what was accepted.
         workspace.write(iter, &names::plan_file(iter), accepted.text.as_bytes())?;
-        Ok(json!({"written_by_engine": missing, "item": item, "sources": sources}))
+        Ok(json!({
+            "written_by_engine": missing,
+            "item": item,
+            "sources": sources,
+            "repeated": repeated,
+        }))
     }
 
     /// Writes into the backlog items that this iteration's agents added
     /// where they come from, and puts it back in those they changed.
-    /// Returns the files it had to correct.
+    /// A new one that says the same as an item that is there already is
+    /// marked as dropped, so that no later iteration takes it up. Returns
+    /// the files whose source it had to correct, and the files it dropped.
     ///
     /// The source decides what is worked on first, and an item without one
     /// counts as a person's. What an agent thought of is not, whatever the
     /// agent says.
-    fn set_sources(&self, iter: u64) -> Result<Vec<String>, Flow> {
+    fn tidy_backlog(&self, iter: u64) -> Result<(Vec<String>, Vec<String>), Flow> {
         let workspace = self.world.workspace;
         let base = self.base()?;
         let tree = workspace.snapshot(iter)?;
@@ -867,6 +875,7 @@ impl Run<'_, '_> {
             }
         }
         let mut corrected = Vec::new();
+        let mut added = Vec::new();
         for path in written {
             let text = workspace
                 .read(iter, &path, MAX_ITEM_BYTES)?
@@ -878,19 +887,41 @@ impl Run<'_, '_> {
             let Ok((item, _)) = BacklogItem::parse(&text) else {
                 continue;
             };
-            let source = before
-                .iter()
-                .find(|(id, _)| *id == item.id)
-                .map_or(ItemSource::Ideation, |(_, source)| *source);
+            let known = before.iter().find(|(id, _)| *id == item.id);
+            let source = known.map_or(ItemSource::Ideation, |(_, source)| *source);
+            let mut text = text;
             match set_source(&text, source) {
                 Ok(edited) if edited != text => {
                     workspace.write(iter, &path, edited.as_bytes())?;
-                    corrected.push(path);
+                    corrected.push(path.clone());
+                    text = edited;
                 }
                 _ => {}
             }
+            if known.is_none() {
+                added.push((path, item, text));
+            }
         }
-        Ok(corrected)
+
+        let mut repeated = Vec::new();
+        if !added.is_empty() {
+            let mut there = self.backlog_at(iter, &base)?;
+            // The item of this iteration is done by now, and what an agent
+            // adds beside it is held against it as well.
+            let (open, closed): (Vec<_>, Vec<_>) = added
+                .into_iter()
+                .partition(|(_, item, _)| item.status.is_selectable());
+            there.extend(closed.into_iter().map(|(_, item, _)| item));
+            for (path, item, text) in open {
+                if refuse_duplicate(&item, &there).is_none() {
+                    there.push(item);
+                } else if let Ok(dropped) = set_status(&text, ItemStatus::Dropped) {
+                    workspace.write(iter, &path, dropped.as_bytes())?;
+                    repeated.push(path);
+                }
+            }
+        }
+        Ok((corrected, repeated))
     }
 
     /// Whether a passing judgement on record covers `head`.
@@ -902,6 +933,47 @@ impl Run<'_, '_> {
     /// covers `head`: the commit is `head`, or `head` holds the same apart
     /// from the iteration's own documents.
     fn covering(&self, iter: u64, head: &Oid) -> Result<Option<Oid>, Flow> {
+        Ok(self
+            .covering_judgement(iter, head)?
+            .map(|(commit, _)| commit))
+    }
+
+    /// What the campaign's ratcheted metrics are on `head`, by the
+    /// judgement that covers it, in the form
+    /// [`treadmill_core::Headway`] is kept from. Empty when the campaign
+    /// ratchets none.
+    fn standing(&self, iter: u64, head: &Oid) -> Result<Map<String, Value>, Flow> {
+        let mut standing = Map::new();
+        let ratcheted: Vec<&MetricConfig> = self
+            .loaded()?
+            .config
+            .metrics
+            .iter()
+            .filter(|metric| metric.ratchet)
+            .collect();
+        if ratcheted.is_empty() {
+            return Ok(standing);
+        }
+        let Some((_, judged)) = self.covering_judgement(iter, head)? else {
+            return Ok(standing);
+        };
+        for metric in ratcheted {
+            let value = judged["metrics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|one| one["name"].as_str() == Some(metric.name.as_str()))
+                .and_then(|one| one["value"].as_f64());
+            if let Some(value) = value {
+                standing.insert(metric.name.clone(), json!(Standing::of(metric, value)));
+            }
+        }
+        Ok(standing)
+    }
+
+    /// The judgement [`covering`](Self::covering) names the commit of,
+    /// with that commit.
+    fn covering_judgement(&self, iter: u64, head: &Oid) -> Result<Option<(Oid, &Value)>, Flow> {
         let keys = std::iter::once("experiment.gates".to_owned())
             .chain((1..=MAX_MERGE_ROUNDS).map(|round| format!("feedback.gates.{round}")));
         for key in keys {
@@ -915,7 +987,7 @@ impl Run<'_, '_> {
                 continue;
             };
             if commit == *head {
-                return Ok(Some(commit));
+                return Ok(Some((commit, judged)));
             }
             let only_books = self
                 .world
@@ -926,7 +998,7 @@ impl Run<'_, '_> {
                     !changed.nested_repository && names::is_bookkeeping(&changed.path, iter)
                 });
             if only_books {
-                return Ok(Some(commit));
+                return Ok(Some((commit, judged)));
             }
         }
         Ok(None)
@@ -1244,11 +1316,18 @@ impl Run<'_, '_> {
                     expected_head: head.clone(),
                     message: message.clone(),
                 };
+                let standing = run.standing(iter, &head)?;
                 Ok(match run.forge()?.merge(id, &request)? {
-                    MergeResult::Merged { commit } => json!({
-                        "result": "merged",
-                        "commit": commit.as_ref().map(Oid::as_str),
-                    }),
+                    MergeResult::Merged { commit } => {
+                        let mut merged = json!({
+                            "result": "merged",
+                            "commit": commit.as_ref().map(Oid::as_str),
+                        });
+                        if !standing.is_empty() {
+                            merged[STANDING_FIELD] = Value::Object(standing);
+                        }
+                        merged
+                    }
                     MergeResult::Behind { base } => {
                         json!({"result": "behind", "base": base.as_str()})
                     }

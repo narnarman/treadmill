@@ -213,6 +213,7 @@ for record in 닻 뒤의 기록:  상태.apply(record)
 | `lanes.set` | `lanes` | base의 설정에서 읽은 레인 수가 지금까지와 다르다. 대기 중인 캠페인이 설정을 읽지 않고도 빈 레인이 있는지 알게 한다. |
 | `budget.charged` | `usage`, `source`, 선택: `iter`, `phase`, `estimated` | 사용량 차감(M1). `usage`는 벽시계 밀리초, 입력·출력 토큰, 비용(백만분의 일 달러), 에이전트 실행 횟수다. |
 | `item.released` | `item` | 운영자가 거듭 실패해 격리된 작업 항목을 풂(M3 7부). 그 항목의 실패 횟수가 0이 된다. 캠페인이 만들어진 뒤면 어느 상태에서든 기록할 수 있다([07](07-experiments-and-oracle.md) 6.6절). |
+| `campaign.stalled` | `merged` | 이어서 병합된 이터레이션이 이만큼 래칫 지표를 하나도 나아지게 하지 못했다(M9 1부). 상태가 센 수와 같아야 하고, 나아지기 전에는 한 번만 적을 수 있다. 캠페인의 상태는 바꾸지 않는다([07](07-experiments-and-oracle.md) 6.6절). |
 | `ledger.repaired` | `dropped_bytes` | 찢긴 꼬리를 잘라냄. |
 | `ledger.rewound` | `known_seq`, `known_hash`, `head_seq` | 확인된 레코드가 사라진 저널을 운영자가 받아들임. |
 | `ledger.restored` | `branch`, `commit`, `head_seq` | 저널을 미러에서 되살림(M3 5부). 어느 브랜치의 어느 커밋에서, 몇 번 레코드까지였는지. |

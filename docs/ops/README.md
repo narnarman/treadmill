@@ -83,6 +83,7 @@ systemctl --failed                              # 감시가 알릴 것이 있으
 | `treadmill@…`이 `systemctl --failed`에 있다 | 설정을 읽지 못했거나 원장에 문제가 있다 | `journalctl -u`의 마지막 줄. 원장이면 [원장에 문제가 생겼을 때](../guide/cli.md#원장에-문제가-생겼을-때) |
 | 종료 코드 5 | 다른 엔진이 그 캠페인을 쥐고 있다 | 타이머와 상주 엔진을 함께 켜지 않았는지 본다 |
 | 같은 항목이 거듭 실패한다 | 엔진이 두 번 실패한 항목은 제쳐 둔다 | `tm history`로 이유를 보고, 고친 뒤 `tm backlog release` |
+| 웹훅 `stalled`, `status`의 `headway` 줄 | 병합은 되는데 래칫 지표가 나아지지 않는다. 캠페인은 계속 돈다 | `tm history`로 무엇을 해 왔는지 본다. 할 일이 끝났으면 `tm pause`, 아니면 백로그에 다음 방향을 적어 올린다 |
 | 당장 멈춰야 한다 | | `tm stop`(하던 것까지), 급하면 `systemctl stop 'treadmill@demo*' 'treadmill-run@demo*'`. 어느 순간에 끊겨도 원장은 괜찮다 |
 
 버그로 보이면 `tm doctor`와 `tm ledger verify`의 출력을 이슈에 붙인다. 주소와 토큰은 지운다.

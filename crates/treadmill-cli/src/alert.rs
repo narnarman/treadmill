@@ -30,8 +30,8 @@ pub(crate) const WEBHOOK_ENV: &str = "TREADMILL_WEBHOOK_URL";
 /// Something a person should hear of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Alert {
-    /// `halted`, `escalated`, `reverted`, `broken`, `deadman` or
-    /// `recovered`.
+    /// `halted`, `stalled`, `escalated`, `reverted`, `broken`, `deadman`
+    /// or `recovered`.
     pub(crate) kind: &'static str,
     /// The iteration it is about, when it is about one.
     pub(crate) iter: Option<u64>,
@@ -45,7 +45,8 @@ impl Alert {
     /// These are the moments the engine hands something over: it stopped
     /// the campaign, it left a change to a person, or it merged something
     /// that broke the base branch. A campaign a person stopped is no news
-    /// to that person.
+    /// to that person. The one thing said about a campaign that goes on is
+    /// that it goes nowhere.
     pub(crate) fn of(event: &Event) -> Option<Self> {
         match event {
             Event::CampaignHalted {
@@ -58,6 +59,15 @@ impl Alert {
                     "The campaign is halted: {}. It does nothing until somebody looks into it \
                      and runs `treadmill resume`.",
                     describe_halt(reason)
+                ),
+            }),
+            Event::CampaignStalled { merged } => Some(Self {
+                kind: "stalled",
+                iter: None,
+                text: format!(
+                    "The last {merged} merged iterations made none of the campaign's ratcheted \
+                     metrics better. The campaign goes on. Look at what it does: the mission \
+                     may be fulfilled, or it may need another direction."
                 ),
             }),
             Event::IterationFinished { iter, outcome } => {
@@ -272,6 +282,9 @@ mod tests {
                 );
             }
         }
+        let stalled = Alert::of(&Event::CampaignStalled { merged: 10 }).unwrap();
+        assert_eq!((stalled.kind, stalled.iter), ("stalled", None));
+        assert!(stalled.text.starts_with("The last 10 merged iterations"));
         assert_eq!(Alert::of(&Event::WaitCleared { iter: None }), None);
     }
 

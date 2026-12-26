@@ -114,7 +114,7 @@ fn seed(config: &str) -> Files {
     let mut files = Files::new();
     put(&mut files, "treadmill.toml", config);
     put(&mut files, "README.md", "# A simulated project\n");
-    put(&mut files, "src/lib.txt", "what was there before\n");
+    put(&mut files, "src/lib.txt", agents::LIBRARY);
     put(
         &mut files,
         "tests/base_test.txt",
@@ -814,6 +814,57 @@ fn a_second_attempt_can_finish_what_the_first_left_half_done() {
     // What the gates left behind after the first attempt is not part of
     // what the second attempt built.
     assert!(!base_has(&run, "build.log"));
+}
+
+#[test]
+fn a_builder_that_only_moves_things_about_is_sent_back() {
+    let run = around(Act::BuildShufflesFirst);
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    assert_eq!(run.calls(2, Phase::Build), 3);
+    let told = |attempt: u32| {
+        let judged = run
+            .step_result(2, &format!("build.check.{attempt}"))
+            .unwrap();
+        judged["summary"].as_str().unwrap_or_default().to_owned()
+    };
+    assert!(told(1).contains("blank lines"), "{}", told(1));
+    assert!(told(2).contains("another name"), "{}", told(2));
+    assert!(!base_has(&run, "src/library.txt"));
+}
+
+#[test]
+fn moving_things_about_is_what_some_kinds_of_work_are() {
+    let refactor = [("tidy", "refactor", "priority = 1\n")];
+    let mut run = Run::with_backlog(&plain_config(), &refactor, |iter| {
+        if iter == 1 {
+            Act::BuildShufflesFirst
+        } else {
+            Act::Good
+        }
+    });
+    assert_eq!(run.drive(1), End::Finished);
+    assert_eq!(run.planned(1).as_deref(), Some("tidy"));
+    // The first attempt is taken as it is. That the plan asked for a file
+    // too is for its criteria to say.
+    assert_eq!(run.calls(1, Phase::Build), 1);
+}
+
+#[test]
+fn a_new_item_does_not_repeat_one_that_is_there() {
+    let mut run = around(Act::PlanRepeatsAnItem);
+    assert_eq!(run.calls(2, Phase::Plan), 2);
+    assert_eq!(run.planned(2).as_deref(), Some("task-000002"));
+    assert_eq!(run.outcomes()[1], IterationOutcome::Merged);
+    // What the first call wrote is still in the backlog. It says that it
+    // is not to be done, and nobody takes it up.
+    let again = ".treadmill/backlog/again-000002.md";
+    let left = String::from_utf8_lossy(&run.sim.base_files()[again].bytes).into_owned();
+    assert!(left.contains("status = \"dropped\""), "{left}");
+    let tidied = run.step_result(2, "feedback.report").unwrap();
+    assert_eq!(tidied["repeated"], serde_json::json!([again]));
+    assert_eq!(run.drive(4), End::Finished);
+    assert_eq!(run.planned(3).as_deref(), Some("task-000003"));
+    assert_eq!(run.planned(4).as_deref(), Some("task-000004"));
 }
 
 #[test]
@@ -2738,6 +2789,107 @@ fn dying_anywhere_while_a_planner_is_told_its_turn_changes_nothing() {
         Act::PlanHeedsOrderOnSecondTry,
         &End::Finished,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Whether the campaign gets anywhere
+// ---------------------------------------------------------------------------
+
+/// [`with_metrics`], and three merges that move nothing are a stall.
+fn soon_stalled() -> String {
+    let config = with_metrics();
+    let with_key = config.replace("[loop]\n", "[loop]\nstall_after = 3\n");
+    assert_ne!(with_key, config);
+    with_key
+}
+
+/// The counts of the stalls on record.
+fn stalls(run: &Run) -> Vec<u32> {
+    run.ledger
+        .events
+        .iter()
+        .flatten()
+        .filter_map(|event| match event {
+            Event::CampaignStalled { merged } => Some(*merged),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the planner of an iteration was told that nothing moves.
+fn told_of_a_stall(run: &Run, iter: u64) -> bool {
+    let inner = run.sim.inner.borrow();
+    inner
+        .audit
+        .prompts
+        .get(&(iter, "plan"))
+        .is_some_and(|prompt| prompt.contains("has stopped getting anywhere"))
+}
+
+#[test]
+fn a_campaign_whose_merges_move_no_metric_says_so_once_and_goes_on() {
+    let mut run = Run::new(&soon_stalled(), |iter| match iter {
+        // Fails, and what fails says nothing about where the campaign is.
+        3 => Act::BuildNothing,
+        // Three points are less than the tolerance.
+        4 => Act::BuildNudgesScore,
+        8 => Act::BuildRaisesScore,
+        _ => Act::Good,
+    });
+    // The first merge sets the mark. The second, fourth and fifth do not
+    // beat it.
+    assert_eq!(run.drive(4), End::Finished);
+    assert_eq!(stalls(&run), [0_u32; 0]);
+    assert_eq!(run.drive(5), End::Finished);
+    assert_eq!(run.drive(7), End::Finished);
+    assert_eq!(stalls(&run), [3]);
+    assert!(!told_of_a_stall(&run, 5));
+    assert!(told_of_a_stall(&run, 6));
+    assert!(told_of_a_stall(&run, 7));
+
+    // The eighth beats it, and it takes three more to say so again.
+    assert_eq!(run.drive(10), End::Finished);
+    assert_eq!(stalls(&run), [3]);
+    assert!(!told_of_a_stall(&run, 9));
+    assert_eq!(run.drive(11), End::Finished);
+    assert_eq!(stalls(&run), [3, 3]);
+    let state = run.ledger.state();
+    assert_eq!(state.totals.merged, 10);
+    // The metric that is only written down is not looked at.
+    assert_eq!(state.work.headway.as_ref().unwrap().marks.len(), 1);
+    assert_eq!(
+        state.work.headway.as_ref().unwrap().marks[SCORE].value,
+        107.0
+    );
+    run.assert_tidy();
+}
+
+#[test]
+fn a_campaign_that_ratchets_nothing_is_never_said_to_stand_still() {
+    let config = config("breaker_threshold = 0\nstall_after = 1", "");
+    let mut run = Run::new(&config, |_| Act::Good);
+    assert_eq!(run.drive(4), End::Finished);
+    assert_eq!(run.ledger.state().work.headway, None);
+    assert_eq!(stalls(&run), [0_u32; 0]);
+}
+
+#[test]
+fn dying_again_and_again_changes_nothing_in_a_campaign_that_stands_still() {
+    // Every death takes one of the attempts a phase has.
+    let config = soon_stalled();
+    let with_key = config.replace("[loop]\n", "[loop]\nmax_phase_attempts = 1000\n");
+    assert_ne!(with_key, config);
+    dying_again_and_again(&with_key);
+}
+
+#[test]
+fn dying_anywhere_while_an_item_repeats_another_changes_nothing() {
+    die_everywhere(Act::PlanRepeatsAnItem);
+}
+
+#[test]
+fn dying_anywhere_while_a_builder_moves_things_about_changes_nothing() {
+    die_everywhere(Act::BuildShufflesFirst);
 }
 
 // ---------------------------------------------------------------------------

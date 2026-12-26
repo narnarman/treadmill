@@ -155,6 +155,7 @@ backoff_max = "1h"
 item_max_attempts = 2                # 한 작업 항목의 이터레이션이 이만큼 실패하면 격리. 0이면 끔. M3 7부
 kind_max_streak = 3                  # 아래 종류가 병합으로 이만큼 이어지면 물러섬. 0이면 끔. M3 7부
 streak_kinds = ["docs", "refactor", "chore"]   # 연속 상한을 두는 종류. M3 7부
+stall_after = 10                     # 병합이 이만큼 이어져도 래칫 지표가 하나도 나아지지 않으면 한 번 알림. 0이면 끔. M9 1부
 lanes = 1                            # 동시에 열어 둘 이터레이션 수. 최대 16. 사람의 결정을 기다리는 변경도 레인 하나를 쥔다. M7 3부
 backlog_min = 5                      # 이보다 적으면 발굴. 아직 없음
 learnings_max_bytes = 16384          # .treadmill/LEARNINGS.md에서 프롬프트에 넣는 양(끝부분부터). 0이면 넣지 않음. 최대 262144. M3 8부

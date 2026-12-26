@@ -38,6 +38,7 @@ mod decide;
 mod event;
 mod files;
 mod fingerprint;
+mod headway;
 mod lessons;
 mod merge;
 mod metrics;
@@ -48,6 +49,7 @@ mod progress;
 mod secrets;
 mod select;
 mod state;
+mod substance;
 mod time;
 mod verdict;
 
@@ -84,6 +86,7 @@ pub use files::{
     leaves_the_repository, refused_file,
 };
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
+pub use headway::{DEFAULT_STALL_AFTER, Headway, Mark, STANDING_FIELD, Standing};
 pub use lessons::{DEFAULT_LEARNINGS_MAX_BYTES, Lessons, MAX_LEARNINGS_MAX_BYTES};
 pub use merge::{
     ChangedPath, Concern, DEFAULT_DEPENDENCY_PATHS, DEFAULT_MAX_BINARY_BYTES,
@@ -118,8 +121,9 @@ pub use select::{
 };
 pub use state::{
     Breaker, CLOSE_STEP, CampaignInfo, CampaignState, CampaignStatus, IterationState, KindStreak,
-    MAX_FAILED_ITEMS, MAX_STEP_KEY_LEN, PLAN_ACCEPT_STEP, PhaseState, STATE_VERSION, Source,
-    StepState, Totals, TransitionError, Wait, WorkHistory,
+    MAX_FAILED_ITEMS, MAX_STEP_KEY_LEN, MERGE_STEP_PREFIX, PLAN_ACCEPT_STEP, PhaseState,
+    STATE_VERSION, Source, StepState, Totals, TransitionError, Wait, WorkHistory,
 };
+pub use substance::{Hollow, refuse_duplicate, same_but_for_blanks, same_title};
 pub use time::{ParseTimestampError, Timestamp, TimestampRangeError};
 pub use verdict::{GateOutcome, GateStatus, Verdict, gate_verdict};
