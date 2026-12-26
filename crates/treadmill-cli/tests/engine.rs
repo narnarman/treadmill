@@ -4541,6 +4541,9 @@ fn a_journal_is_restored_only_into_an_empty_place_and_only_from_a_copy_of_the_ca
     // one finds the place taken.
     let run = bench.run_with(&there, &["ledger", "restore", "--repo", repo]);
     assert_eq!(run.code, OK, "{}", run.stderr);
+    // Nobody else on this machine is meant to read it.
+    let mode = fs::metadata(&elsewhere).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
     let run = bench.run_with(&there, &["ledger", "restore", "--repo", repo]);
     assert_eq!(run.code, NOT_ALLOWED, "{}", run.stderr);
 }
@@ -5791,9 +5794,8 @@ fn scope_stand_in(bench: &Bench, body: &str) -> (String, PathBuf) {
 fn scope_that_holds(cpu: &str) -> String {
     format!(
         "while [ \"$1\" != -- ]; do shift; done\nshift\n\
-         if [ \"$1\" != bwrap ]; then\n\
-         printf 'memory.max 2147483648\\nmemory.swap.max 0\\nmemory.oom.group 1\\npids.max 300\\ncpu.max {cpu}\\n'\n\
-         exit 0\nfi\nexec \"$@\""
+         case \"$*\" in *' bwrap --info-fd '*) exec \"$@\";; esac\n\
+         printf 'memory.max 2147483648\\nmemory.swap.max 0\\nmemory.oom.group 1\\npids.max 300\\ncpu.max {cpu}\\n'"
     )
 }
 
@@ -5873,7 +5875,7 @@ fn a_bounded_campaign_runs_every_agent_gate_and_experiment_in_a_group_with_the_b
         assert!(
             asked
                 .lines()
-                .any(|line| line.contains("-- bwrap ") && line.contains(of)),
+                .any(|line| line.contains(" bwrap --info-fd ") && line.contains(of)),
             "nothing asked for {of:?}:\n{asked}"
         );
     }

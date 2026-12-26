@@ -27,6 +27,16 @@ pub(crate) fn group_has_live_members(pgid: Pid) -> bool {
     any_member_running(pgid)
 }
 
+/// True if the process is there and runs. One that has ended and waits to be
+/// collected does not: the first process of a process id namespace gets
+/// that far only after every other process of the namespace is gone.
+pub(crate) fn is_running(pid: i32) -> bool {
+    std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        parse_stat(&String::from_utf8_lossy(&stat))
+            .is_none_or(|(state, _)| !matches!(state, 'Z' | 'X'))
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn any_member_running(pgid: Pid) -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -60,7 +70,6 @@ fn any_member_running(_pgid: Pid) -> bool {
 /// Extracts the state and the process group from a `/proc/<pid>/stat` line:
 /// `pid (comm) state ppid pgrp ...`. The command name can contain spaces and
 /// parentheses, so the fixed fields are found after the last `)`.
-#[cfg(any(target_os = "linux", test))]
 fn parse_stat(stat: &str) -> Option<(char, i32)> {
     let rest = &stat[stat.rfind(')')? + 1..];
     let mut fields = rest.split_ascii_whitespace();

@@ -496,6 +496,7 @@ impl CurlTransport {
                 stderr: files.stderr.clone(),
                 max_bytes: 64 * 1024,
             },
+            confinement: None,
         };
 
         let outcome = treadmill_proc::run(&spec, &self.cancel).map_err(|error| {

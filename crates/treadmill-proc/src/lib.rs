@@ -44,6 +44,7 @@
 //!         stderr: dir.path().join("stderr"),
 //!         max_bytes: 64 * 1024,
 //!     },
+//!     confinement: None,
 //! };
 //!
 //! let outcome = run(&spec, &Cancel::new())?;

@@ -40,6 +40,7 @@ fn sh(out: &Path, script: &str) -> Spec {
             stderr: out.join("stderr"),
             max_bytes: 1024 * 1024,
         },
+        confinement: None,
     }
 }
 
@@ -109,22 +110,6 @@ fn anything_runs_with(marker: &str) -> bool {
                 .split(|byte| *byte == 0)
                 .any(|word| word == marker.as_bytes())
         })
-}
-
-/// Whether every process that [`anything_runs_with`] finds is gone within a
-/// few seconds. bubblewrap passes the exit status of its child on before the
-/// first process of the confinement has ended and taken the others along:
-/// they are gone some milliseconds after it, and not at the same moment.
-/// What got out of the confinement sleeps for years.
-fn all_ends_with(marker: &str) -> bool {
-    let started = Instant::now();
-    while anything_runs_with(marker) {
-        if started.elapsed() > Duration::from_secs(5) {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    true
 }
 
 /// A number of seconds no other `sleep` on this machine is likely to have.
@@ -431,7 +416,7 @@ fn nothing_a_confined_child_started_outlives_it() {
     let run = confined(&sandbox, &script, &[&places.tree]);
     assert_eq!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stderr);
     assert_eq!(run.stdout, "started\n");
-    assert!(all_ends_with(&escaped), "the helper is still running");
+    assert!(!anything_runs_with(&escaped), "the helper is still running");
 
     // The same for a child that had to be stopped.
     let stuck = marker(2);
@@ -453,7 +438,59 @@ fn nothing_a_confined_child_started_outlives_it() {
         fs::read_to_string(out.path().join("stdout")).unwrap(),
         "started\n"
     );
-    assert!(all_ends_with(&stuck), "something is still running");
+    assert!(!anything_runs_with(&stuck), "something is still running");
+}
+
+/// What a child leaves running can change what the child wrote until the
+/// kernel has killed it. Whoever reads the working tree after the run must
+/// not race with it: a file that was looked at could be a link to
+/// somewhere else by the time it is opened.
+#[test]
+fn nothing_changes_the_working_tree_once_the_run_is_over() {
+    if !bwrap_runs() {
+        return;
+    }
+    let places = places();
+    let sandbox = Sandbox::Bwrap(sandbox_of(&places));
+    let counters = places.tree.join("counters");
+    fs::create_dir(&counters).unwrap();
+    // Enough of them that the kernel takes its time.
+    let script = "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do \
+                  (while :; do echo x >> counters/$i; done) >/dev/null 2>&1 </dev/null & \
+                  done; sleep 0.05";
+    let written = || -> u64 {
+        fs::read_dir(&counters)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    let mut late = 0;
+    for _ in 0..20 {
+        let run = confined(&sandbox, script, &[&places.tree]);
+        assert_eq!(run.outcome.end, End::Exited { code: 0 }, "{}", run.stderr);
+        let at_the_end = written();
+        std::thread::sleep(Duration::from_millis(20));
+        late += u32::from(written() != at_the_end);
+    }
+    assert_eq!(
+        late, 0,
+        "of 20 runs were not over when they were said to be"
+    );
+}
+
+#[test]
+fn the_child_does_not_see_the_way_the_confinement_is_watched() {
+    if !bwrap_runs() {
+        return;
+    }
+    let places = places();
+    let run = confined(
+        &Sandbox::Bwrap(sandbox_of(&places)),
+        "for fd in /proc/self/fd/*; do echo \"${fd##*/}\"; done | sort -n | tr '\\n' ' '; \
+         test -e /proc/self/fd/9 && echo nine; true",
+        &[&places.tree],
+    );
+    assert!(!run.stdout.contains('9'), "{}", run.stdout);
 }
 
 fn run_spec(spec: &Spec) -> Outcome {

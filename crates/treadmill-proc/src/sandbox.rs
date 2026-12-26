@@ -95,6 +95,13 @@ for file in memory.max memory.swap.max memory.oom.group pids.max cpu.max; do\n\
   cat \"$dir/$file\" 2>/dev/null || echo missing\n\
 done\n";
 
+/// Runs the words after the first with a descriptor to the file that the
+/// first one names. A shell does it because opening a file for a child, and
+/// for no other child that is started meanwhile, is what it is made for.
+const TELL: &str = "exec 9>\"$0\" && exec \"$@\"";
+/// The descriptor of [`TELL`].
+const TELL_DESCRIPTOR: &str = "9";
+
 /// More than the largest page of memory the kernel rounds a bound to.
 const MOST_PAGE: u64 = 1 << 16;
 
@@ -506,6 +513,24 @@ impl Bwrap {
         env.set.retain(|(name, _)| name != "TMPDIR");
         env.set.push(("TMPDIR".into(), "/tmp".into()));
 
+        // The confinement leaves word of its first process, for the
+        // supervisor to see it gone; see `Spec::confinement`. The child
+        // sees neither the descriptor nor, below the hidden directories,
+        // the file.
+        let mut word = spec.capture.stdout.clone().into_os_string();
+        word.push(".confinement");
+        let word = absolute(Path::new(&word));
+        let mut told: Vec<OsString> = vec![
+            "-c".into(),
+            TELL.into(),
+            word.clone().into(),
+            self.program.clone(),
+            "--info-fd".into(),
+            TELL_DESCRIPTOR.into(),
+        ];
+        told.extend(args);
+        let (shell, args) = (OsString::from("/bin/sh"), told);
+
         // With a list, the helper starts the proxy and then the
         // confinement.
         let (program, args) = match &self.network {
@@ -516,16 +541,17 @@ impl Bwrap {
                     outer.push(host.into());
                 }
                 outer.push("--".into());
-                outer.push(self.program.clone());
+                outer.push(shell);
                 outer.extend(args);
                 (allow.helper.clone().into_os_string(), outer)
             }
-            Network::Deny | Network::Host => (self.program.clone(), args),
+            Network::Deny | Network::Host => (shell, args),
         };
         self.bounds.wrap(Spec {
             program,
             args,
             env,
+            confinement: Some(word),
             ..spec
         })
     }
@@ -565,6 +591,7 @@ mod tests {
                 stderr: "err".into(),
                 max_bytes: 100,
             },
+            confinement: None,
         }
     }
 
@@ -573,6 +600,21 @@ mod tests {
             .iter()
             .map(|word| word.to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// Whether the command `words` is a shell that hands bubblewrap a file
+    /// to say its first process in, and turns into bubblewrap.
+    fn starts_bubblewrap(words: &[String], capture: &Capture) -> bool {
+        let mut word = absolute(&capture.stdout).to_string_lossy().into_owned();
+        word.push_str(".confinement");
+        words[..7] == ["/bin/sh", "-c", TELL, &word, "bwrap", "--info-fd", "9"]
+    }
+
+    /// The program and its arguments.
+    fn command(spec: &Spec) -> Vec<String> {
+        let mut all = vec![spec.program.to_string_lossy().into_owned()];
+        all.extend(words(spec));
+        all
     }
 
     /// Where `needle` starts in `words`.
@@ -597,7 +639,11 @@ mod tests {
         let before = spec(tree.path());
         let after = Sandbox::Bwrap(Bwrap::default()).wrap(before.clone(), &[tree.path()]);
 
-        assert_eq!(after.program, "bwrap");
+        assert!(starts_bubblewrap(&command(&after), &before.capture));
+        assert_eq!(
+            after.confinement.as_deref().and_then(Path::file_name),
+            Some("out.confinement".as_ref())
+        );
         let words = words(&after);
         let split = words.iter().position(|word| word == "--").unwrap();
         assert_eq!(&words[split + 1..], ["/bin/sh", "-c", "make test"]);
@@ -817,7 +863,7 @@ mod tests {
         );
         // The confinement is what runs in the group, whole.
         let plain = Sandbox::Bwrap(Bwrap::default()).wrap(spec(tree.path()), &[tree.path()]);
-        assert_eq!(words[split + 1], "bwrap");
+        assert!(starts_bubblewrap(&words[split + 1..], &plain.capture));
         let inside = &words[split + 2..];
         for word in self::words(&plain) {
             assert!(inside.contains(&word), "{word} is missing");
@@ -846,7 +892,7 @@ mod tests {
             .wrap(spec(tree.path()), &[tree.path()])
         };
         let none = with(Bounds::default());
-        assert_eq!(none.program, "bwrap");
+        assert!(starts_bubblewrap(&command(&none), &none.capture));
         assert!(position(&words(&none), &["--unsetenv"]).is_none());
 
         let tasks = with(Bounds {
@@ -1016,7 +1062,7 @@ mod tests {
                 "*.crates.io:443"
             ]
         );
-        assert_eq!(words[first + 1], "bwrap");
+        assert!(starts_bubblewrap(&words[first + 1..], &wrapped.capture));
         let confinement = &words[first + 2..];
         let second = confinement.iter().position(|word| word == "--").unwrap();
         // The child has no network of its own, and is shown the socket,
@@ -1066,7 +1112,7 @@ mod tests {
 
         // Without a list there is no helper and no word about a proxy.
         let plain = Sandbox::Bwrap(Bwrap::default()).wrap(spec(tree.path()), &[tree.path()]);
-        assert_eq!(plain.program, "bwrap");
+        assert!(starts_bubblewrap(&command(&plain), &plain.capture));
         assert!(!plain.env.set.iter().any(|(name, _)| name == "HTTPS_PROXY"));
         assert!(!self::words(&plain).contains(&"sandbox-net".to_owned()));
 

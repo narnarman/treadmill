@@ -720,6 +720,7 @@ impl Toolbox {
                 stderr: stderr.clone(),
                 max_bytes: MAX_FILE_LIST_BYTES,
             },
+            confinement: None,
         };
         let outcome = treadmill_proc::run(&spec, &Cancel::new());
         let listed = fs::read(&stdout);
@@ -934,6 +935,7 @@ impl Toolbox {
                 stderr: stderr.clone(),
                 max_bytes: keep,
             },
+            confinement: None,
         };
         let spec = self.sandbox.wrap(spec, &[&self.root]);
         let outcome = treadmill_proc::run(&spec, cancel);
