@@ -310,7 +310,7 @@ mod tests {
         assert!(text.ends_with("- the file is missing\n"));
         let without = prompts.render(Phase::Plan, &values()).unwrap().text;
         assert!(!without.contains("\n\n\n"));
-        assert!(without.ends_with("must be the `kind` of the item.\n"));
+        assert!(without.ends_with("One that says the same again is not taken.\n"));
     }
 
     #[test]

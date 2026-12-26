@@ -16,7 +16,7 @@
 use serde_json::json;
 use treadmill_core::{
     BacklogItem, Candidates, Check, FailureKind, MAX_ITEM_BYTES, MAX_PLAN_BYTES, PLAN_ACCEPT_STEP,
-    PathChange, Phase, PhaseOutcome, Plan, is_item_file,
+    PathChange, Phase, PhaseOutcome, Plan, is_item_file, refuse_duplicate,
 };
 use treadmill_git::Oid;
 
@@ -109,15 +109,28 @@ impl Run<'_, '_> {
         Ok(PhaseOutcome::Passed)
     }
 
-    /// What this iteration may take up, and the identifiers of the items
-    /// the base branch has, whatever their state.
+    /// What this iteration may take up, and the items the base branch has,
+    /// whatever their state.
+    fn candidates(&self, iter: u64, base: &Oid) -> Result<(Candidates, Vec<BacklogItem>), Flow> {
+        let items = self.backlog_at(iter, base)?;
+        // What other open iterations work on is not this one's to plan.
+        let candidates = Candidates::beside(
+            &items,
+            &self.state().work,
+            &self.loaded()?.config.selection,
+            self.state().taken_beside(iter),
+        );
+        Ok((candidates, items))
+    }
+
+    /// The valid items of the backlog, whatever their state.
     ///
     /// The backlog is read as the commit `base` has it. A file of the
     /// working tree stands for the one in that commit as long as the two
     /// do not differ; the others are read from the commit. What the
     /// planner added, changed or removed therefore counts for nothing
     /// here.
-    fn candidates(&self, iter: u64, base: &Oid) -> Result<(Candidates, Vec<String>), Flow> {
+    pub(super) fn backlog_at(&self, iter: u64, base: &Oid) -> Result<Vec<BacklogItem>, Flow> {
         let workspace = self.world.workspace;
         let prefix = format!("{BACKLOG_DIR}/");
         let name_of = |path: &str| {
@@ -162,16 +175,7 @@ impl Run<'_, '_> {
             take(workspace.file_at(base, &format!("{prefix}{name}"))?);
         }
         items.sort_by(|a, b| a.id.cmp(&b.id));
-
-        let on_base = items.iter().map(|item| item.id.clone()).collect();
-        // What other open iterations work on is not this one's to plan.
-        let candidates = Candidates::beside(
-            &items,
-            &self.state().work,
-            &self.loaded()?.config.selection,
-            self.state().taken_beside(iter),
-        );
-        Ok((candidates, on_base))
+        Ok(items)
     }
 
     /// Reads what the planner left in the working tree and checks all of
@@ -271,8 +275,18 @@ impl Run<'_, '_> {
                 }
                 if item.status.is_selectable() {
                     let (candidates, on_base) = self.candidates(iter, &self.base()?)?;
-                    let refused = candidates.refuse(id, on_base.contains(id), item.kind);
-                    problems.extend(refused);
+                    let is_there = on_base.iter().any(|known| known.id == *id);
+                    let refused = candidates.refuse(id, is_there, item.kind);
+                    // An item somebody put on the base branch is theirs to
+                    // repeat. One the planner writes has to be new.
+                    let repeated = (refused.is_none() && !is_there)
+                        .then(|| {
+                            refuse_duplicate(item, &on_base)
+                                .or_else(|| candidates.refuse_title(&item.title))
+                                .or_else(|| candidates.refuse_title(&plan.title))
+                        })
+                        .flatten();
+                    problems.extend(refused.or(repeated));
                 }
             }
             match found.as_slice() {

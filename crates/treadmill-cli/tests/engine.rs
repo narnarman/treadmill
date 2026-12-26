@@ -2924,6 +2924,40 @@ fn a_change_left_to_a_person_is_told_to_the_webhook_and_its_address_is_shown_now
 }
 
 #[test]
+fn a_campaign_that_merges_and_moves_nothing_is_told_once_and_goes_on() {
+    let bench = Bench::new(&Cast {
+        measures: MEASURES,
+        loop_keys: "stall_after = 2",
+        ..Cast::all("good")
+    });
+    let inbox = Inbox::open();
+    let first = bench.run_with(&inbox.env(), &["tick", "--max-iterations", "2"]);
+    assert_eq!(first.code, OK, "{}", first.stderr);
+    assert_eq!(inbox.kinds(), [""; 0]);
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains("1 merged iteration in a row moved no ratcheted metric\n"),
+        "{status}"
+    );
+
+    let second = bench.run_with(&inbox.env(), &["tick", "--max-iterations", "2"]);
+    assert_eq!(second.code, OK, "{}", second.stderr);
+    assert_eq!(bench.outcomes(), ["merged"; 4]);
+    assert_eq!(inbox.kinds(), ["stalled"]);
+    let alert = inbox.posted.lock().unwrap()[0].clone();
+    assert_eq!(alert["iter"], Value::Null);
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains(
+            "3 merged iterations in a row moved no ratcheted metric (loop.stall_after is reached; \
+             the campaign goes on)\n"
+        ),
+        "{status}"
+    );
+    bench.ok(&["ledger", "verify"]);
+}
+
+#[test]
 fn a_halted_campaign_is_told_once_by_the_engine_and_then_by_the_watchdog_until_it_is_over() {
     let bench = Bench::new(&Cast::all("noop"));
     let inbox = Inbox::open();

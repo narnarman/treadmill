@@ -15,6 +15,7 @@ use crate::event::{
     Disposition, Event, FailureKind, HaltReason, IterationOutcome, PhaseOutcome, WAIT_BACKOFF,
     WAIT_REVERT, WAIT_REVIEW,
 };
+use crate::headway::Headway;
 use crate::phase::Phase;
 use crate::plan::WorkKind;
 use crate::time::Timestamp;
@@ -30,7 +31,7 @@ pub const MAX_STEP_KEY_LEN: usize = 128;
 /// same state. **Raise this number with every change to `apply` or to the
 /// state's fields that makes it fold old records differently**, so that
 /// states written before the change are replayed and not trusted.
-pub const STATE_VERSION: u32 = 5;
+pub const STATE_VERSION: u32 = 6;
 
 /// For how many backlog items the state remembers that they failed. Most
 /// items that fail once are never heard of again, because the iteration
@@ -116,6 +117,11 @@ const fn is_one_lane(lanes: &u32) -> bool {
 /// work under `kind`; [`WorkHistory`] is kept from those two.
 pub const PLAN_ACCEPT_STEP: &str = "plan.accept";
 
+/// What the keys of the steps begin with that ask for the merge of a
+/// change. The result of the one that merged it says `merged` under
+/// `result`; [`Headway`] is kept from what else is in there.
+pub const MERGE_STEP_PREFIX: &str = "feedback.merge.";
+
 /// The key of the step that closes the change of an iteration. Its result
 /// has `outrun` set to true when the work had passed its experiment, and
 /// what turned it down is what has reached the base branch since.
@@ -126,7 +132,7 @@ pub const CLOSE_STEP: &str = "feedback.close";
 /// Both parts are counted from the ledger and from nothing else. A failed
 /// iteration closes its change, so nothing it could write into the
 /// repository would ever reach the base branch.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkHistory {
     /// For each backlog item, how many iterations that had it in their
@@ -143,13 +149,17 @@ pub struct WorkHistory {
     /// iterations in a row had it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind_streak: Option<KindStreak>,
+    /// How long it has been since a merged iteration moved a metric the
+    /// campaign ratchets. `None` until one was merged that measured any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headway: Option<Headway>,
 }
 
 impl WorkHistory {
     /// Whether nothing is on record.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.item_failures.is_empty() && self.kind_streak.is_none()
+        self.item_failures.is_empty() && self.kind_streak.is_none() && self.headway.is_none()
     }
 
     /// How often the item failed since it was last merged or released.
@@ -383,6 +393,21 @@ impl IterationState {
         let item = result.get("item")?.as_str()?;
         let kind = WorkKind::parse(result.get("kind")?.as_str()?)?;
         Some((item.to_owned(), kind))
+    }
+
+    /// The result of the step that merged the change, when the engine did.
+    fn merge_result(&self) -> Option<&Value> {
+        self.steps
+            .iter()
+            .filter(|(key, _)| key.starts_with(MERGE_STEP_PREFIX))
+            .find_map(|(_, step)| match step {
+                StepState::Done { result }
+                    if result.get("result").and_then(Value::as_str) == Some("merged") =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            })
     }
 
     /// Whether the way this iteration failed says something about the
@@ -722,6 +747,10 @@ pub enum TransitionError {
     /// `wait.cleared` appeared without a wait.
     #[error("there is no wait to clear")]
     NoWait,
+    /// `campaign.stalled` appeared with another count than the records
+    /// give, or a second time.
+    #[error("the merged iterations on record do not make this stall")]
+    NoStall,
     /// A `budget.charged` record does not make sense.
     #[error("invalid charge: {why}")]
     InvalidCharge {
@@ -1207,6 +1236,7 @@ impl CampaignState {
                 let planned = iteration.planned();
                 let came_second = iteration.came_second();
                 let blames_the_item = !came_second && iteration.failure_blames_the_item();
+                let merge = iteration.merge_result().cloned();
                 self.open.remove(iter);
                 if self.open.is_empty() {
                     self.open_since = None;
@@ -1227,6 +1257,9 @@ impl CampaignState {
                 match outcome {
                     IterationOutcome::Merged => {
                         self.totals.merged += 1;
+                        if let Some(merge) = merge {
+                            Headway::take_in(&mut self.work.headway, &merge);
+                        }
                         self.breaker = Breaker::default();
                         for iteration in self.open.values_mut() {
                             iteration.overtaken_by = Some(*iter);
@@ -1294,6 +1327,12 @@ impl CampaignState {
             Event::ItemReleased { item } => {
                 self.work.item_failures.remove(item);
             }
+            Event::CampaignStalled { merged } => match &mut self.work.headway {
+                Some(headway) if headway.still == *merged && !headway.told => {
+                    headway.told = true;
+                }
+                _ => return Err(TransitionError::NoStall),
+            },
             Event::WaitCleared { iter } => {
                 // A record without a number ends the wait of the campaign,
                 // or the one an engine wrote without saying whose it is.
@@ -1786,6 +1825,60 @@ mod tests {
         assert_eq!(state.work.failures_of("a-stubborn-one"), 2);
         assert_eq!(state.work.failures_of(&format!("task-{last:06}")), 1);
         assert_eq!(state.work.failures_of("task-000003"), 0);
+    }
+
+    /// An iteration that was merged with its ratcheted metric at `value`.
+    fn merged_at(iter: u64, value: f64, outcome: IterationOutcome) -> Vec<Event> {
+        let mut events = worked_on(iter, "item", "feature", outcome, None);
+        let merge = format!("{MERGE_STEP_PREFIX}1");
+        let feedback = events
+            .iter()
+            .position(|event| *event == started(iter, Phase::Feedback))
+            .unwrap();
+        events.splice(
+            feedback + 1..=feedback,
+            [
+                Event::StepIntent {
+                    iter,
+                    key: merge.clone(),
+                    detail: Value::Null,
+                },
+                Event::StepDone {
+                    iter,
+                    key: merge,
+                    result: json!({
+                        "result": "merged",
+                        "standing": {"play.rate": {"value": value, "up": true}},
+                    }),
+                },
+            ],
+        );
+        events
+    }
+
+    #[test]
+    fn merges_that_move_nothing_are_counted_and_told_of_once() {
+        let mut state = created();
+        for iter in 1..=3 {
+            apply_all(&mut state, &merged_at(iter, 0.5, IterationOutcome::Merged));
+        }
+        assert_eq!(state.work.headway.as_ref().unwrap().still, 2);
+        // The record has to say what the records before it say.
+        let stalled = |merged| Event::CampaignStalled { merged };
+        assert_eq!(state.apply(T0, &stalled(3)), Err(TransitionError::NoStall));
+        apply_all(&mut state, &[stalled(2)]);
+        assert!(state.work.headway.as_ref().unwrap().told);
+        assert_eq!(state.apply(T0, &stalled(2)), Err(TransitionError::NoStall));
+        // What was merged and undone is no progress, and no standstill.
+        apply_all(&mut state, &merged_at(4, 0.9, IterationOutcome::Reverted));
+        assert_eq!(state.work.headway.as_ref().unwrap().still, 2);
+        apply_all(&mut state, &merged_at(5, 0.6, IterationOutcome::Merged));
+        let headway = state.work.headway.as_ref().unwrap();
+        assert_eq!((headway.still, headway.told), (0, false));
+        assert_eq!(
+            created().apply(T0, &stalled(0)),
+            Err(TransitionError::NoStall)
+        );
     }
 
     #[test]

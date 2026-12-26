@@ -460,6 +460,7 @@ impl<'f, 'a> Run<'f, 'a> {
         if self.ready()? == Readied::Halted {
             return Ok(None);
         }
+        self.note_a_stall()?;
         // What is an iteration's alone goes by the configuration it
         // started with.
         let open: Vec<u64> = self.state().open.keys().copied().collect();
@@ -931,6 +932,23 @@ impl<'f, 'a> Run<'f, 'a> {
             return Ok(());
         }
         self.record(&Event::LanesSet { lanes })
+    }
+
+    /// Puts on record, once, that the campaign merges changes and none of
+    /// them moves a metric it ratchets. It goes on: what a program can say
+    /// is that the numbers stand still, and whether that is a loop that
+    /// runs in place or a mission that is fulfilled is for a person to
+    /// say, who hears of it through this record.
+    fn note_a_stall(&mut self) -> Result<(), EngineError> {
+        let Some(loaded) = &self.loaded else {
+            return Ok(());
+        };
+        let work = &self.state().work;
+        let told = work.headway.as_ref().is_some_and(|headway| headway.told);
+        match loaded.config.selection.stalled(work) {
+            Some(merged) if !told => self.record(&Event::CampaignStalled { merged }),
+            _ => Ok(()),
+        }
     }
 
     /// Brings the copy of the journal at the remote up to the end of the

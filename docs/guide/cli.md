@@ -321,6 +321,7 @@ next        look whether a person has decided the change that is waiting
 - `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
 - 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못했거나 병합 뒤의 base를 검증하지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
 - `failing` 줄은 이터레이션이 실패한 작업 항목이 있을 때 항목마다 나온다. 횟수가 `loop.item_max_attempts`(기본 2)에 닿은 항목은 제쳐 둔 것이다([backlog release](#backlog-release)). `--json`에서는 `state.work.item_failures`다.
+- `headway` 줄은 래칫 지표가 있는 캠페인에서, 마지막으로 어느 지표가 나아진 뒤로 병합이 몇 번 이어졌는지다. 0이면 나오지 않는다. `loop.stall_after`(기본 10)에 닿으면 그렇다고 말한다([병합은 되는데 나아지지 않을 때](#병합은-되는데-나아지지-않을-때)). `--json`에서는 `state.work.headway`다.
 - 지금까지 쓴 시간, 토큰, 비용, 에이전트 호출 수는 `--json`의 `state.budget.total`에 있다. 호출 하나하나의 값은 원장의 `budget.charged` 기록에 있다.
 
 경고는 표준 오류로, `--json`에서는 `warnings` 배열로 나온다.
@@ -478,6 +479,7 @@ released 0012 (2 failed iterations forgotten); it can be planned again
 - 쌓인 실패가 없는 항목에는 아무것도 기록하지 않는다.
 - 세는 것은 항목에 대해 말해 주는 실패다. 실행기를 띄우지 못했거나 엔진이 거듭 죽어서 끝난 이터레이션, 사람에게 넘긴 이터레이션은 세지 않는다. 병합된 뒤에 되돌려진 이터레이션은 센다.
 - 문서, 리팩터링, 잡일(`loop.streak_kinds`)이 세 번(`loop.kind_max_streak`) 이어서 병합되면, 다른 종류의 열린 항목이 있는 동안 그 종류는 차례를 넘긴다. 이것은 풀 것이 없다. 다른 종류가 한 번 병합되면 돌아온다.
+- 계획 에이전트가 새로 쓴 항목의 제목이 백로그에 있는 항목과 같으면 받지 않는다. 끝났거나 버린 항목과도 견준다. 덤으로 넣은 것이면 `dropped`로 들어간다. 사람이 올린 항목에는 이 규칙이 없다. 에이전트가 되풀이해야 하는 일이면 사람이 항목을 올린다.
 - 엔진이 일하는 동안에는 종료 코드 5로 거절한다. 틱 사이에 내린다.
 
 ### ledger verify
@@ -872,6 +874,20 @@ metrics     playthrough.completion_rate: mean of 3 trials, higher is better, may
 5. 리뷰를 받아 고친 커밋이나 base를 따라잡은 커밋도 병합 전에 같은 방법으로 다시 본다. 판정받지 않은 내용은 병합되지 않는다.
 
 계획과 빌드 에이전트는 프롬프트에서 이 규칙을 미리 읽는다. 어느 지표가 어느 방향으로 얼마나 움직이면 닫히는지다.
+
+### 병합은 되는데 나아지지 않을 때
+
+래칫은 나빠지는 것을 막을 뿐이고, 아무것도 나아지지 않는 변경은 통과한다. 그런 병합이 이어지면 캠페인은 바쁘기만 하다. 엔진은 래칫 지표가 하나라도 **지금까지의 최고값보다 `tolerance` 넘게** 나아진 병합을 진전으로 치고, 진전 없는 병합이 몇 번 이어졌는지 센다.
+
+`loop.stall_after`(기본 10)에 닿으면 이렇게 된다.
+
+- 원장에 `campaign.stalled`가 남고 [웹훅](#웹훅으로-알림-받기)으로 `stalled`가 한 번 온다.
+- `status`의 `headway` 줄이 그 수를 보여 준다.
+- 기획 에이전트가 프롬프트에서 그 사실과, 하던 것과 다른 일을 고르라는 말을 읽는다.
+
+캠페인은 멈추지 않는다. 지표가 더 오를 데가 없는 것일 수도 있기 때문이다. 알림을 받으면 `history`로 무엇을 해 왔는지 보고, 할 일이 끝났으면 `pause`로 세우고, 아니면 백로그에 방향을 적은 항목을 올리거나 아직 재지 않던 것을 재는 지표를 더한다. 새 래칫 지표를 더하는 것도 진전으로 쳐서 다시 센다. 0이면 끈다. 래칫 지표가 없는 캠페인에서는 세지 않는다.
+
+### 수치가 남는 곳
 
 수치와 출력은 상태 디렉터리에 남는다. `metrics/<커밋>.json`이 그 커밋에서 잰 지표이고, `runs/i000007/experiment/metrics-<커밋 앞 12자>/`에 시행별 출력과 `experiments.json`이 있다.
 
@@ -1382,6 +1398,7 @@ TREADMILL_WEBHOOK_URL=https://hooks.example.com/services/…
 | `kind` | 언제 | 누가 보내나 |
 |---|---|---|
 | `halted` | 엔진이 캠페인을 세웠다 | 틱 |
+| `stalled` | 병합이 이어지는데 래칫 지표가 나아지지 않는다. 캠페인은 계속 돈다 | 틱 |
 | `escalated` | 변경을 사람에게 넘겼다 | 틱 |
 | `reverted` | 병합이 base를 깨서 되돌렸다 | 틱 |
 | `broken` | base가 깨진 채 남았다 | 틱 |

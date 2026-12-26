@@ -27,15 +27,21 @@
 
 use serde_json::{Value, json};
 use treadmill_core::{
-    Attempt, FailureKind, Fingerprint, GateConfig, Phase, PhaseOutcome, Stage, Tracker,
+    Attempt, FailureKind, Fingerprint, GateConfig, Hollow, PLAN_ACCEPT_STEP, PathChange, Phase,
+    PhaseOutcome, Stage, Tracker, WorkKind, same_but_for_blanks,
 };
 use treadmill_forge::{ChangeSpec, Forge as _};
 use treadmill_git::Oid;
 
 use super::{Accepted, findings_text, refused_text};
-use crate::names;
+use crate::names::{self, is_bookkeeping};
+use crate::ports::Changed;
 use crate::report::{failure_excerpt, gate_lines, section};
 use crate::run::{Flow, Run, clip};
+
+/// Of how many files at most the engine asks whether a change to them does
+/// anything.
+const MAX_HOLLOW_FILES: usize = 200;
 
 /// The text of a commit message for the work of an iteration.
 fn commit_message(iter: u64, campaign: &str, accepted: &Accepted) -> String {
@@ -343,6 +349,68 @@ impl Run<'_, '_> {
         story.trim_end().to_owned()
     }
 
+    /// The kind of work the accepted plan calls for.
+    fn planned_kind(&self) -> Option<WorkKind> {
+        WorkKind::parse(self.done(PLAN_ACCEPT_STEP)?["kind"].as_str()?)
+    }
+
+    /// What the change from `base` to `tree` comes down to, when that is
+    /// nothing. A change of very many files is taken for one that does
+    /// something: to be sure of the opposite, all of them would have to be
+    /// read.
+    fn hollow(&self, iter: u64, base: &Oid, tree: &Oid) -> Result<Option<Hollow>, Flow> {
+        let workspace = self.world.workspace;
+        let changed: Vec<Changed> = workspace
+            .diff(base, tree)?
+            .into_iter()
+            .filter(|changed| changed.nested_repository || !is_bookkeeping(&changed.path, iter))
+            .collect();
+        if changed.is_empty() {
+            return Ok(Some(Hollow::Nothing));
+        }
+        let count = |change: PathChange| {
+            changed
+                .iter()
+                .filter(|changed| changed.change == change)
+                .count()
+        };
+        if changed.len() > MAX_HOLLOW_FILES
+            || count(PathChange::Added) != count(PathChange::Deleted)
+            || changed
+                .iter()
+                .any(|changed| changed.nested_repository || changed.symlink || changed.was_symlink)
+        {
+            return Ok(None);
+        }
+        let mut gone = Vec::new();
+        let mut new = Vec::new();
+        for changed in &changed {
+            let at = |commit: &Oid| workspace.file_at(commit, &changed.path);
+            match changed.change {
+                PathChange::Deleted => gone.push(at(base)?),
+                PathChange::Added => new.push(at(tree)?),
+                PathChange::Modified => {
+                    let (Some(_), Some(before), Some(after)) =
+                        (changed.lines, at(base)?, at(tree)?)
+                    else {
+                        return Ok(None);
+                    };
+                    // The same content and a change all the same: whether
+                    // the file can be run is another one.
+                    if before == after || !same_but_for_blanks(&before, &after) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Ok(Some(Hollow::Blank));
+        }
+        gone.sort_unstable();
+        new.sort_unstable();
+        Ok((gone == new).then_some(Hollow::Moved))
+    }
+
     /// Judges what one call of the builder left. The action of a check
     /// step.
     fn check_build(
@@ -388,6 +456,23 @@ impl Run<'_, '_> {
                          directory they are in to `.gitignore`. If not, remove them."
                     ),
                     4000,
+                ),
+            }));
+        }
+        let kind = self.planned_kind();
+        if let Some(hollow) = self.hollow(iter, base, tree)?
+            && !kind.is_none_or(|kind| hollow.fits(kind))
+        {
+            return Ok(json!({
+                "tree": tree.as_str(),
+                "verdict": "fail",
+                "failure": Fingerprint::of(&["hollow", hollow.describe()]).to_string(),
+                "gates": "not run",
+                "summary": format!(
+                    "The gates were not run, because the change {}. The plan calls for work of \
+                     the kind {:?}, and this is not it. Carry out the plan.",
+                    hollow.describe(),
+                    kind.map_or("", WorkKind::as_str)
                 ),
             }));
         }

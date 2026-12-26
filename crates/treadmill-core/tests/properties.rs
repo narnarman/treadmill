@@ -651,6 +651,7 @@ fn any_event() -> impl Strategy<Value = Event> {
             }),
         prop::option::of(0_u64..4).prop_map(|iter| Event::WaitCleared { iter }),
         (0_u32..3).prop_map(|lanes| Event::LanesSet { lanes }),
+        (0_u32..3).prop_map(|merged| Event::CampaignStalled { merged }),
         (
             prop::option::of(0_u64..4),
             prop::option::of(any_phase()),
