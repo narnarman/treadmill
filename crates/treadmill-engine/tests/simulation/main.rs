@@ -3830,8 +3830,12 @@ fn stumbling_through(config: &str) {
 /// tidies the repository now and then, and checks that nothing grows with
 /// the number of iterations.
 fn long_run(iterations: u64) {
+    long_run_of(Run::build(&plain_config(), drawn(4242), false), iterations);
+}
+
+/// A long run of `run`, which is returned as it is at the end.
+fn long_run_of(mut run: Run, iterations: u64) -> Run {
     const WINDOW: u64 = 40;
-    let mut run = Run::build(&plain_config(), drawn(4242), false);
     let mut most_objects = 0;
     let mut most_files = 0;
     let mut done = 0;
@@ -3886,6 +3890,7 @@ fn long_run(iterations: u64) {
         "the state is {} bytes",
         state.len()
     );
+    run
 }
 
 #[test]
