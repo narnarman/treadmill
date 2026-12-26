@@ -1,5 +1,7 @@
 # Treadmill
 
+**한국어** | [English](README.en.md)
+
 과제 한 문장을 받아 기획, 개발, 실험, 피드백을 끝없이 반복하는 범용 LLM 오케스트레이션 엔진입니다.
 
 일은 LLM 에이전트가 하고, 엔진은 그 바깥에서 기록하고, 한도를 걸고, 판정하고, 병합합니다. 모든 변경은 브랜치, 커밋, PR, 병합으로 들어갑니다. 엔진은 언제 죽어도 원장을 읽고 하던 곳에서 이어받습니다. 로컬 LLM과 클라우드 에이전트를 같은 방식으로 붙입니다.
@@ -34,7 +36,7 @@
 
 - **실제 GitHub 레포에서 돌려 본 기록.** `github` 포지는 GitHub의 문서를 따라 만들었고 문서를 흉내 낸 대역 서버로 시험했습니다. 실제 레포에서의 첫 실행은 [CLI 안내](docs/guide/cli.md#github에서-돌리기)의 절차대로, 버려도 되는 레포에서 `review` 모드로 하세요.
 - 24시간 운전을 돌린 기록. 운전 스크립트(`scripts/soak.sh`)와 판정 기준은 있고, 개발 중에는 12분씩 돌려 메모리와 열린 파일이 늘지 않는 것만 봤습니다. 엔진은 `tick`을 타이머로 부르거나 `run`으로 상주시키고, 사람이 봐야 할 일은 웹훅과 `watchdog`의 종료 코드로 알립니다. systemd 유닛과 타이머는 `packaging/systemd/`에 있습니다([타이머로 굴리기](docs/guide/cli.md#타이머로-굴리기)).
-- 실제 로컬 모델로 돌린 기록. 모델 서버(Ollama, llama.cpp, vLLM 등 OpenAI 호환 API)를 직접 부르는 내장 에이전트는 있고(`kind = "openai-compat"`), 개발 중에는 모델을 흉내 낸 서버로만 시험했습니다. 서버별 프리셋(`ollama`, `llama-cpp`, `vllm`)이 있고, 대화가 컨텍스트를 채워 가면 오래된 도구 출력부터 뺍니다. 붙이는 방법은 [CLI 안내](docs/guide/cli.md#로컬-모델로-돌리기)에 있습니다.
+- 실제 로컬 모델로 오래 돌린 기록. 실제 모델로 열 바퀴를 돌려 [찾은 문제를 고쳤고](docs/plan/11-milestones.md), 그보다 긴 운전은 아직입니다. 모델 서버(Ollama, llama.cpp, vLLM 등 OpenAI 호환 API)를 직접 부르는 내장 에이전트(`kind = "openai-compat"`)를 붙이는 방법은 [CLI 안내](docs/guide/cli.md#로컬-모델로-돌리기)에 있습니다.
 - 기본으로 켜진 샌드박스. 에이전트, 게이트, 실험을 bubblewrap으로 가둘 수 있지만(`[sandbox] kind = "bwrap"`, [CLI 안내](docs/guide/cli.md#게이트와-실험-가두기)) 켜야 켜집니다. **켜지 않으면 에이전트와 게이트는 운영자의 권한으로 돕니다.** 가둔 에이전트 프로그램도 기본으로는 네트워크에 닿고, 닿는 호스트를 목록으로 좁힐 수 있습니다(`network = "allowlist"`). 메모리, CPU, 태스크 수의 상한은 적어야 걸리고(`sandbox.memory_max` 등) 사용자의 systemd가 필요합니다. 푸시 전에는 시크릿과 함께 파일의 종류(프로그램, 큰 바이너리, 레포 밖을 가리키는 링크)를 보고, 포지에 올리는 글에서 자격 증명 모양의 줄을 지웁니다. 믿는 레포에서, 잃어도 되는 계정으로 돌리세요.
 - 실제 에이전트 CLI로 한 시연. 개발 중에는 가짜 에이전트로만 돌렸습니다. 프리셋은 공식 문서로 확인한 것이고, 첫 실제 실행의 절차는 [CLI 안내](docs/guide/cli.md#실제-에이전트로-돌리기)에 있습니다.
 
@@ -49,7 +51,7 @@ cargo build --release
 ./target/release/treadmill --help
 ```
 
-**루프가 도는 모습 보기.** 모델도 네트워크도 쓰지 않는 가짜 에이전트로 몇 초 안에 세 바퀴를 돌려 볼 수 있습니다. [tests/agents/README.md](tests/agents/README.md)의 "손으로 돌려 보기"를 그대로 따라 하면 됩니다. 끝나면 대상 레포의 `main`에 이터레이션마다 커밋이 하나씩 쌓여 있습니다.
+**루프가 도는 모습 보기.** `packaging/smoke.sh target/release/treadmill`이 가짜 에이전트로 한 바퀴를 돌려 보여 줍니다. 모델도 네트워크도 쓰지 않습니다. 손으로 하나씩 해 보려면 [tests/agents/README.md](tests/agents/README.md)의 "손으로 돌려 보기"를 그대로 따라 하면 됩니다. 끝나면 대상 레포의 `main`에 이터레이션마다 커밋이 하나씩 쌓여 있습니다.
 
 **자기 레포에 붙이기.** 레포의 base 브랜치에 `treadmill.toml`과 `.treadmill/MISSION.md`를 넣은 뒤:
 
@@ -73,6 +75,9 @@ treadmill status --campaign demo
 ## 문서
 
 - [CLI 안내](docs/guide/cli.md): 지금 쓸 수 있는 명령, 사람에게 넘어온 변경을 정하는 법, GitHub에서 돌리기, 종료 코드, 원장에 문제가 생겼을 때
+- [운영 안내](docs/ops/README.md): 서버에 올리기, 백업, 업그레이드, 문제가 생겼을 때
+- [보안 안내](docs/security/README.md): 권하는 구성, 엔진이 지키는 것과 막지 못하는 것. 취약점은 [SECURITY.md](SECURITY.md)로
+- [기여하기](CONTRIBUTING.md), [변경 기록](CHANGELOG.md)
 - [가짜 에이전트](tests/agents/README.md): 토큰을 쓰지 않고 루프를 돌려 보는 스크립트 모음
 - [계획서](docs/plan/README.md): 아키텍처, 원장과 이어받기, 루프 제어, 하트비트, 머지 정책, 보안, 테스트, 패키징, 마일스톤
 - [첨삭](docs/review/2026-12-10-idea-and-deepseek-review.md): 원 아이디어와 선행 사례 검토

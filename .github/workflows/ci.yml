@@ -13,7 +13,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # The workflow is named because a release runs all of this too: with one
+  # group for both, the run of the one would push the other's out of the queue.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -171,6 +173,8 @@ jobs:
       - run: cargo "+$LINT_TOOLCHAIN" doc --workspace --no-deps --document-private-items --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      # What the documents tell people to type still works.
+      - run: scripts/check-docs.sh
 
   deny:
     name: dependencies
