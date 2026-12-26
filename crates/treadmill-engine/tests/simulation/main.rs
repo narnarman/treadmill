@@ -4025,12 +4025,24 @@ fn long_run_of(mut run: Run, iterations: u64) -> Run {
                 .strip_prefix("src/task-")
                 .or_else(|| path.strip_prefix("src/elsewhere-"))
                 .or_else(|| path.strip_prefix(".treadmill/backlog/task-"))
+                .or_else(|| path.strip_prefix(".treadmill/backlog/again-"))
                 .and_then(|rest| rest.split('.').next())
                 .and_then(|number| number.parse::<u64>().ok())
                 .is_some_and(|iter| iter <= oldest);
             !old_document && !old_work
         });
         run.sim.forget_before(oldest);
+        // Whatever an act leaves for each iteration has to be on the list
+        // above. What is not makes a short run no worse and a long one
+        // fail in its last minute.
+        for path in run.sim.base_files().keys() {
+            let of_an_old_one = path
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|digits| digits.len() == 6)
+                .filter_map(|digits| digits.parse::<u64>().ok())
+                .any(|iter| iter <= oldest);
+            assert!(!of_an_old_one, "{path} is left after {done} iterations");
+        }
         most_objects = most_objects.max(run.sim.objects());
         most_notes = most_notes.max(run.sim.notes());
         most_files = most_files.max(run.sim.base_files().len());
@@ -4051,9 +4063,9 @@ fn long_run_of(mut run: Run, iterations: u64) -> Run {
     assert!(totals.merged * 2 > iterations, "{totals:?}");
     // What the world and the ledger hold does not depend on how long the
     // campaign has been running.
-    assert!(most_objects < 4_000, "{most_objects} objects");
-    assert!(most_notes < 4_000, "{most_notes} notes");
-    assert!(most_files < 1_000, "{most_files} files on the base branch");
+    assert!(most_objects < 1_000, "{most_objects} objects");
+    assert!(most_notes < 2_000, "{most_notes} notes");
+    assert!(most_files < 500, "{most_files} files on the base branch");
     let state = serde_json::to_string(run.ledger.state()).unwrap();
     assert!(
         state.len() < 64 * 1024,
