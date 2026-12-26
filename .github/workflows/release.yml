@@ -1,0 +1,128 @@
+name: release
+
+# A tag vX.Y.Z makes a draft release with everything in it. Nobody sees a
+# draft until the owner has read it and presses "Publish release".
+#
+# Started by hand (Actions, release, Run workflow) it is a rehearsal: all is
+# built and tried, the files hang at the run, and no release is made.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Keep in step with LINT_TOOLCHAIN in ci.yml. The binaries are made with it.
+  RELEASE_TOOLCHAIN: "1.100.1"
+
+# Third-party actions are pinned to a commit. The comment names the release.
+jobs:
+  notes:
+    name: version and changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: github.ref_type == 'tag'
+        run: packaging/release-notes.sh "$GITHUB_REF_NAME"
+
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  # The simulation of 100,000 iterations, which is too long for every commit.
+  long:
+    name: long simulation
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal --no-self-update
+      - run: cargo "+$RELEASE_TOOLCHAIN" test --release --locked --package treadmill-engine --test simulation -- --ignored
+
+  # Runs the build scripts of all dependencies, so it is given no right to
+  # write anything, and no cache that another run has filled.
+  build:
+    name: build
+    needs: notes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal --no-self-update \
+            --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+          echo "RUSTUP_TOOLCHAIN=$RELEASE_TOOLCHAIN" >> "$GITHUB_ENV"
+          command -v rpmbuild || { sudo apt-get update && sudo apt-get install --yes --no-install-recommends rpm; }
+      - run: packaging/build.sh --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+      - run: packaging/packages.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  draft:
+    name: draft release
+    if: github.ref_type == 'tag'
+    needs: [notes, ci, long, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the draft
+      id-token: write # says to the signing service which workflow this is
+      attestations: write # keeps the signed statements
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: cd dist && sha256sum --check --strict SHA256SUMS
+      - id: sboms
+        run: |
+          for machine in x86_64 aarch64; do
+            echo "$machine=$(ls dist/*-"$machine"-unknown-linux-musl.cdx.json)" >> "$GITHUB_OUTPUT"
+          done
+      - name: Sign where and from what the files were built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Sign the list of contents (x86_64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*-x86_64-unknown-linux-musl.tar.gz
+            dist/*.x86_64.rpm
+            dist/*_amd64.deb
+          sbom-path: ${{ steps.sboms.outputs.x86_64 }}
+      - name: Sign the list of contents (aarch64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*-aarch64-unknown-linux-musl.tar.gz
+            dist/*.aarch64.rpm
+            dist/*_arm64.deb
+          sbom-path: ${{ steps.sboms.outputs.aarch64 }}
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          packaging/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag $prerelease \
+            --title "Treadmill $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

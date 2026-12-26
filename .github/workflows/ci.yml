@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   merge_group:
+  # A release runs all of this too (release.yml).
+  workflow_call:
 
 # Nothing here needs to write to the repository.
 permissions:
@@ -241,6 +243,11 @@ jobs:
         env:
           IMAGES: ${{ matrix.images }}
           MACHINE: ${{ matrix.machine }}
+      - name: The container image runs a campaign as its own user
+        run: |
+          docker build --quiet --file packaging/Containerfile --tag treadmill dist
+          docker run --rm treadmill --version
+          docker run --rm --volume "$PWD:/treadmill:ro" --entrypoint /treadmill/packaging/smoke.sh treadmill
 
   # One name to require in branch protection, whatever jobs exist above.
   ok:

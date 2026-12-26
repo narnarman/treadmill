@@ -57,7 +57,27 @@ sudo apt install ./dist/treadmill_<버전>-1_amd64.deb       # Debian, Ubuntu
 - 설치하면 사용자 `treadmill`, `/var/lib/treadmill`, `/etc/treadmill`이 생긴다. 서비스는 켜지 않는다([서버에서](#서버에서-시스템-서비스)의 캠페인 만들기부터 하면 된다).
 - 업그레이드는 돌고 있는 엔진을 다시 띄우지 않는다. 에이전트가 하던 일을 버리지 않으려는 것이다. 타이머로 돌리면 다음 틱부터 새 버전이고, 상주시켰으면 편한 때에 `systemctl restart treadmill-run@<이름>`을 한다.
 - 제거하면 유닛을 멈추고 끈다. `/var/lib/treadmill`의 캠페인은 남는다.
-- 패키지에는 아직 서명이 없다.
+- 패키지 자체의 서명(GPG)은 아직 없다. 받은 파일은 아래 방법으로 확인한다.
+
+### 받은 파일 확인하기
+
+릴리즈의 파일은 GitHub Actions가 만들고, 어느 저장소의 어느 커밋에서 어느 워크플로가 만들었는지를 서명해 남긴다. 파일이 온전한지는 `SHA256SUMS`로, 어디에서 왔는지는 [GitHub CLI](https://cli.github.com/)로 확인한다.
+
+```
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify treadmill-<버전>-1.x86_64.rpm --repo narnarman/treadmill
+```
+
+`*.cdx.json`은 바이너리에 들어간 크레이트의 목록(SBOM, CycloneDX 1.6)이다.
+
+### 컨테이너로
+
+`packaging/Containerfile`은 엔진과 git, curl, bubblewrap만 든 이미지를 만든다. 에이전트의 CLI와 게이트가 쓰는 도구는 들어 있지 않으니, 이것을 `FROM`으로 삼아 자기 이미지를 만든다. 캠페인은 `/var/lib/treadmill` 볼륨에 남는다. 컨테이너 안에서는 대개 사용자 네임스페이스를 만들 수 없어 `[sandbox] kind = "bwrap"`이 돌지 않는다. `treadmill doctor`가 알려 준다. 게시한 이미지는 없다.
+
+```
+packaging/build.sh && packaging/packages.sh
+docker build --file packaging/Containerfile --tag treadmill dist
+```
 
 ### 손으로 설치하기
 

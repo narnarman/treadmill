@@ -107,7 +107,7 @@ for archive in "${archives[@]}"; do
     find "$root" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +
     deb_file="treadmill_$version-1_$deb_arch.deb"
     dpkg-deb --root-owner-group -Zxz --build "$root" "$dir/$deb_file" > /dev/null
-    made+=("$rpm_file" "$deb_file")
+    made+=("$name.cdx.json" "$rpm_file" "$deb_file")
 done
 
 (cd "$dir" && sha256sum -- "${archives[@]##*/}" "${made[@]}" > SHA256SUMS && cat SHA256SUMS)

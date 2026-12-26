@@ -3,48 +3,23 @@
 
     packaging/third-party.py TARGET > THIRD-PARTY.txt
 
-The crates are those cargo links for TARGET, build scripts and macros left
-out. Their licenses ask that the text goes along with the binary. A crate
-without a license file is an error: somebody has to look at it.
+Their licenses ask that the text goes along with the binary. A crate without
+a license file is an error: somebody has to look at it.
 """
 
-import json
 import pathlib
-import subprocess
 import sys
+
+from linked import linked
 
 
 def main() -> int:
-    target = sys.argv[1]
-    metadata = json.loads(
-        subprocess.check_output(
-            ["cargo", "metadata", "--format-version=1", "--locked", "--filter-platform", target]
-        )
-    )
-    packages = {package["id"]: package for package in metadata["packages"]}
-    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-
-    # What is reached from the command by normal dependencies, and not
-    # through a macro, which runs in the compiler.
-    def is_macro(package: dict) -> bool:
-        return any("proc-macro" in made["kind"] for made in package["targets"])
-
-    waiting = [p["id"] for p in packages.values() if p["name"] == "treadmill-cli"]
-    linked = set()
-    while waiting:
-        current = waiting.pop()
-        if current in linked or is_macro(packages[current]):
-            continue
-        linked.add(current)
-        for dependency in nodes[current]["deps"]:
-            if any(kind["kind"] is None for kind in dependency["dep_kinds"]):
-                waiting.append(dependency["pkg"])
-
+    _, packages, _ = linked(sys.argv[1])
     missing = []
     print("Treadmill contains the following software of others.")
     print("The notices of the Rust standard library are in THIRD-PARTY-rust-library.html.")
     for package in sorted(
-        (packages[i] for i in linked if packages[i]["source"]),
+        (package for package in packages.values() if package["source"]),
         key=lambda package: (package["name"], package["version"]),
     ):
         home = pathlib.Path(package["manifest_path"]).parent
