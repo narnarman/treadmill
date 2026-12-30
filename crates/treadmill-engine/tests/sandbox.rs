@@ -75,9 +75,16 @@ impl Machine {
         fs::create_dir_all(&machine.home).unwrap();
         fs::create_dir_all(&machine.tree).unwrap();
         fs::write(machine.home.join("key"), "the key\n").unwrap();
+        fs::create_dir(machine.neighbour()).unwrap();
+        fs::write(machine.neighbour().join("key"), "another key\n").unwrap();
         fs::write(machine.state.join("journal"), "the journal\n").unwrap();
         fs::write(machine.tree.join("source"), "the source\n").unwrap();
         machine
+    }
+
+    /// The home of somebody else, which nobody tells the engine about.
+    fn neighbour(&self) -> PathBuf {
+        self.home.with_file_name("neighbour")
     }
 
     fn sandbox(&self, network: SandboxNetwork) -> Sandbox {
@@ -128,6 +135,14 @@ fn a_confined_gate_judges_the_tree_and_sees_neither_the_home_nor_the_state() {
             "state",
             &format!("ls -A {state}; test ! -e {state}/journal && test ! -e {state}/runs"),
         ),
+        gate(
+            "others",
+            &format!(
+                "ls -A /home /mnt /srv; test -x /usr/bin/env && test -r /etc/passwd && \
+                 test ! -e {}",
+                machine.neighbour().display()
+            ),
+        ),
         gate("network", "sed -n '3,$s/:.*//p' /proc/net/dev | tr -d ' '"),
         gate(
             "leaves",
@@ -149,6 +164,7 @@ fn a_confined_gate_judges_the_tree_and_sees_neither_the_home_nor_the_state() {
             ("reads", GateStatus::Passed),
             ("home", GateStatus::Passed),
             ("state", GateStatus::Passed),
+            ("others", GateStatus::Passed),
             ("network", GateStatus::Passed),
             ("leaves", GateStatus::Passed),
         ],

@@ -36,14 +36,14 @@
 | `gate[].retries` | 정수 | `0` | 0에서 5. 재시도로 통과하면 "불안정"으로 기록 |
 | `gate[].parallel` | 참거짓 | `false` | 이웃한 `parallel` 게이트끼리 동시에 실행 |
 | `gate[].max_output` | 크기 | `"256MiB"` | 출력이 이만큼 쌓이면 끝낸다 |
-| `sandbox.kind` | `none`, `bwrap` | `"none"` | `bwrap`이면 게이트와 실험을 bubblewrap 안에서 돌린다: 읽기 전용 파일 시스템, 빈 홈 디렉터리, 보이지 않는 상태 디렉터리, 따로 쓰는 프로세스 번호. 쓸 수 있는 곳은 작업 트리와 실험의 결과 디렉터리뿐이다. 에이전트도 가둔다: 에이전트 프로그램과, 내장 에이전트가 모델의 요청으로 돌리는 프로그램. `podman`은 아직 받지 않는다 |
+| `sandbox.kind` | `none`, `bwrap` | `"none"` | `bwrap`이면 게이트와 실험을 bubblewrap 안에서 돌린다: 읽기 전용 파일 시스템, 빈 홈 디렉터리, 보이지 않는 상태 디렉터리, 비워진 다른 사용자의 홈과 붙인 디스크, 따로 쓰는 프로세스 번호. 쓸 수 있는 곳은 작업 트리와 실험의 결과 디렉터리뿐이다. 에이전트도 가둔다: 에이전트 프로그램과, 내장 에이전트가 모델의 요청으로 돌리는 프로그램. `podman`은 아직 받지 않는다 |
 | `sandbox.network` | `deny`, `allowlist`, `host` | `"deny"` | `kind = "bwrap"`일 때만 적을 수 있다. `deny`는 자기만의 루프백뿐, `allowlist`는 `sandbox.allow`의 호스트만(엔진의 프록시를 거쳐), `host`는 제한 없음. 게이트, 실험, 내장 에이전트가 돌리는 프로그램이 따른다 |
 | `sandbox.allow` | 호스트 목록 | 없음 | `network = "allowlist"`일 때만, 그리고 그때는 반드시. `"crates.io"`(그 이름만), `"*.crates.io"`(그 아래의 모든 이름, 그 이름 자체는 아님), 뒤에 `:포트`. 포트를 적지 않으면 443과 80이다. 이름 자리에 주소도 된다(`"127.0.0.1:11434"`, `"[::1]:8080"`) |
 | `executor.<이름>.allow` | 호스트 목록 | 없음 | 이 실행기의 `network = "allowlist"`일 때만, 그리고 그때는 반드시. 모양은 `sandbox.allow`와 같다. `sandbox.allow`가 더해지지 않는다 |
 | `executor.<이름>.network` | `deny`, `allowlist`, `host` | 종류에 따라 | `sandbox.kind = "bwrap"`일 때만. 이 실행기의 프로그램이 닿는 네트워크. 적지 않으면 에이전트 프로그램(`command`)은 `host`(자기 서비스를 불러야 한다), 내장 에이전트(`openai-compat`)가 돌리는 프로그램은 `sandbox.network` |
 | `executor.<이름>.read_only` | 경로 목록 | `[]` | `sandbox.kind = "bwrap"`일 때만. `sandbox.read_only`에 더해 이 실행기의 프로그램만 읽는 경로 |
 | `executor.<이름>.writable` | 경로 목록 | `[]` | `sandbox.kind = "bwrap"`일 때만. 이 실행기의 프로그램이 쓰는 경로. 에이전트 프로그램이 로그인 정보와 설정을 두는 디렉터리를 여기에 적는다 |
-| `sandbox.read_only` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 홈 디렉터리 안에 있어도 읽게 해 줄 경로(예: `~/.cargo`, `~/.rustup`). `/`나 `~/`로 시작한다. 없는 경로는 빠진다 |
+| `sandbox.read_only` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 가려지는 곳에 있어도 읽게 해 줄 경로(예: `~/.cargo`, `~/.rustup`, `/data/tools`). 가려지는 곳은 홈과 시스템의 것이 아닌 디렉터리다([08](08-security.md) 4.2절). `/`나 `~/`로 시작한다. 없는 경로는 빠진다 |
 | `sandbox.writable` | 경로 목록 | `[]` | `kind = "bwrap"`일 때만. 작업 트리 말고도 쓰게 해 줄 경로(예: 빌드 캐시) |
 | `sandbox.memory_max` | 크기 | 없음 | `kind = "bwrap"`일 때만. 가둔 명령 하나와 그것이 띄운 것 전부가 쓰는 메모리의 상한(예: `"4G"`). 넘으면 커널이 프로세스를 끝낸다. 스왑으로 밀지 않는다 |
 | `sandbox.cpu_max` | 백분율 | 없음 | `kind = "bwrap"`일 때만. 프로세서 하나의 백분율로 적는 CPU 시간의 상한. `"200%"`가 둘이다. 1%부터 100000%까지 |

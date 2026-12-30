@@ -2,8 +2,10 @@
 //!
 //! The table says how; this module adds what only the engine knows: which
 //! directories no command it runs is to see. Those are the home directory
-//! of the engine's user, where keys and tokens lie, and the engine's own
-//! state, where the journal and the engine's repository are.
+//! of the engine's user, where keys and tokens lie, the engine's own
+//! state, where the journal and the engine's repository are, and every
+//! place of the machine that does not belong to the system
+//! ([`places_of_others`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use std::time::Duration;
 use treadmill_core::{ExecutorConfig, SandboxConfig, SandboxKind, SandboxNetwork};
 use treadmill_proc::{
     Allow, BASE_ENVIRONMENT, Bounds, Bwrap, Cancel, Capture, End, Env, Limits, Network, Sandbox,
-    Spec, Stdin,
+    Spec, Stdin, places_of_others,
 };
 
 /// How long the trial run of a confinement may take.
@@ -60,8 +62,8 @@ fn network_of(network: SandboxNetwork, allow: &[String]) -> Network {
 }
 
 /// The confinement the table asks for. `home` is hidden from every
-/// command, and so is each of `private`; what the table lists is given
-/// back.
+/// command, and so are each of `private` and the places of the machine
+/// that are not the system's; what the table lists is given back.
 #[must_use]
 pub fn sandbox_of(config: &SandboxConfig, home: Option<&Path>, private: &[&Path]) -> Sandbox {
     match config.kind {
@@ -72,10 +74,10 @@ pub fn sandbox_of(config: &SandboxConfig, home: Option<&Path>, private: &[&Path]
             };
             Sandbox::Bwrap(Bwrap {
                 network: network_of(config.network, &config.allow),
-                hidden: home
+                hidden: places_of_others()
                     .into_iter()
-                    .chain(private.iter().copied())
-                    .map(Path::to_owned)
+                    .chain(home.map(Path::to_owned))
+                    .chain(private.iter().map(|path| (*path).to_owned()))
                     .collect(),
                 read_only: paths(&config.read_only),
                 writable: paths(&config.writable),
@@ -233,7 +235,9 @@ mod tests {
             panic!("expected a confinement");
         };
         assert_eq!(bwrap.network, Network::Host);
-        assert_eq!(bwrap.hidden, [home, state]);
+        let others = places_of_others();
+        assert_eq!(bwrap.hidden[..others.len()], others);
+        assert_eq!(bwrap.hidden[others.len()..], [home, state]);
         assert_eq!(
             bwrap.read_only,
             [Path::new("/home/someone/.cargo"), Path::new("/opt/tools")]
@@ -421,7 +425,8 @@ mod tests {
         let own = of(&executor(&format!(
             "{program}read_only = [\"~/.tool\"]\nwritable = [\"~/.agent\"]\n"
         )));
-        assert_eq!(own.hidden, [home]);
+        assert_eq!(own.hidden.last().map(PathBuf::as_path), Some(home));
+        assert_eq!(own.hidden.len(), places_of_others().len() + 1);
         assert_eq!(
             own.read_only,
             [
@@ -455,7 +460,7 @@ mod tests {
         let Sandbox::Bwrap(bwrap) = sandbox_of(&config(SandboxKind::Bwrap), None, &[]) else {
             panic!("expected a confinement");
         };
-        assert!(bwrap.hidden.is_empty());
+        assert_eq!(bwrap.hidden, places_of_others());
         assert_eq!(bwrap.read_only, [Path::new("/opt/tools")]);
         assert!(bwrap.writable.is_empty());
     }

@@ -249,6 +249,40 @@ fn private_key_at(content: &[u8], at: usize) -> bool {
 /// file, at most one per rule and line and at most [`MAX_FINDINGS`] in all.
 #[must_use]
 pub fn scan_secrets(content: &[u8], known: &[&[u8]]) -> Vec<SecretFinding> {
+    find_secrets(content, known, MAX_FINDINGS)
+}
+
+/// What [`scan_secrets`] finds in `content` beyond what was in the file
+/// before, when it held `old`: one finding there pays for one of the same
+/// rule here. At most [`MAX_FINDINGS`].
+///
+/// Both are searched to their end. Findings counted up to a limit would be
+/// as many in both once a file has more than that, and one that was added
+/// would go unnoticed.
+#[must_use]
+pub fn new_secrets(content: &[u8], old: &[u8], known: &[&[u8]]) -> Vec<SecretFinding> {
+    let mut paid: Vec<(&'static str, usize)> = Vec::new();
+    for finding in find_secrets(old, known, usize::MAX) {
+        match paid.iter_mut().find(|(rule, _)| *rule == finding.rule) {
+            Some((_, count)) => *count += 1,
+            None => paid.push((finding.rule, 1)),
+        }
+    }
+    let mut findings = find_secrets(content, known, usize::MAX);
+    findings.retain(
+        |finding| match paid.iter_mut().find(|(rule, _)| *rule == finding.rule) {
+            Some((_, count)) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        },
+    );
+    findings.truncate(MAX_FINDINGS);
+    findings
+}
+
+fn find_secrets(content: &[u8], known: &[&[u8]], most: usize) -> Vec<SecretFinding> {
     let known: Vec<&[u8]> = known
         .iter()
         .copied()
@@ -258,10 +292,12 @@ pub fn scan_secrets(content: &[u8], known: &[&[u8]]) -> Vec<SecretFinding> {
     let mut line = 1_u64;
     let mut add = |rule: &'static str, line: u64| {
         let finding = SecretFinding { rule, line };
-        if !findings.contains(&finding) {
+        // They come line by line.
+        let here = findings.iter().rev().take_while(|old| old.line == line);
+        if !here.into_iter().any(|old| *old == finding) {
             findings.push(finding);
         }
-        findings.len() >= MAX_FINDINGS
+        findings.len() >= most
     };
 
     for at in 0..content.len() {
@@ -560,6 +596,33 @@ mod tests {
         let shown = format!("{findings:?} {}", serde_json::to_string(&findings).unwrap());
         assert!(!shown.contains(&secret));
         assert!(!shown.contains("zzzz"));
+    }
+
+    #[test]
+    fn what_a_file_held_before_pays_for_as_much_and_no_more() {
+        let one = |fill: char| format!("{}\n", token("ghp_", fill, 36));
+        let lines = |text: &str, old: &str| -> Vec<u64> {
+            new_secrets(text.as_bytes(), old.as_bytes(), &[])
+                .into_iter()
+                .map(|finding| finding.line)
+                .collect()
+        };
+        let text = format!("{}{}", one('a'), one('b'));
+        assert_eq!(lines(&text, ""), [1, 2]);
+        assert_eq!(lines(&text, &one('a')), [2]);
+        assert_eq!(lines(&text, &text), [0_u64; 0]);
+        // One of another kind pays for nothing.
+        let key = format!("{}\n", token("sk-ant-", 'k', 40));
+        assert_eq!(lines(&text, &key), [1, 2]);
+
+        // A file with more of them than are ever reported: one more is
+        // still one more, and what is reported stays bounded.
+        let many = one('a').repeat(MAX_FINDINGS * 3);
+        assert_eq!(
+            lines(&format!("{many}{}", one('b')), &many),
+            [MAX_FINDINGS as u64 * 3 + 1]
+        );
+        assert_eq!(lines(&many, "").len(), MAX_FINDINGS);
     }
 
     #[test]

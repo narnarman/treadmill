@@ -277,6 +277,10 @@ impl Workspace for GitWorkspace {
         Self::git(self.git.read_file(&self.repo, commit, path))
     }
 
+    fn size_at(&self, commit: &Oid, path: &str) -> Result<Option<u64>, PortError> {
+        Self::git(self.git.file_size(&self.repo, commit, path))
+    }
+
     fn diff(&self, from: &Oid, to: &Oid) -> Result<Vec<Changed>, PortError> {
         let summary = Self::git(self.git.diff(&self.repo, from, to))?;
         Ok(summary
@@ -423,14 +427,21 @@ impl Workspace for GitWorkspace {
         Self::git(self.git.stage_all(&self.tree_dir(iter)))
     }
 
-    fn commit(&self, iter: u64, message: &str) -> Result<Oid, PortError> {
-        Ok(Self::git(self.git.commit_all(&self.tree_dir(iter), message))?.commit)
+    fn commit(&self, iter: u64, parent: &Oid, message: &str) -> Result<Oid, PortError> {
+        let tree = self.snapshot(iter)?;
+        self.commit_tree(iter, &tree, parent, message)
     }
 
-    fn commit_tree(&self, iter: u64, tree: &Oid, message: &str) -> Result<Oid, PortError> {
+    fn commit_tree(
+        &self,
+        iter: u64,
+        tree: &Oid,
+        parent: &Oid,
+        message: &str,
+    ) -> Result<Oid, PortError> {
         Ok(Self::git(
             self.git
-                .commit_snapshot(&self.tree_dir(iter), tree, message),
+                .commit_snapshot(&self.tree_dir(iter), tree, parent, message),
         )?
         .commit)
     }

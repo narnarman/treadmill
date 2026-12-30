@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use treadmill_agent::Rendered;
 use treadmill_core::{
     Check, Coverage, FailureKind, FileSeen, Lessons, MAX_FINDINGS, MAX_LEARNINGS_MAX_BYTES,
-    Measured, Measurements, PathChange, Phase, Plan, SURFACE_PASSING, judge_metric, refused_file,
-    scan_secrets, show_number,
+    Measured, Measurements, PathChange, Phase, Plan, SURFACE_PASSING, TOO_LARGE_RULE, judge_metric,
+    new_secrets, refused_file, scan_secrets, show_number,
 };
 use treadmill_git::Oid;
 
@@ -30,9 +30,9 @@ use crate::run::{Flow, Run, clip};
 /// Largest document of an iteration the engine reads, in bytes.
 pub(crate) const MAX_DOC_BYTES: usize = 256 * 1024;
 
-/// Bytes of a file that the secret scan looks at. A longer file is scanned
-/// up to here.
-pub(crate) const MAX_SCAN_BYTES: usize = 4 * 1024 * 1024;
+/// Largest file that is searched for credentials, in bytes. A larger one
+/// is not pushed: nobody has looked at it.
+pub(crate) const MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 
 /// How many earlier iterations a planner is told about.
 pub(crate) const HISTORY_LEN: u64 = 8;
@@ -224,15 +224,16 @@ impl Run<'_, '_> {
     /// has more of that kind than it had in `base`: what was in the
     /// repository before is not this change's doing. In the same way a
     /// file of a kind that is not pushed counts when it was not of that
-    /// kind in `base`.
+    /// kind in `base`. A file that is too large to be looked at counts
+    /// whatever it was before.
     pub(crate) fn scan(&self, base: &Oid, commit: &Oid) -> Result<Value, Flow> {
         let workspace = self.world.workspace;
         let known: Vec<&[u8]> = self.loaded()?.secrets.iter().map(Vec::as_slice).collect();
         let max_binary_bytes = self.loaded()?.config.merge.max_binary_bytes;
-        let cut = |content: &mut Vec<u8>| -> u64 {
-            let size = content.len() as u64;
-            content.truncate(MAX_SCAN_BYTES);
-            size
+        let refuse = |files: &mut Vec<Value>, path: &str, rule: &str| {
+            if files.len() < MAX_FINDINGS {
+                files.push(json!({"path": clip(path, 200), "rule": rule}));
+            }
         };
         let mut findings = Vec::new();
         let mut files = Vec::new();
@@ -240,16 +241,23 @@ impl Run<'_, '_> {
             if changed.change == PathChange::Deleted || changed.nested_repository {
                 continue;
             }
-            let Some(mut content) = workspace.file_at(commit, &changed.path)? else {
+            match workspace.size_at(commit, &changed.path)? {
+                None => continue,
+                Some(size) if size > MAX_SCAN_BYTES => {
+                    refuse(&mut files, &changed.path, TOO_LARGE_RULE);
+                    continue;
+                }
+                Some(_) => {}
+            }
+            let Some(content) = workspace.file_at(commit, &changed.path)? else {
                 continue;
             };
-            let size = cut(&mut content);
             let found = scan_secrets(&content, &known);
             let refused = refused_file(
                 &FileSeen {
                     path: &changed.path,
                     content: &content,
-                    size,
+                    size: content.len() as u64,
                     symlink: changed.symlink,
                 },
                 max_binary_bytes,
@@ -258,40 +266,36 @@ impl Run<'_, '_> {
                 continue;
             }
             let old = match changed.change {
-                PathChange::Modified => {
-                    let mut old = workspace.file_at(base, &changed.path)?.unwrap_or_default();
-                    let size = cut(&mut old);
-                    Some((old, size))
+                // One that was too large to be looked at vouches for nothing.
+                PathChange::Modified
+                    if workspace
+                        .size_at(base, &changed.path)?
+                        .is_some_and(|size| size <= MAX_SCAN_BYTES) =>
+                {
+                    workspace.file_at(base, &changed.path)?
                 }
                 _ => None,
             };
             if let Some(rule) = refused {
-                let was = old.as_ref().and_then(|(old, size)| {
+                let was = old.as_ref().and_then(|old| {
                     refused_file(
                         &FileSeen {
                             path: &changed.path,
                             content: old,
-                            size: *size,
+                            size: old.len() as u64,
                             symlink: changed.was_symlink,
                         },
                         max_binary_bytes,
                     )
                 });
-                if was != Some(rule) && files.len() < MAX_FINDINGS {
-                    files.push(json!({"path": clip(&changed.path, 200), "rule": rule}));
+                if was != Some(rule) {
+                    refuse(&mut files, &changed.path, rule);
                 }
             }
-            let mut before = old
-                .as_ref()
-                .map(|(old, _)| scan_secrets(old, &known))
-                .unwrap_or_default();
-            for finding in found {
-                // One finding of the same rule in the old file pays for one
-                // in the new file.
-                if let Some(position) = before.iter().position(|old| old.rule == finding.rule) {
-                    before.swap_remove(position);
-                    continue;
-                }
+            if found.is_empty() {
+                continue;
+            }
+            for finding in new_secrets(&content, old.as_deref().unwrap_or_default(), &known) {
                 findings.push(json!({
                     "path": clip(&changed.path, 200),
                     "rule": finding.rule,
