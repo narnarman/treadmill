@@ -352,6 +352,26 @@ impl Git {
         Ok(Some(output.stdout))
     }
 
+    /// How many bytes [`read_file`](Self::read_file) would return for the
+    /// same file, or `None` where it returns `None`. The content is not
+    /// read: git fails to hand over a file that is larger than what is kept
+    /// of its output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git fails.
+    pub fn file_size(&self, repo: &Path, commit: &Oid, path: &str) -> Result<Option<u64>, Error> {
+        let object = format!("{commit}:{path}");
+        let kind = self.run(repo, &["cat-file", "-t", &object], Reach::Local)?;
+        if kind.code != 0 || kind.text() != "blob" {
+            return Ok(None);
+        }
+        let output = self.run_ok(repo, &["cat-file", "-s", &object], Reach::Local)?;
+        let size = output.text().parse();
+        size.map(Some)
+            .map_err(|_| output.unexpected("not a number of bytes"))
+    }
+
     /// Asks the remote what its branch points at right now.
     ///
     /// # Errors

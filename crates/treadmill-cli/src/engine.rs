@@ -1265,19 +1265,12 @@ fn check_model_server(
     }
 }
 
-/// The directories of `path` that are in `home` and that a confined command
-/// would find empty: none of `given` holds them.
-fn hidden_path_entries(
-    path: Option<&std::ffi::OsStr>,
-    home: &Path,
-    given: &[PathBuf],
-) -> Vec<PathBuf> {
+/// The directories of `path` that a command confined like this finds empty
+/// or does not find.
+fn hidden_path_entries(path: Option<&std::ffi::OsStr>, bwrap: &Bwrap) -> Vec<PathBuf> {
     let mut hidden: Vec<PathBuf> = Vec::new();
     for directory in path.map(std::env::split_paths).into_iter().flatten() {
-        if directory.starts_with(home)
-            && !given.iter().any(|given| directory.starts_with(given))
-            && !hidden.contains(&directory)
-        {
+        if directory.is_absolute() && !hidden.contains(&directory) && bwrap.hides(&directory) {
             hidden.push(directory);
         }
     }
@@ -1422,57 +1415,54 @@ fn check_sandbox(
             Level::Ok,
             format!("{}: {what} {network}{also}", executor.name),
         );
-        // A program that lives in the home directory is not there for
-        // itself once it is confined.
+        // A program that lives in a directory the confinement empties is not
+        // there for itself.
         let program = executor
             .argv
             .first()
             .and_then(|program| find_program(program, path));
-        if let (Some(program), Some(home)) = (program, &home) {
-            let given = own.read_only.iter().chain(&own.writable);
-            if program.starts_with(home) && !given.into_iter().any(|dir| program.starts_with(dir)) {
+        // A script that is handed to an interpreter is as much the program.
+        let files = executor
+            .argv
+            .iter()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|word| word.is_absolute() && word.exists());
+        for file in program.into_iter().chain(files) {
+            if own.hides(&file) {
                 findings.add(
                     "sandbox",
                     Level::Warn,
                     format!(
-                        "{}: the program {} is in the home directory, which it finds empty \
-                         once confined. List where it is installed under read_only of this \
-                         executor",
+                        "{}: {} is in a directory that is empty for this executor once it is \
+                         confined. List what it needs from there under its read_only",
                         executor.name,
-                        program.display()
+                        file.display()
                     ),
                 );
             }
         }
     }
 
-    if let Some(home) = &home {
-        let Sandbox::Bwrap(bwrap) = &sandbox else {
-            return;
-        };
-        let given: Vec<PathBuf> = bwrap
-            .read_only
+    let Sandbox::Bwrap(bwrap) = &sandbox else {
+        return;
+    };
+    let hidden = hidden_path_entries(path, bwrap);
+    if !hidden.is_empty() {
+        let list: Vec<String> = hidden
             .iter()
-            .chain(&bwrap.writable)
-            .cloned()
+            .map(|directory| directory.display().to_string())
             .collect();
-        let hidden = hidden_path_entries(path, home, &given);
-        if !hidden.is_empty() {
-            let list: Vec<String> = hidden
-                .iter()
-                .map(|directory| directory.display().to_string())
-                .collect();
-            findings.add(
-                "sandbox",
-                Level::Warn,
-                format!(
-                    "the PATH names directories in the home directory, which confined \
-                     commands find empty: {}. List what the gates need from there under \
-                     sandbox.read_only",
-                    list.join(", ")
-                ),
-            );
-        }
+        findings.add(
+            "sandbox",
+            Level::Warn,
+            format!(
+                "the PATH names directories that confined commands find empty: {}. Home \
+                 directories, mounted disks and other places outside the system are hidden. \
+                 List what the gates need from there under sandbox.read_only",
+                list.join(", ")
+            ),
+        );
     }
 }
 

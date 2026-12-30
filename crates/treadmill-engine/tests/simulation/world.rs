@@ -1505,6 +1505,11 @@ impl Workspace for Sim {
         })
     }
 
+    fn size_at(&self, commit: &Oid, path: &str) -> Result<Option<u64>, PortError> {
+        let content = self.file_at(commit, path)?;
+        Ok(content.map(|content| content.len() as u64))
+    }
+
     fn diff(&self, from: &Oid, to: &Oid) -> Result<Vec<Changed>, PortError> {
         self.look(|inner| {
             inner.held(from)?;
@@ -1620,29 +1625,30 @@ impl Workspace for Sim {
         })
     }
 
-    fn commit(&self, iter: u64, message: &str) -> Result<Oid, PortError> {
-        self.effect(|inner| {
-            let files = tracked(inner.worktree(iter)?);
-            let tree = inner.store_tree(files);
-            let head = inner.local_head(iter)?;
-            if inner.tree_of(&head)? == tree {
-                return Ok(head);
-            }
-            let commit = inner.commit(tree, vec![head], message);
-            inner.local.insert(iter, commit.clone());
-            Ok(commit)
-        })
+    fn commit(&self, iter: u64, parent: &Oid, message: &str) -> Result<Oid, PortError> {
+        let tree = self.snapshot(iter)?;
+        self.commit_tree(iter, &tree, parent, message)
     }
 
-    fn commit_tree(&self, iter: u64, tree: &Oid, message: &str) -> Result<Oid, PortError> {
+    fn commit_tree(
+        &self,
+        iter: u64,
+        tree: &Oid,
+        parent: &Oid,
+        message: &str,
+    ) -> Result<Oid, PortError> {
         self.effect(|inner| {
             inner.worktree(iter)?;
             inner.files(tree)?;
             let head = inner.local_head(iter)?;
-            if inner.tree_of(&head)? == *tree {
+            if head != *parent && inner.tree_of(&head)? == *tree {
                 return Ok(head);
             }
-            let commit = inner.commit(tree.clone(), vec![head], message);
+            if inner.tree_of(parent)? == *tree {
+                inner.local.insert(iter, parent.clone());
+                return Ok(parent.clone());
+            }
+            let commit = inner.commit(tree.clone(), vec![parent.clone()], message);
             inner.local.insert(iter, commit.clone());
             Ok(commit)
         })

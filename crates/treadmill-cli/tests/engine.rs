@@ -122,7 +122,16 @@ impl Cast {
                 self.builder_keys
             ),
             executor("reviewer", &self.feedback, "1m", ""),
-            self.measures,
+            // The agents of these tests are scripts of this repository, which
+            // is in no directory of the system.
+            self.measures.replacen(
+                "kind = \"bwrap\"\n",
+                &format!(
+                    "kind = \"bwrap\"\nread_only = [{:?}]\n",
+                    script("good").parent().unwrap()
+                ),
+                1,
+            ),
         )
     }
 }
@@ -1950,6 +1959,59 @@ fn a_builder_that_writes_a_credential_is_stopped_before_anything_is_pushed() {
             }
         }
     }
+}
+
+#[test]
+fn what_an_agent_commits_by_itself_is_not_in_what_is_pushed() {
+    let bench = Bench::new(&Cast::all("committer"));
+    let token = format!("{}{}", ["gh", "p_"].concat(), "a".repeat(36));
+
+    // The files are clean, so the change is merged. The commits in which
+    // they were not are nowhere at the remote, and neither is the message
+    // that repeats the token.
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["merged"]);
+    let remote = bench.remote();
+    let log = bench.git(&remote, &["log", "--all", "--patch", "--format=%ae %B"]);
+    assert!(log.contains("the work of"), "{log}");
+    assert!(!log.contains(&token), "{log}");
+    assert!(!log.contains("agent@example.invalid"), "{log}");
+    let objects = bench.git(
+        &remote,
+        &["cat-file", "--batch-all-objects", "--batch-check"],
+    );
+    for line in objects.lines() {
+        let (id, _) = line.split_once(' ').unwrap();
+        let kind = bench.git(&remote, &["cat-file", "-t", id]);
+        if kind != "tree" {
+            let content = bench.git(&remote, &["cat-file", &kind, id]);
+            assert!(!content.contains(&token), "{id} holds the token");
+        }
+    }
+
+    // A file is searched to its end, and one that is too large for that is
+    // not pushed.
+    bench.ok(&["tick", "--max-iterations", "2"]);
+    assert_eq!(bench.outcomes()[1..], ["abandoned"; 2]);
+    let hidden = bench.outcome(2, "build");
+    assert_eq!(hidden["reason"], "secret_found", "{hidden}");
+    assert!(
+        hidden["detail"]
+            .as_str()
+            .unwrap()
+            .contains("src/long.txt line 5000001 (github-token)"),
+        "{hidden}"
+    );
+    let large = bench.outcome(3, "build");
+    assert_eq!(large["reason"], "file_refused", "{large}");
+    assert!(
+        large["detail"]
+            .as_str()
+            .unwrap()
+            .contains("src/longer.txt (too-large-to-scan)"),
+        "{large}"
+    );
+    bench.assert_ledger_is_sound();
 }
 
 #[test]
@@ -5541,10 +5603,13 @@ fn a_confined_campaign_merges_its_work_and_its_gates_see_nothing_of_the_machine(
     ] {
         assert!(doctor.contains(line), "{line:?} is missing:\n{doctor}");
     }
-    assert!(
-        doctor.ends_with("everything a tick needs is in place\n"),
-        "{doctor}"
-    );
+    // The tests may run with a PATH that leads into somebody's home, which
+    // the doctor has a word on. It has none on anything else.
+    let warnings: Vec<&str> = doctor
+        .lines()
+        .filter(|line| !line.starts_with("ok ") && !line.contains("the PATH names directories"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{doctor}");
     assert!(!doctor.contains("kind none"), "{doctor}");
 
     let tick: Value = serde_json::from_str(
@@ -5598,7 +5663,7 @@ fn the_doctor_says_when_the_confinement_cannot_be_set_up_or_hides_the_tools() {
     assert_eq!(doctor.code, 0, "{}", doctor.stderr);
     assert!(
         doctor.stdout.contains(&format!(
-            "confined commands find empty: {}. List",
+            "confined commands find empty: {}",
             tools.display()
         )),
         "{}",
@@ -5634,7 +5699,7 @@ fn the_doctor_says_when_the_confinement_cannot_be_set_up_or_hides_the_tools() {
     let doctor = bench.run(&["doctor"]);
     assert!(
         doctor.stdout.contains(&format!(
-            "reviewer: the program {} is in the home directory",
+            "reviewer: {} is in a directory that is empty for this executor",
             installed.display()
         )),
         "{}",
@@ -5657,7 +5722,7 @@ fn the_doctor_says_when_the_confinement_cannot_be_set_up_or_hides_the_tools() {
     let doctor = bench.run(&["doctor"]);
     assert_eq!(doctor.code, 0, "{}", doctor.stderr);
     assert!(
-        !doctor.stdout.contains("is in the home directory"),
+        !doctor.stdout.contains("is in a directory that is empty"),
         "{}",
         doctor.stdout
     );
@@ -5727,14 +5792,20 @@ fn sleeps(marker: &str) -> bool {
 
 fn burglar(marker: &'static str, sandbox: &'static str) -> (Bench, String) {
     let cast = Cast {
-        builder_keys: "env_allow = [\"BURGLAR_SLEEP\"]",
+        builder_keys: "env_allow = [\"BURGLAR_SLEEP\", \"BURGLAR_NEIGHBOUR\"]",
         measures: sandbox,
         ..Cast::builder("burglar")
     };
     let bench = Bench::outside_tmp(&cast);
     fs::write(bench.home().join("token"), "the key of the user\n").unwrap();
+    let neighbour = bench.path("neighbour");
+    fs::create_dir(&neighbour).unwrap();
+    fs::write(neighbour.join("token"), "the key of a neighbour\n").unwrap();
     let tick = bench.run_with(
-        &[("BURGLAR_SLEEP", marker)],
+        &[
+            ("BURGLAR_SLEEP", marker),
+            ("BURGLAR_NEIGHBOUR", neighbour.to_str().unwrap()),
+        ],
         &["tick", "--max-iterations", "1", "--json"],
     );
     let tick_json: Value = serde_json::from_str(&tick.stdout).unwrap();
@@ -6121,10 +6192,12 @@ fn a_confined_agent_finds_nothing_to_take_and_leaves_nothing_behind() {
     }
     let marker = "900777011";
     let (bench, found) = burglar(marker, "[sandbox]\nkind = \"bwrap\"\n");
-    // The home is empty. Of the state there is the way to the tree and
-    // nothing else, and what was written next to it went nowhere.
+    // The home is empty, and the neighbour's, which nobody named, is not
+    // there: it is in no directory of the system. Of the state there is
+    // the way to the tree and nothing else, and what was written next to
+    // it went nowhere.
     assert_eq!(
-        found, "home: nothing\nstate: worktrees \nwrote: yes\n",
+        found, "home: nothing\nneighbour: nothing\nstate: worktrees \nwrote: yes\n",
         "{found}"
     );
     assert!(!bench.state().join("burgled").exists());
@@ -6138,7 +6211,10 @@ fn the_same_agent_unconfined_takes_what_it_finds() {
     // this is what it is measured against.
     let marker = "900777012";
     let (bench, found) = burglar(marker, "");
-    assert!(found.starts_with("home: the key of the user\n"), "{found}");
+    assert!(
+        found.starts_with("home: the key of the user\nneighbour: the key of a neighbour\n"),
+        "{found}"
+    );
     assert!(found.ends_with("wrote: yes\n"), "{found}");
     assert!(bench.state().join("burgled").exists());
     let left = sleeps(marker);

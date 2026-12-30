@@ -255,6 +255,14 @@ pub trait Workspace: Sync {
     /// Returns an error when the object is not there or cannot be read.
     fn file_at(&self, commit: &Oid, path: &str) -> Result<Option<Vec<u8>>, PortError>;
 
+    /// How many bytes [`file_at`](Self::file_at) would return, without
+    /// reading them. A file may be too large to be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the object cannot be looked at.
+    fn size_at(&self, commit: &Oid, path: &str) -> Result<Option<u64>, PortError>;
+
     /// What differs between two commits or trees, by path.
     ///
     /// # Errors
@@ -341,24 +349,34 @@ pub trait Workspace: Sync {
     /// Returns an error when the tree cannot be read.
     fn snapshot(&self, iter: u64) -> Result<Oid, PortError>;
 
-    /// Commits everything in the working tree and returns the head of the
-    /// branch. With nothing to commit, that is the commit that was there.
+    /// Commits everything in the working tree as the one commit that
+    /// follows `parent` and returns the head of the branch. With nothing
+    /// to commit, that is `parent`. What else was committed on the branch
+    /// after `parent`, by a program that ran in the tree, is not in its
+    /// history any more.
     ///
     /// # Errors
     ///
     /// Returns an error when the commit cannot be made.
-    fn commit(&self, iter: u64, message: &str) -> Result<Oid, PortError>;
+    fn commit(&self, iter: u64, parent: &Oid, message: &str) -> Result<Oid, PortError>;
 
     /// Commits the content `tree`, an id that
-    /// [`snapshot`](Self::snapshot) returned earlier, and returns the head
-    /// of the branch. What was written to the working tree after that
-    /// snapshot is not part of the commit. When the branch already ends in
-    /// a commit with this content, that commit is returned.
+    /// [`snapshot`](Self::snapshot) returned earlier, as the one commit
+    /// that follows `parent`, and returns the head of the branch, as
+    /// [`commit`](Self::commit) does. What was written to the working tree
+    /// after that snapshot is not part of the commit. When the branch
+    /// already ends in this commit, that commit is returned.
     ///
     /// # Errors
     ///
     /// Returns an error when the commit cannot be made.
-    fn commit_tree(&self, iter: u64, tree: &Oid, message: &str) -> Result<Oid, PortError>;
+    fn commit_tree(
+        &self,
+        iter: u64,
+        tree: &Oid,
+        parent: &Oid,
+        message: &str,
+    ) -> Result<Oid, PortError>;
 
     /// Makes the working tree hold exactly its last commit and returns
     /// that commit. Nothing else is left in it, files the repository

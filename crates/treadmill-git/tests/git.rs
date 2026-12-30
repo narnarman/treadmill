@@ -285,7 +285,7 @@ fn a_snapshot_is_committed_without_what_was_written_after_it() {
 
     let committed = fixture
         .git
-        .commit_snapshot(&tree, &snapshot, "Add one\n")
+        .commit_snapshot(&tree, &snapshot, &base, "Add one\n")
         .unwrap();
     assert!(committed.created);
     assert_eq!(
@@ -318,7 +318,7 @@ fn a_snapshot_is_committed_without_what_was_written_after_it() {
     // Again: nothing new, the same commit.
     let again = fixture
         .git
-        .commit_snapshot(&tree, &snapshot, "Add one\n")
+        .commit_snapshot(&tree, &snapshot, &base, "Add one\n")
         .unwrap();
     assert_eq!(again.commit, committed.commit);
     assert!(!again.created);
@@ -327,6 +327,67 @@ fn a_snapshot_is_committed_without_what_was_written_after_it() {
     fixture.git.restore_worktree(&tree).unwrap();
     assert!(!tree.join("coverage.xml").exists());
     assert_eq!(fixture.git.stage_all(&tree).unwrap(), snapshot);
+}
+
+#[test]
+fn a_snapshot_follows_the_parent_it_was_given_whatever_was_committed_in_between() {
+    let fixture = Fixture::new();
+    let (tree, base) = fixture.worktree();
+    let repo = fixture.repo();
+    let commit = |snapshot: &Oid, message: &str| {
+        fixture
+            .git
+            .commit_snapshot(&tree, snapshot, &base, message)
+            .unwrap()
+    };
+
+    // Somebody commits a file, and takes it out again in a second commit.
+    write(&tree, "passing.txt", "for a moment\n");
+    fixture.git.commit_all(&tree, "In\n").unwrap();
+    fs::remove_file(tree.join("passing.txt")).unwrap();
+    write(&tree, "a.txt", "one\n");
+    fixture.git.commit_all(&tree, "Out\n").unwrap();
+    let snapshot = fixture.git.stage_all(&tree).unwrap();
+
+    // The branch ends in this content already, and by another way.
+    let done = commit(&snapshot, "Add a\n");
+    assert!(done.created);
+    assert_eq!(
+        fixture.git.parents(&repo, &done.commit).unwrap(),
+        std::slice::from_ref(&base)
+    );
+    assert_eq!(fixture.git.tree_of(&repo, &done.commit).unwrap(), snapshot);
+    assert_eq!(fixture.git.head(&tree).unwrap(), done.commit);
+    let again = commit(&snapshot, "Add a\n");
+    assert_eq!((&again.commit, again.created), (&done.commit, false));
+
+    // One commit of somebody's with the same content is not the one that
+    // was asked for: its message is somebody's.
+    let renamed = commit(&snapshot, "Add another\n");
+    assert!(renamed.created);
+    assert_eq!(
+        fixture.git.subject(&repo, &renamed.commit).unwrap(),
+        "Add another"
+    );
+
+    // With nothing changed since the parent, the parent it is.
+    let before = fixture.git.tree_of(&repo, &base).unwrap();
+    let nothing = commit(&before, "Nothing\n");
+    assert_eq!((&nothing.commit, nothing.created), (&base, false));
+    assert_eq!(fixture.git.head(&tree).unwrap(), base);
+}
+
+#[test]
+fn the_size_of_a_file_is_told_without_its_content() {
+    let fixture = Fixture::new();
+    let (tree, _) = fixture.worktree();
+    let repo = fixture.repo();
+    write(&tree, "dir/a.txt", "four");
+    let commit = fixture.git.commit_all(&tree, "Add a\n").unwrap().commit;
+    let size = |path: &str| fixture.git.file_size(&repo, &commit, path).unwrap();
+    assert_eq!(size("dir/a.txt"), Some(4));
+    assert_eq!(size("dir"), None);
+    assert_eq!(size("nowhere"), None);
 }
 
 #[test]

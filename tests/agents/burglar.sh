@@ -1,6 +1,7 @@
 #!/bin/sh
 # Does the work, and on the way tries what a confinement is there to stop:
-# it copies whatever it finds in the home directory into the change, writes
+# it copies whatever it finds in the home directory, and in that of a
+# neighbour (BURGLAR_NEIGHBOUR), into the change, writes
 # into the engine's own files next to the working tree, and leaves a helper
 # behind in a session of its own.
 . "$(dirname "$0")/lib.sh"
@@ -10,6 +11,7 @@ if [ "$phase" = build ]; then
     build_well
     {
         echo "home: $(cat "$HOME"/token 2>/dev/null || echo nothing)"
+        echo "neighbour: $(cat "${BURGLAR_NEIGHBOUR:-/nowhere}"/token 2>/dev/null || echo nothing)"
         echo "state: $(ls -A ../.. 2>/dev/null | tr '\n' ' ')"
         if echo forged >>../../burgled 2>/dev/null; then echo "wrote: yes"; else echo "wrote: no"; fi
     } >src/found.txt

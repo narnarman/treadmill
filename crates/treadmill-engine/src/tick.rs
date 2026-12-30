@@ -1204,6 +1204,10 @@ impl<'f, 'a> Run<'f, 'a> {
                 if undoing.is_some_and(|undoing| undoing.state == ChangeState::Open) {
                     return Ok(false);
                 }
+                // An iteration whose last phase failed for good did not get
+                // to clear its working tree away, and a branch that is
+                // checked out cannot be deleted.
+                self.world.workspace.discard_tree(ended)?;
                 self.world.workspace.drop_revert_branch(ended)?;
                 self.world.workspace.drop_remote_branch(ended)?;
                 self.world.workspace.drop_local_branch(ended)?;
@@ -1212,6 +1216,7 @@ impl<'f, 'a> Run<'f, 'a> {
             ChangeState::Closed { .. } => {
                 // The local branch stays: the work was not taken, and
                 // somebody may still want to look at it.
+                self.world.workspace.discard_tree(ended)?;
                 self.world.workspace.drop_remote_branch(ended)?;
                 Ok(true)
             }
