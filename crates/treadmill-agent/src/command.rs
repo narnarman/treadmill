@@ -124,6 +124,43 @@ pub(crate) fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// How many earlier calls of one number keep their files.
+const EARLIER_CALLS: u32 = 3;
+
+/// Moves the files of an earlier call with the same `stem` out of the way:
+/// `build.1.stdout` becomes `build.1.earlier-1.stdout`, and what had that
+/// name `build.1.earlier-2.stdout`. A call has the number of an earlier one
+/// when the engine was gone in the middle of that one and the work is taken
+/// up again, and what it had printed is then all there is to say how far it
+/// got.
+///
+/// Nothing here stands in the way of the call. What cannot be moved is
+/// written over, as is what is not a plain file.
+pub(crate) fn set_earlier_aside(out_dir: &Path, stem: &str) {
+    let kinds = ["prompt.md", "stdout", "stderr", "last-message"];
+    let name = |back: u32, kind: &str| match back {
+        0 => out_dir.join(format!("{stem}.{kind}")),
+        back => out_dir.join(format!("{stem}.earlier-{back}.{kind}")),
+    };
+    let plain = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+    };
+    if !kinds.iter().any(|kind| plain(&name(0, kind))) {
+        return;
+    }
+    // The files of one call move together, so that a number never stands
+    // for the parts of two.
+    for kind in kinds {
+        let _ = fs::remove_file(name(EARLIER_CALLS, kind));
+        for back in (0..EARLIER_CALLS).rev() {
+            let from = name(back, kind);
+            if plain(&from) {
+                let _ = fs::rename(&from, name(back + 1, kind));
+            }
+        }
+    }
+}
+
 /// Up to `limit` bytes from the start of a regular file. Anything that
 /// cannot be read that way is read as nothing: after a call has run, its
 /// outcome must be reported whatever state its files are in.
@@ -334,6 +371,7 @@ impl Executor for CommandExecutor {
             last_message: wants_last_message.then(|| file("last-message")),
         };
 
+        set_earlier_aside(&out_dir, &stem);
         write_private(&files.prompt, request.prompt.as_bytes())
             .map_err(io_error("cannot write", &files.prompt))?;
         // The supervisor fills these. Made here first, they are the

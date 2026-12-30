@@ -6,6 +6,7 @@
 //! its configuration, and runs its gates by hand.
 
 mod alert;
+mod budget;
 mod campaign;
 mod checks;
 mod cli;

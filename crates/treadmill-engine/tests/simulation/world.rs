@@ -1269,8 +1269,8 @@ impl Sim {
     /// Forgets what the engine can no longer ask about, so that a long run
     /// does not keep every object it ever made. Everything that belongs to
     /// iterations before `oldest` goes, and every object no branch leads to
-    /// within a few steps.
-    pub(crate) fn forget_before(&self, oldest: u64) {
+    /// within a few steps. The changes of the iterations in `waiting` stay.
+    pub(crate) fn forget_before(&self, oldest: u64, waiting: &[u64]) {
         let mut guard = self.inner.borrow_mut();
         let inner = &mut *guard;
         inner.audit.gate_runs.retain(|run| run.iter >= oldest);
@@ -1286,7 +1286,12 @@ impl Sim {
                 .or_else(|| revert_of(branch))
                 .is_some_and(|iter| iter < oldest)
         };
-        inner.changes.retain(|head, _| !old_branch(head));
+        inner.changes.retain(|head, _| {
+            !old_branch(head)
+                || iteration_of(head)
+                    .or_else(|| revert_of(head))
+                    .is_some_and(|iter| waiting.contains(&iter))
+        });
         inner
             .audit
             .changes_opened

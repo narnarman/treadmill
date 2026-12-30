@@ -136,6 +136,7 @@ runs/i000007/
   plan/plan.1.prompt.md                 계획 에이전트의 1번째 호출이 받은 프롬프트
   plan/plan.1.stdout, plan.1.stderr     그 호출의 출력
   build/build.1.prompt.md, ...          빌더의 호출. 다시 부르면 build.2, build.3
+  build/build.1.earlier-1.stdout, ...   엔진이 죽어 끊긴 호출의 것. 같은 번호로 다시 부르기 전에 옮겨 둔다
   build/check.1/                        1번째 호출 뒤에 돈 게이트의 출력. gates.json에 종료 코드까지 전체
   experiment/gates.json                 실험 단계의 게이트 결과 전체
   experiment/<게이트>.<시도>.stdout     게이트별 출력
@@ -308,6 +309,7 @@ last event  2026-12-11T05:05:02.139253Z
 ledger      63 records in 1 segment, head 63:b4f2eb9a3f7f
 waiting     for a person to decide the change of iteration 1 (branch treadmill/i000001)
 iteration   none open; the next is 2
+budget      last 24 hours: 1 of 12 iterations, 3 of 60 agent runs
 finished    1 iteration: 0 merged, 0 rejected, 0 abandoned, 1 escalated
 breaker     0 failed iterations in a row
 next        look whether a person has decided the change that is waiting
@@ -319,10 +321,12 @@ next        look whether a person has decided the change that is waiting
 - `waiting`이 `for the stop signal to be taken off the place the campaign is steered from`이면 GitHub의 제어 이슈에 정지 라벨이 붙어 있는 것이다. 라벨을 떼면 이어 간다([GitHub에서 캠페인 쉬게 하기](#github에서-캠페인-쉬게-하기)).
 - `next`는 캠페인의 설정으로 계산한다. 엔진의 저장소가 아는 base의 `treadmill.toml`을 읽고, 네트워크로 나가지 않는다. 첫 틱 전에는 표준값으로 계산한다. 포지에는 묻지 않으므로, 틱이 도중에 죽었으면 열린 변경이 있어도 다음 이터레이션을 말할 수 있다.
 - `finished`의 기본 네 결과는 이렇다. `merged`는 병합됨, `rejected`는 게이트나 수용 기준을 통과하지 못해 닫힘, `abandoned`는 계획이나 빌드가 끝까지 가지 못함, `escalated`는 사람에게 넘어감이다.
+- 넘어간 변경을 사람이 정하면 `escalated` 뒤에 `(a person has merged 2, closed 1)`처럼 붙는다. 엔진이 되돌리려던 병합을 사람이 되돌렸으면 `undone`이다. `--json`의 `state.totals`에서는 `escalated_merged`, `escalated_closed`, `escalated_reverted`이고, 0이면 키가 없다. 이 기록을 남기기 전의 저널에서 정해진 것은 세지 못한다.
 - 병합한 뒤의 검증에서 걸린 이터레이션이 있으면 그 줄 끝에 둘이 더 붙는다. `merged and undone`은 엔진이 병합을 되돌린 것, `merged and left broken`은 되돌리지 못했거나 병합 뒤의 base를 검증하지 못해 캠페인을 세운 것이다([병합한 뒤에 base가 깨졌을 때](#병합한-뒤에-base가-깨졌을-때)). 하나도 없으면 나오지 않는다. `--json`의 `state.totals`에는 `reverted`와 `broken`이 언제나 들어 있다.
 - `failing` 줄은 이터레이션이 실패한 작업 항목이 있을 때 항목마다 나온다. 횟수가 `loop.item_max_attempts`(기본 2)에 닿은 항목은 제쳐 둔 것이다([backlog release](#backlog-release)). `--json`에서는 `state.work.item_failures`다.
 - `headway` 줄은 래칫 지표가 있는 캠페인에서, 마지막으로 어느 지표가 나아진 뒤로 병합이 몇 번 이어졌는지다. 0이면 나오지 않는다. `loop.stall_after`(기본 10)에 닿으면 그렇다고 말한다([병합은 되는데 나아지지 않을 때](#병합은-되는데-나아지지-않을-때)). `--json`에서는 `state.work.headway`다.
-- 지금까지 쓴 시간, 토큰, 비용, 에이전트 호출 수는 `--json`의 `state.budget.total`에 있다. 호출 하나하나의 값은 원장의 `budget.charged` 기록에 있다.
+- `budget` 줄은 한도가 있는 예산마다 하나씩, 한도 가운데 얼마를 썼는지다. 최근 24시간(`last 24 hours`), 캠페인 전체(`in all`), 열려 있는 이터레이션 순서다. 다 쓴 것에는 `(used up)`이 붙는다. 한도가 없는 예산은 나오지 않는다. 틱도 끝날 때 같은 것을 `used:` 줄로 말한다. 한도는 `next`와 같은 설정에서 읽는다. `--json`에서는 `budget`이다.
+- 한도와 상관없이 지금까지 쓴 시간, 토큰, 비용, 에이전트 호출 수는 `--json`의 `state.budget.total`에 있다. 호출 하나하나의 값은 원장의 `budget.charged` 기록에 있다.
 
 경고는 표준 오류로, `--json`에서는 `warnings` 배열로 나온다.
 
@@ -348,12 +352,12 @@ the last 3 of 14 iterations (--last 0 shows all), times in UTC
 
 - 오래된 것이 위, 새것이 아래다. 기본은 마지막 20개이고 `--last N`으로 바꾼다.
 - **걸린 시간은 시작부터 끝까지다.** 일시 정지, 대기, 엔진이 없던 시간이 들어 있다. 프로세스가 실제로 돈 시간은 쓴 것 쪽에 있다(`--json`의 `spent.wall_clock_ms`).
-- 끝은 `merged`, `rejected`(검증에서 떨어져 닫음), `abandoned`(변경을 열기 전에 그만둠), `escalated`(사람에게 넘김), `reverted`, `broken`, 그리고 아직 열려 있으면 `open`이다.
+- 끝은 `merged`, `rejected`(검증에서 떨어져 닫음), `abandoned`(변경을 열기 전에 그만둠), `escalated`(사람에게 넘김), `reverted`, `broken`, 그리고 아직 열려 있으면 `open`이다. 넘긴 변경을 사람이 정한 뒤에는 `escalated, then merged`나 `escalated, then closed`로 나온다.
 - 실패한 이유는 마지막으로 실패한 단계와 그 종류, 설명의 첫 줄이다. 단계는 다 지났는데 병합 앞에서 닫혔거나 사람에게 넘어갔으면 엔진이 적은 그 이유가 나온다. 단계가 실패했다가 다시 해서 병합된 이터레이션에는 적지 않는다.
 - `--iter N`은 이터레이션 하나를 단계별로 보여 준다. 단계마다 몇 번째 시도인지, 걸린 시간, 끊겼다가 이어받은 횟수, 쓴 것이 나오고, 실패의 설명 전체와 변경의 주소가 나온다. `attempt`는 단계를 맡은 엔진의 수이고(엔진이 죽어 이어받으면 는다), 게이트에 걸려 에이전트를 다시 부른 횟수는 `again:` 줄에 나온다.
 - 빌더의 마지막 호출이 시간 초과처럼 끝까지 가지 못했는데 남긴 것이 게이트를 통과하면 그대로 판정받고 병합될 수 있다. 그때 목록과 `cut off:` 줄, 이터레이션의 `report.md`가 그 사실을 말한다.
 - **기록이 유실된 저널.** 상태 사본이 아는 마지막 기록이 저널에 없으면 `status`와 같은 경고가 표준 오류에 나오고(`--json`에서는 `warnings`), 남은 기록으로 만든 것을 보여 준다. 그때 보이는 것은 캠페인이 한 일의 전부가 아니다. `report`도 같다.
-- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `decided`(병합하지 않은 이유), `sent_back`(돌려보낸 빌드 수), `cut_short`(빌더의 마지막 호출이 끝까지 가지 못했으면 그 끝), `spent`, `estimated`, `phases[]`.
+- `--json`의 `rows[]`는 같은 것을 담는다. `iter`, `started_at`, `finished_at`, `took_ms`, `outcome`, `change`, `change_url`, `item`, `title`, `failure{phase, reason, detail}`, `decided`(병합하지 않은 이유), `by_a_person`(넘긴 변경을 사람이 어떻게 했는지. `merged`, `closed`, `reverted`), `sent_back`(돌려보낸 빌드 수), `cut_short`(빌더의 마지막 호출이 끝까지 가지 못했으면 그 끝), `spent`, `estimated`, `phases[]`.
 
 ### report
 
@@ -370,7 +374,7 @@ campaign demo, 2026-12-17 07:00 to 2026-12-24 07:00 UTC
 
 finished: 42 iterations (1 open)
   abandoned      2    5%
-  escalated      1    2%
+  escalated      1    2% (a person has merged 1)
   merged        31   74%
   rejected       8   19%
 
@@ -380,7 +384,7 @@ why the ones that were not merged failed:
   plan       invalid_output         2
 
 spent: 9h 12m of process time, 1.4M tokens in, 310k out, $13.02, 151 agent runs
-  for each merged change: 17m of process time, 55k tokens, $0.42
+  for each merged change: 17m of process time, 53k tokens, $0.41
   build      6h 40m of process time, 1.1M tokens in, 250k out, $10.10, 71 agent runs
   ...
 
@@ -394,7 +398,7 @@ waited:
 
 - **기간.** `--since`는 지금부터 얼마나 거슬러 갈지다(`24h`, `7d`, `90m`). 없으면 캠페인 전체다.
 - **무엇을 세나.** 이터레이션은 그 기간에 *끝난* 것을 센다. 쓴 것은 그 기간에 기록된 것을 모두 더한다. 그래서 기간 앞에서 시작해 안에서 끝난 이터레이션은 개수에는 들어가고, 그 비용은 기간 안에 쓴 만큼만 들어간다.
-- **병합 하나에 든 것**은 기간에 쓴 것 전부를 병합된 수로 나눈 값이다. 실패한 이터레이션에 쓴 것도 들어 있다. 병합 하나를 얻는 데 실제로 든 값이기 때문이다.
+- **병합 하나에 든 것**은 기간에 쓴 것 전부를 병합된 수로 나눈 값이다. 넘긴 것을 사람이 병합한 것도 병합으로 센다. 실패한 이터레이션에 쓴 것도 들어 있다. 병합 하나를 얻는 데 실제로 든 값이기 때문이다.
 - **걸린 시간의 분포**는 중앙값, 열에 아홉이 들어온 값, 가장 짧은 것과 긴 것이다. 모두 실제로 잰 값 가운데 하나다(보간하지 않는다). `timeouts`와 `budget`의 한도를 정할 때 이 값을 본다.
 - **대기**는 기간과 겹친 만큼만 더한다. 사유는 원장에 적힌 그대로다.
 - 엔진이 캠페인을 세운 횟수는 마지막 줄에 나온다. 사람이 세운 것은 세지 않는다.
@@ -704,7 +708,9 @@ now:  waiting for a person to decide the change of iteration 1 (branch treadmill
 
 - 받아들인 변경에는 백로그 항목의 상태 변경(`status = "done"`)과 보고서가 함께 들어 있다. 따로 손댈 것이 없다.
 - 물리친 변경의 백로그 항목은 `open`으로 남는다. 다음 이터레이션이 다시 고를 수 있다. 다시 고르지 않게 하려면 항목 파일의 상태를 `dropped`로 바꿔 base에 넣는다.
-- 원장에서 그 이터레이션의 결과는 `escalated`로 남는다. 사람이 어떻게 정했는지는 포지의 변경 기록(`state`가 `merged`나 `closed`)에 있다.
+- 그 이터레이션의 결과는 `escalated`로 남고, 사람이 어떻게 정했는지가 그 옆에 적힌다. `status`, `history`, `report`가 보여 주고, 다음 계획 에이전트도 `left for a person, who merged it`이라고 읽는다. 저널에서는 `wait.cleared`의 `change`다.
+- 스쿼시나 리베이스로 넣어도 된다. 커밋이 남지 않으므로 엔진은 내용으로 알아본다. 변경이 건드린 파일이 모두 base에서 브랜치와 같은 내용이 됐으면 병합된 것이다. 병합한 뒤 브랜치를 지워도 된다. **알아보지 못하는 경우**가 있다. 넣으면서 내용을 고쳤거나, 같은 파일을 base에서도 그 사이에 고쳤을 때다. 그때는 브랜치를 그냥 병합하거나, 넣은 뒤 브랜치를 지운다(닫힌 것으로 적힌다).
+- **브랜치에서 지운 파일은 이력에 남는다.** 넘어온 변경에 빌드 산출물처럼 남기고 싶지 않은 파일이 있어 커밋을 더해 지웠다면 스쿼시로 넣는다. 그냥 병합하면 지우기 전의 커밋이 base의 이력에 함께 들어간다. 엔진이 스스로 하는 병합은 언제나 스쿼시다.
 - 결정을 미루면서 캠페인도 세워 두려면 그대로 두면 된다. 틱은 기다리기만 한다.
 
 `github` 포지에서는 같은 일이 PR의 병합과 닫기가 된다. 엔진은 넘긴 PR에 `treadmill:needs-human` 라벨을 달아 두므로 PR 목록에서 그 라벨로 걸러 볼 수 있다. 넘긴 이유와 실험 결과는 PR의 코멘트에 있고, 받아들이려면 PR을 병합하고 물리치려면 닫는다. 병합 방식은 무엇이든 된다. 엔진은 다음 틱에 PR의 상태를 읽는다.

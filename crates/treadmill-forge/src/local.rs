@@ -103,7 +103,8 @@ struct Record {
 /// to a change here is what git lets them do, and all of it is noticed:
 ///
 /// * merge the head branch into the base branch and push: the change shows
-///   as merged;
+///   as merged. A squash or a rebase of a change that was left to a person
+///   is recognised by its content (see [`Git::has_content_of`]);
 /// * delete the head branch at the remote: the change shows as closed;
 /// * push to the head branch: the change shows the new commit, and a merge
 ///   that expected the old one is declined;
@@ -282,29 +283,72 @@ impl LocalForge {
         }
 
         let head = git.remote_branch(repo, remote, &record.head)?;
-        match (&head, &base) {
+        // Whoever merges by hand often deletes the branch right after. What
+        // it held is then the last this repository saw of it.
+        let last = match &head {
+            Some(head) => Some(head.clone()),
+            None => git.tracking_head(repo, remote, &record.head)?,
+        };
+        let became = match (&last, &base) {
+            (Some(last), Some(base)) => self.became(record, last, base)?,
+            _ => None,
+        };
+        match (&head, became) {
+            (_, Some(RecordState::Merged)) => {
+                self.dispose(record, RecordState::Merged, None, None)?;
+            }
             (None, _) => self.dispose(record, RecordState::Closed, None, Some(HEAD_GONE))?,
-            // The base holds everything the head branch has. Either somebody
-            // merged the branch, or the branch was set back to a commit the
-            // base had all along.
-            (Some(head), Some(base)) if git.is_ancestor(repo, head, base)? => {
-                let opened_base: Oid =
-                    record
-                        .opened_base
-                        .parse()
-                        .map_err(|_| ForgeError::Corrupt {
-                            path: self.record_path(&record.head),
-                            reason: format!("{:?} is not a commit id", record.opened_base),
-                        })?;
-                if git.is_ancestor(repo, head, &opened_base)? {
-                    self.dispose(record, RecordState::Closed, None, Some(HEAD_EMPTY))?;
-                } else {
-                    self.dispose(record, RecordState::Merged, None, None)?;
-                }
+            (Some(_), Some(RecordState::Closed)) => {
+                self.dispose(record, RecordState::Closed, None, Some(HEAD_EMPTY))?;
             }
             _ => {}
         }
         Ok(head)
+    }
+
+    /// What somebody made of an open change with plain git, going by where
+    /// the base branch is now. `None` when the change is as open as it was.
+    fn became(
+        &self,
+        record: &Record,
+        head: &Oid,
+        base: &Oid,
+    ) -> Result<Option<RecordState>, ForgeError> {
+        let (git, repo) = (&*self.git, self.repo.as_path());
+        // The base holds everything the head branch has. Either somebody
+        // merged the branch, or the branch was set back to a commit the
+        // base had all along.
+        if git.is_ancestor(repo, head, base)? {
+            let opened_base: Oid = record
+                .opened_base
+                .parse()
+                .map_err(|_| ForgeError::Corrupt {
+                    path: self.record_path(&record.head),
+                    reason: format!("{:?} is not a commit id", record.opened_base),
+                })?;
+            return Ok(Some(if git.is_ancestor(repo, head, &opened_base)? {
+                RecordState::Closed
+            } else {
+                RecordState::Merged
+            }));
+        }
+        // A squash leaves no trace in the history, only in the content. It
+        // is looked for once the change lies with a person: until then
+        // nobody else has a reason to merge it, and equal content on the
+        // base branch is more likely another iteration's work.
+        if !record.flagged || base.as_str() == record.opened_base {
+            return Ok(None);
+        }
+        // Somebody may have pushed to the branch since it was fetched. A
+        // commit this repository does not have is nobody's ancestor.
+        if !git.is_ancestor(repo, head, head)?
+            && git.fetch_branch(repo, &self.remote, &record.head)?.as_ref() != Some(head)
+        {
+            return Ok(None);
+        }
+        Ok(git
+            .has_content_of(repo, base, head)?
+            .then_some(RecordState::Merged))
     }
 
     fn change(&self, record: &Record, head_commit: Option<Oid>) -> Result<Change, ForgeError> {

@@ -814,10 +814,30 @@ fn a_message_file_from_an_earlier_call_is_not_taken_for_this_calls() {
     assert!(!bench.out.join("build.2.last-message").exists());
     // The record is the second call's.
     assert_eq!(text(&second.files.prompt), "second prompt");
+    // And the first call's is still there to be read.
+    let earlier = |name: &str| bench.out.join(format!("build.2.earlier-{name}"));
+    assert_eq!(text(&earlier("1.prompt.md")), "first prompt");
+    assert_eq!(text(&earlier("1.last-message")), "First call.\n");
+    assert!(earlier("1.stdout").exists() && earlier("1.stderr").exists());
 
     // Without a reader and without a file there are no last words.
     let config = bench.agent(CODEX, &CODEX_ARGUMENTS);
     assert_eq!(bench.call(config, "third prompt").final_message, None);
+
+    // Each call moves those before it one further back, and the files of
+    // one call stay together: the second had no last words.
+    assert_eq!(text(&earlier("1.prompt.md")), "second prompt");
+    assert!(!earlier("1.last-message").exists());
+    assert_eq!(text(&earlier("2.prompt.md")), "first prompt");
+    assert_eq!(text(&earlier("2.last-message")), "First call.\n");
+
+    // Only the last few are kept, however often the work is taken up.
+    for prompt in ["fourth prompt", "fifth prompt"] {
+        bench.call(bench.agent(CODEX, &CODEX_ARGUMENTS), prompt);
+    }
+    assert_eq!(text(&earlier("3.prompt.md")), "second prompt");
+    assert!(!earlier("3.last-message").exists());
+    assert!(!earlier("4.prompt.md").exists());
 }
 
 #[test]

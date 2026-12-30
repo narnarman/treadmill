@@ -32,6 +32,7 @@ use treadmill_proc::Cancel;
 
 use crate::experiments::{ExperimentReport, ExperimentRun};
 use crate::gates::{GateError, GateReport, GateRun};
+use crate::names;
 
 /// Something outside the engine did not work.
 ///
@@ -199,14 +200,15 @@ pub struct Changed {
 }
 
 impl Changed {
-    /// The form the merge policy takes.
+    /// The form the merge policy of the iteration `iter` takes.
     #[must_use]
-    pub fn as_policy_input(&self) -> ChangedPath<'_> {
+    pub fn as_policy_input(&self, iter: u64) -> ChangedPath<'_> {
         ChangedPath {
             path: &self.path,
             change: self.change,
             lines: self.lines,
             nested_repository: self.nested_repository,
+            record: !self.nested_repository && names::is_record(&self.path, iter),
         }
     }
 }

@@ -299,7 +299,7 @@ fn simulate(choices: &[u8], policy: Policy) -> Result<CampaignState, TestCaseErr
                     .nearest_wait()
                     .expect("a campaign that waits has a wait");
                 prop_assert_eq!(wait.until, None);
-                record(&mut state, now, Event::WaitCleared { iter })?;
+                record(&mut state, now, Event::WaitCleared { iter, change: None })?;
             }
             Action::StartWait { until, .. } => {
                 // The pause after a failed iteration: it lies in the future
@@ -649,7 +649,7 @@ fn any_event() -> impl Strategy<Value = Event> {
                 reason: reason.into(),
                 iter,
             }),
-        prop::option::of(0_u64..4).prop_map(|iter| Event::WaitCleared { iter }),
+        prop::option::of(0_u64..4).prop_map(|iter| Event::WaitCleared { iter, change: None }),
         (0_u32..3).prop_map(|lanes| Event::LanesSet { lanes }),
         (0_u32..3).prop_map(|merged| Event::CampaignStalled { merged }),
         (

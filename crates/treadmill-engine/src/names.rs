@@ -156,6 +156,15 @@ pub fn is_bookkeeping(path: &str, iter: u64) -> bool {
     under(&iteration_dir(iter)) || under(BACKLOG_DIR) || path == LEARNINGS_FILE
 }
 
+/// Whether `path` is a document the engine writes about the iteration
+/// `iter`: its plan in both forms and its report. Narrower than
+/// [`is_bookkeeping`]: what an agent adds to the backlog, to the lessons or
+/// beside these documents is its own work.
+#[must_use]
+pub fn is_record(path: &str, iter: u64) -> bool {
+    path == plan_file(iter) || path == plan_doc(iter) || path == report_file(iter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +224,13 @@ mod tests {
             "docs/.treadmill/LEARNINGS.md",
         ] {
             assert!(!is_bookkeeping(path, 7), "{path}");
+            assert!(!is_record(path, 7), "{path}");
         }
+        for name in ["plan.json", "plan.md", "report.md"] {
+            assert!(is_record(&format!("{}/{name}", iteration_dir(7)), 7));
+            assert!(!is_record(&format!("{}/{name}", iteration_dir(8)), 7));
+        }
+        assert!(!is_record(".treadmill/iterations/000007/notes/more.md", 7));
+        assert!(!is_record(".treadmill/backlog/0001-dice.md", 7));
     }
 }

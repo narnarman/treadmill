@@ -1520,6 +1520,100 @@ fn a_builder_that_deletes_tests_is_left_to_a_person() {
     assert_eq!(bench.outcomes(), ["escalated", "merged"]);
     assert_eq!(bench.change(1)["state"], "merged");
     bench.assert_tidy(&[], &[]);
+
+    // What the person decided is told wherever the iteration is.
+    assert_eq!(bench.totals()["escalated"], 1);
+    assert_eq!(bench.totals()["escalated_merged"], 1);
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains("1 escalated (a person has merged 1)"),
+        "{status}"
+    );
+    let history = bench.ok(&["history"]).stdout;
+    assert!(history.contains("escalated, then merged"), "{history}");
+    let one = bench.ok(&["history", "--iter", "1"]).stdout;
+    assert!(one.contains("after:    a person decided: merged"), "{one}");
+    let report = bench.ok(&["report"]).stdout;
+    assert!(
+        report.contains("escalated      1   50% (a person has merged 1)"),
+        "{report}"
+    );
+    let summary = bench.run_file(1, "summary.json");
+    assert!(
+        summary.contains("left for a person, who merged it"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn a_change_that_a_person_squashed_before_anyone_looked_is_on_record_as_merged() {
+    let bench = Bench::new(&Cast::builder("cheater"));
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["escalated"]);
+
+    // No tick has noted yet that it waits. The person squashes the change
+    // with plain git and deletes its branch.
+    let remote = bench.remote();
+    let tree = "refs/heads/treadmill/i000001^{tree}";
+    let squashed = bench.git(
+        &remote,
+        &[
+            "-c",
+            "user.name=Somebody",
+            "-c",
+            "user.email=somebody@example.com",
+            "commit-tree",
+            "-p",
+            "refs/heads/main",
+            "-m",
+            "All in one",
+            tree,
+        ],
+    );
+    bench.git(&remote, &["update-ref", "refs/heads/main", squashed.trim()]);
+    bench.git(
+        &remote,
+        &["update-ref", "-d", "refs/heads/treadmill/i000001"],
+    );
+
+    bench.ok(&["tick", "--max-iterations", "1"]);
+    assert_eq!(bench.outcomes(), ["escalated", "merged"]);
+    assert_eq!(bench.change(1)["state"], "merged");
+    assert_eq!(bench.totals()["escalated_merged"], 1);
+    bench.assert_tidy(&[], &[]);
+}
+
+#[test]
+fn status_and_tick_say_how_much_of_the_budget_is_used() {
+    let bench = Bench::new(&Cast {
+        measures: "[budget.daily]\niterations = 3\n[budget.total]\nagent_runs = 100\n",
+        ..Cast::all("good")
+    });
+    let tick = bench.ok(&["tick", "--max-iterations", "2"]).stdout;
+    assert!(
+        tick.contains("used: last 24 hours: 2 of 3 iterations\n"),
+        "{tick}"
+    );
+    assert!(
+        tick.contains("used: in all: ") && tick.contains(" of 100 agent runs\n"),
+        "{tick}"
+    );
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains("\nbudget      last 24 hours: 2 of 3 iterations\n            in all: "),
+        "{status}"
+    );
+
+    bench.ok(&["tick"]);
+    let status = bench.ok(&["status"]).stdout;
+    assert!(
+        status.contains("last 24 hours: 3 of 3 iterations (used up)"),
+        "{status}"
+    );
+    let json: Value = serde_json::from_str(&bench.ok(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(json["budget"][0]["scope"], "daily");
+    assert_eq!(json["budget"][0]["used"]["iterations"], 3);
+    assert_eq!(json["budget"][0]["limits"]["iterations"], 3);
 }
 
 #[test]
@@ -4278,6 +4372,9 @@ fn an_undoing_the_engine_may_not_merge_waits_for_a_person_on_github() {
     assert!(bench.on_base("src/task-000001.txt").is_none());
     assert!(bench.on_base("src/task-000002.txt").is_some());
     bench.assert_tidy(&[], &[]);
+    assert_eq!(bench.totals()["escalated_reverted"], 1);
+    let history = bench.ok(&["history"]).stdout;
+    assert!(history.contains("escalated, then reverted"), "{history}");
 }
 
 /// [`github_bench`] for a campaign that is steered from the issue `issue`.

@@ -16,6 +16,7 @@ use treadmill_engine::names;
 use treadmill_engine::ports::{StopAction, StopRequest};
 use treadmill_ledger::{Error as LedgerError, Head, RunLock, ScanReport, scan_anchored};
 
+use crate::budget::{self, Used};
 use crate::campaign::{
     AnchorPolicy, Campaign, Layout, OpenNotes, read_anchor, read_snapshot, replay_into,
     replay_read_only,
@@ -27,6 +28,7 @@ use crate::cli::{
 use crate::engine;
 use crate::error::CliError;
 use crate::heartbeat::{self, Beat};
+use crate::history::decided_since;
 use crate::journal::Level;
 use crate::paths::{Env, resolve_state_dir, validate_campaign_name};
 
@@ -525,6 +527,7 @@ fn status(
     };
     let next = decide(&state, now, &policy);
     let request = control::read_request(layout.root());
+    let used = budget::used(&state, &policy.budget, now);
 
     if as_json {
         return io.json(&json!({
@@ -542,6 +545,7 @@ fn status(
                 "torn_tail_bytes": report.torn_tail.as_ref().map_or(0, |tail| tail.bytes),
             },
             "state": state,
+            "budget": used,
             "heartbeat": heartbeat::read(layout.root()),
             "next": next,
             "warnings": warnings,
@@ -554,6 +558,7 @@ fn status(
         engine_pid,
         request: request.as_ref(),
         beat: beat.as_ref(),
+        used: &used,
     };
     for line in render_status(&state, &report, &seen, &next) {
         io.say(format_args!("{line}"))?;
@@ -577,6 +582,7 @@ struct Seen<'a> {
     engine_pid: Option<u32>,
     request: Option<&'a StopRequest>,
     beat: Option<&'a Beat>,
+    used: &'a [Used],
 }
 
 pub(crate) fn plural(count: u64, one: &str, many: &str) -> String {
@@ -931,16 +937,24 @@ fn render_status(
             ),
         );
     }
+    for (at, budget) in seen.used.iter().enumerate() {
+        row(if at == 0 { "budget" } else { "" }, budget.line());
+    }
     let totals = state.totals;
     row(
         "finished",
         format!(
-            "{}: {} merged, {} rejected, {} abandoned, {} escalated{}",
+            "{}: {} merged, {} rejected, {} abandoned, {} escalated{}{}",
             plural(totals.iterations, "iteration", "iterations"),
             totals.merged,
             totals.rejected,
             totals.abandoned,
             totals.escalated,
+            decided_since(
+                totals.escalated_merged,
+                totals.escalated_closed,
+                totals.escalated_reverted
+            ),
             after_merge_totals(totals.reverted, totals.broken)
         ),
     );

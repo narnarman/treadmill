@@ -1192,7 +1192,7 @@ impl Run<'_, '_> {
                     let changed = run.world.workspace.diff(&base, &head)?;
                     let paths: Vec<_> = changed
                         .iter()
-                        .map(crate::ports::Changed::as_policy_input)
+                        .map(|changed| changed.as_policy_input(iter))
                         .collect();
                     let decision = evaluate(
                         &run.loaded()?.config.merge,

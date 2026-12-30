@@ -38,6 +38,7 @@ use treadmill_ledger::RunLock;
 use treadmill_proc::{Bounds, Bwrap, Cancel, Sandbox};
 
 use crate::alert::{WEBHOOK_ENV, Webhook};
+use crate::budget::{self, Used};
 use crate::campaign::{AnchorPolicy, Campaign, Layout, replay_into};
 use crate::cli::TickArgs;
 use crate::commands::{Io, check_name, describe_halt, plural, report_open_notes};
@@ -750,7 +751,20 @@ pub(crate) fn tick_under(
     // tick itself ended well: the records are made.
     send_alerts(layout, &mut campaign, io);
     let report = result.map_err(from_engine)?;
-    show_tick(&report, campaign.state(), args.json, io)?;
+    // The limits are for the reader's information here. Where they cannot
+    // be read, the tick has said so in its own words.
+    let used = policy_on_disk(layout, campaign.state())
+        .ok()
+        .flatten()
+        .map(|policy| {
+            budget::used(
+                campaign.state(),
+                &policy.budget,
+                treadmill_engine::ports::Host::now(&parts.host),
+            )
+        })
+        .unwrap_or_default();
+    show_tick(&report, campaign.state(), &used, args.json, io)?;
     // Said on standard error either way: a timer's log keeps it.
     for warning in &report.warnings {
         io.note(format_args!("warning: {warning}"));
@@ -784,12 +798,14 @@ pub(crate) fn tick_under(
 fn show_tick(
     report: &TickReport,
     state: &CampaignState,
+    used: &[Used],
     as_json: bool,
     io: &mut Io<'_>,
 ) -> Result<(), CliError> {
     if as_json {
         return io.json(&json!({
             "end": report.end,
+            "budget": used,
             "iterations": report.iterations,
             "records": report.records,
             "trouble": report.trouble,
@@ -804,6 +820,9 @@ fn show_tick(
         plural(report.iterations, "iteration", "iterations"),
         plural(report.records, "record", "records"),
     ))?;
+    for budget in used {
+        io.say(format_args!("used: {}", budget.line()))?;
+    }
     io.say(format_args!("now:  {}", describe_end(&report.end, state)))
 }
 
