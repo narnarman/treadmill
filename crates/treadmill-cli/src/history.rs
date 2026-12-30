@@ -107,6 +107,9 @@ pub(crate) struct Row {
     /// words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) decided: Option<String>,
+    /// What a person made of the change that was left to them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) by_a_person: Option<Disposition>,
     /// How many builds were sent back to the builder.
     pub(crate) sent_back: u32,
     /// How the builder's last call ended, when it did not run to its end.
@@ -207,6 +210,7 @@ impl Chronicle {
                 title: None,
                 failure: None,
                 decided: None,
+                by_a_person: None,
                 sent_back: 0,
                 cut_short: None,
                 spent: Usage::ZERO,
@@ -347,7 +351,12 @@ impl Chronicle {
                     });
                 }
             }
-            Event::WaitCleared { iter } => {
+            Event::WaitCleared { iter, change } => {
+                if let (Some(iter), Some(change)) = (iter, change)
+                    && let Some(row) = self.row(*iter)
+                {
+                    row.by_a_person = Some(*change);
+                }
                 let iter = match iter {
                     None if self.open_wait(None).is_none() => self.last_iter(),
                     iter => *iter,
@@ -420,7 +429,7 @@ fn minute(at: Timestamp) -> String {
 }
 
 /// `1.2M`, `15k`, `980`.
-fn count(value: u64) -> String {
+pub(crate) fn count(value: u64) -> String {
     match value {
         0..1_000 => value.to_string(),
         // Rounded, and so is the place where the next form begins.
@@ -525,9 +534,18 @@ fn what(row: &Row) -> String {
     }
 }
 
+/// What a person made of the change, as a word: `merged` or `closed`. For
+/// a merge the engine wanted undone, `reverted`.
+fn by_a_person(row: &Row) -> Option<String> {
+    row.by_a_person.map(|change| snake(&change))
+}
+
 fn ended(row: &Row) -> String {
     match row.outcome {
-        Some(outcome) => outcome.as_str().to_owned(),
+        Some(outcome) => match by_a_person(row) {
+            Some(change) => format!("{}, then {change}", outcome.as_str()),
+            None => outcome.as_str().to_owned(),
+        },
         None => match row.phases.last() {
             Some(run) if run.finished_at.is_none() => format!("open, in {}", run.phase),
             _ => "open".to_owned(),
@@ -672,6 +690,9 @@ fn render_one(row: &Row, io: &mut Io<'_>) -> Result<(), CliError> {
     {
         io.say(format_args!("  decided:  {decided}"))?;
     }
+    if let Some(change) = by_a_person(row) {
+        io.say(format_args!("  after:    a person decided: {change}"))?;
+    }
     if row.sent_back > 0 {
         io.say(format_args!(
             "  again:    {} sent back to the builder",
@@ -766,6 +787,9 @@ pub(crate) struct Report {
     /// How they ended, by outcome. Outcomes that did not happen are left
     /// out.
     pub(crate) outcomes: BTreeMap<String, u64>,
+    /// What people have made of the escalated ones among them so far.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) escalated: BTreeMap<String, u64>,
     /// Why those that were not merged failed: phase, reason, how many.
     pub(crate) failures: Vec<(Phase, FailureKind, u64)>,
     /// Iterations that are open at the end of the period.
@@ -799,10 +823,16 @@ impl Report {
             .collect();
 
         let mut outcomes = BTreeMap::new();
+        let mut escalated = BTreeMap::new();
         let mut failures: Vec<(Phase, FailureKind, u64)> = Vec::new();
         for row in &finished {
             let Some(outcome) = row.outcome else { continue };
             *outcomes.entry(outcome.as_str().to_owned()).or_insert(0) += 1;
+            if outcome == IterationOutcome::Escalated
+                && let Some(change) = by_a_person(row)
+            {
+                *escalated.entry(change).or_insert(0) += 1;
+            }
             if outcome != IterationOutcome::Merged
                 && let Some(failure) = &row.failure
             {
@@ -868,6 +898,7 @@ impl Report {
             until,
             finished: finished.len() as u64,
             outcomes,
+            escalated,
             failures,
             open: chronicle
                 .rows
@@ -894,6 +925,21 @@ impl Report {
                 .count() as u64,
             warnings: Vec::new(),
         }
+    }
+}
+
+/// ` (a person has merged 2, closed 1)`, or nothing when nobody has decided
+/// about an escalated change yet.
+pub(crate) fn decided_since(merged: u64, closed: u64, undone: u64) -> String {
+    let parts: Vec<String> = [("merged", merged), ("closed", closed), ("undone", undone)]
+        .into_iter()
+        .filter(|(_, times)| *times > 0)
+        .map(|(what, times)| format!("{what} {times}"))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" (a person has {})", parts.join(", "))
     }
 }
 
@@ -987,8 +1033,14 @@ pub(crate) fn report(
         }
     ))?;
     for (outcome, times) in &report.outcomes {
+        let decided = if outcome == IterationOutcome::Escalated.as_str() {
+            let times = |change: &str| report.escalated.get(change).copied().unwrap_or(0);
+            decided_since(times("merged"), times("closed"), times("reverted"))
+        } else {
+            String::new()
+        };
         io.say(format_args!(
-            "  {outcome:<10} {times:>5}  {:>3}%",
+            "  {outcome:<10} {times:>5}  {:>3}%{decided}",
             (times * 100 + report.finished / 2) / report.finished.max(1)
         ))?;
     }
@@ -1009,7 +1061,9 @@ pub(crate) fn report(
         "spent: {}",
         usage_line(&report.spent, report.estimated)
     ))?;
-    let merged = report.outcomes.get("merged").copied().unwrap_or(0);
+    // A change a person took is in the base branch like any other.
+    let merged = report.outcomes.get("merged").copied().unwrap_or(0)
+        + report.escalated.get("merged").copied().unwrap_or(0);
     if merged > 0 && !report.spent.is_zero() {
         io.say(format_args!(
             "  for each merged change: {} of process time, {} tokens, {}",
@@ -1175,7 +1229,13 @@ mod tests {
                 iter: None,
             },
         );
-        tell(52, Event::WaitCleared { iter: None });
+        tell(
+            52,
+            Event::WaitCleared {
+                iter: None,
+                change: None,
+            },
+        );
         tell(60, Event::IterationStarted { iter: 2 });
         tell(
             60,
@@ -1239,7 +1299,13 @@ mod tests {
                     iter: None,
                 },
             );
-            told.take(at(9), &Event::WaitCleared { iter: cleared });
+            told.take(
+                at(9),
+                &Event::WaitCleared {
+                    iter: cleared,
+                    change: None,
+                },
+            );
             assert_eq!(told.waits.len(), 1);
             assert_eq!(told.waits[0].iter, Some(3));
             assert_eq!(told.waits[0].ended_at, Some(at(9)), "{cleared:?}");
@@ -1257,8 +1323,20 @@ mod tests {
         told.take(at(0), &set(1, "human_review"));
         told.take(at(5), &set(2, "rate_limit"));
         told.take(at(6), &set(1, "human_review"));
-        told.take(at(15), &Event::WaitCleared { iter: Some(2) });
-        told.take(at(20), &Event::WaitCleared { iter: Some(1) });
+        told.take(
+            at(15),
+            &Event::WaitCleared {
+                iter: Some(2),
+                change: None,
+            },
+        );
+        told.take(
+            at(20),
+            &Event::WaitCleared {
+                iter: Some(1),
+                change: None,
+            },
+        );
         let waits: Vec<_> = told
             .waits
             .iter()

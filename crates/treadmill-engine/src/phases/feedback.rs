@@ -697,7 +697,7 @@ impl Run<'_, '_> {
             accepted.plan.item
         );
         let committed = self.step(iter, "feedback.commit", json!({}), |run| {
-            let commit = run.world.workspace.commit(iter, &message)?;
+            let commit = run.world.workspace.commit(iter, &judged, &message)?;
             Ok(json!({"commit": commit.as_str()}))
         })?;
         let Some(head) = oid_of(&committed, "commit") else {
@@ -1192,7 +1192,7 @@ impl Run<'_, '_> {
                     let changed = run.world.workspace.diff(&base, &head)?;
                     let paths: Vec<_> = changed
                         .iter()
-                        .map(crate::ports::Changed::as_policy_input)
+                        .map(|changed| changed.as_policy_input(iter))
                         .collect();
                     let decision = evaluate(
                         &run.loaded()?.config.merge,
@@ -1867,7 +1867,7 @@ impl Run<'_, '_> {
                     return Ok(json!({"kept": false}));
                 }
                 workspace.ensure_tree(iter, &base)?;
-                let commit = workspace.commit(iter, &message)?;
+                let commit = workspace.commit(iter, &base, &message)?;
                 // With nothing in the tree the branch is still where it
                 // started, and there is nothing on it to keep.
                 Ok(json!({"kept": commit != base, "commit": commit.as_str()}))

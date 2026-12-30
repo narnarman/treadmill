@@ -579,7 +579,15 @@ fn a_usage_limit_of_one_iteration_holds_up_no_other() {
     let events = run.ledger.events.as_ref().unwrap();
     let at = |wanted: &dyn Fn(&Event) -> bool| events.iter().position(wanted).unwrap();
     let set = at(&|event| matches!(event, Event::WaitSet { iter: Some(1), .. }));
-    let cleared = at(&|event| matches!(event, Event::WaitCleared { iter: Some(1) }));
+    let cleared = at(&|event| {
+        matches!(
+            event,
+            Event::WaitCleared {
+                iter: Some(1),
+                change: None
+            }
+        )
+    });
     assert!(
         events[set..cleared]
             .iter()

@@ -849,6 +849,125 @@ fn a_person_who_merges_by_hand_is_noticed() {
     );
 }
 
+/// Somebody takes the content of the head branch into `main` as one commit
+/// and pushes it.
+fn squash_by_hand(fixture: &Fixture) {
+    let seed = fixture.seed();
+    fixture.raw(&seed, &["pull", "--quiet", "--ff-only", "origin", "main"]);
+    fixture.raw(&seed, &["fetch", "--quiet", "origin", HEAD]);
+    fixture.raw(&seed, &["merge", "--quiet", "--squash", "FETCH_HEAD"]);
+    fixture.raw(&seed, &["commit", "--quiet", "-m", "All in one"]);
+    fixture.raw(&seed, &["push", "--quiet", "origin", "main"]);
+}
+
+#[test]
+fn a_person_who_squashes_a_change_left_to_them_is_noticed() {
+    let fixture = Fixture::new();
+    fixture.work(HEAD, "a.txt");
+    fixture.work(HEAD, "b.txt");
+    fixture.open(HEAD, false);
+    fixture.forge.flag(&id(HEAD)).unwrap();
+
+    // Work of others is not the change, also when the base has moved.
+    fixture.others_push("theirs.txt");
+    assert_eq!(fixture.find(HEAD).state, ChangeState::Open);
+
+    squash_by_hand(&fixture);
+    // What comes on top does not hide it.
+    fixture.others_push("a.txt");
+    assert_eq!(
+        fixture.find(HEAD).state,
+        ChangeState::Merged { commit: None }
+    );
+}
+
+#[test]
+fn a_squash_is_noticed_when_the_branch_was_deleted_after_it() {
+    let fixture = Fixture::new();
+    fixture.work(HEAD, "a.txt");
+    fixture.open(HEAD, false);
+    fixture.forge.flag(&id(HEAD)).unwrap();
+    squash_by_hand(&fixture);
+    let seed = fixture.seed();
+    fixture.raw(&seed, &["push", "--quiet", "origin", &format!(":{HEAD}")]);
+
+    let change = fixture.find(HEAD);
+    assert_eq!(change.state, ChangeState::Merged { commit: None });
+    assert_eq!(change.head_commit, None);
+}
+
+#[test]
+fn a_squash_of_what_a_person_pushed_to_the_branch_is_noticed() {
+    let fixture = Fixture::new();
+    fixture.work(HEAD, "a.txt");
+    fixture.open(HEAD, false);
+    fixture.forge.flag(&id(HEAD)).unwrap();
+
+    let seed = fixture.seed();
+    fixture.raw(&seed, &["fetch", "--quiet", "origin", HEAD]);
+    fixture.raw(&seed, &["checkout", "--quiet", "-b", "mine", "FETCH_HEAD"]);
+    fs::write(seed.join("mine.txt"), "one more\n").unwrap();
+    fixture.raw(&seed, &["add", "--all"]);
+    fixture.raw(&seed, &["commit", "--quiet", "-m", "One more"]);
+    fixture.raw(
+        &seed,
+        &["push", "--quiet", "origin", &format!("mine:{HEAD}")],
+    );
+    fixture.raw(&seed, &["checkout", "--quiet", "main"]);
+    squash_by_hand(&fixture);
+
+    assert_eq!(
+        fixture.find(HEAD).state,
+        ChangeState::Merged { commit: None }
+    );
+}
+
+#[test]
+fn half_of_a_change_and_equal_work_of_others_are_not_a_merge() {
+    // One of its two files is in the base branch: the change is open.
+    let fixture = Fixture::new();
+    fixture.work(HEAD, "a.txt");
+    let first = fixture.git.head(&fixture.tree(HEAD)).unwrap();
+    fixture.work(HEAD, "b.txt");
+    fixture.open(HEAD, false);
+    fixture.forge.flag(&id(HEAD)).unwrap();
+    let seed = fixture.seed();
+    fixture.raw(&seed, &["fetch", "--quiet", "origin", HEAD]);
+    fixture.raw(&seed, &["cherry-pick", first.as_str()]);
+    fs::write(seed.join("c.txt"), "theirs\n").unwrap();
+    fixture.raw(&seed, &["add", "--all"]);
+    fixture.raw(&seed, &["commit", "--quiet", "--amend", "-m", "Half"]);
+    fixture.raw(&seed, &["push", "--quiet", "origin", "main"]);
+    assert_eq!(fixture.find(HEAD).state, ChangeState::Open);
+
+    // Nobody was asked about this one, so the same content came from
+    // somewhere else, and the engine finds that out by itself.
+    let fixture = Fixture::new();
+    fixture.work(HEAD, "a.txt");
+    fixture.open(HEAD, false);
+    squash_by_hand(&fixture);
+    assert_eq!(fixture.find(HEAD).state, ChangeState::Open);
+}
+
+#[test]
+fn a_branch_that_was_merged_and_deleted_shows_as_merged() {
+    let fixture = Fixture::new();
+    fixture.work(HEAD, "a.txt");
+    fixture.open(HEAD, false);
+    let seed = fixture.seed();
+    fixture.raw(&seed, &["fetch", "--quiet", "origin", HEAD]);
+    fixture.raw(
+        &seed,
+        &["merge", "--quiet", "--no-ff", "-m", "By hand", "FETCH_HEAD"],
+    );
+    fixture.raw(&seed, &["push", "--quiet", "origin", "main"]);
+    fixture.raw(&seed, &["push", "--quiet", "origin", &format!(":{HEAD}")]);
+    assert_eq!(
+        fixture.find(HEAD).state,
+        ChangeState::Merged { commit: None }
+    );
+}
+
 #[test]
 fn a_deleted_head_branch_closes_the_change() {
     let fixture = Fixture::new();

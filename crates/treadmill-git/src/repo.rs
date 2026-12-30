@@ -1,11 +1,15 @@
 //! Repositories, refs and remotes.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
 use crate::name::{Oid, branch_ref, is_valid_branch_name};
 use crate::run::{Git, Reach};
+
+/// How many steps back [`Git::has_content_of`] looks.
+pub(crate) const MAX_WALKED: u32 = 100;
 
 /// What a push did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,6 +323,88 @@ impl Git {
         self.optional_oid(repo, &["merge-base", one.as_str(), other.as_str()])
     }
 
+    /// Whether `base` was given the content of `head` without its commits, as
+    /// a squash or a rebase does: at some point on the way from the best
+    /// common ancestor to `base`, every path that `head` changed since that
+    /// ancestor was as `head` has it.
+    ///
+    /// False when `head` changed nothing, when what was taken in was altered
+    /// on the way, and when `base` had other changes to one of the same
+    /// files: nothing then shows that the work is in there. Only the last
+    /// hundred steps of `base` are looked at.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a commit is not in the repository or git
+    /// fails.
+    pub fn has_content_of(&self, repo: &Path, base: &Oid, head: &Oid) -> Result<bool, Error> {
+        let Some(fork) = self.merge_base(repo, base, head)? else {
+            return Ok(false);
+        };
+        let wanted = self.entries(repo, &fork, head)?;
+        if wanted.is_empty() {
+            return Ok(false);
+        }
+        let range = format!("{fork}..{base}");
+        let most = format!("--max-count={MAX_WALKED}");
+        let output = self.run_ok(
+            repo,
+            &["rev-list", "--first-parent", &most, &range, "--"],
+            Reach::Local,
+        )?;
+        for line in output.text().lines() {
+            let step: Oid = line
+                .parse()
+                .map_err(|_| output.unexpected("not a list of commits"))?;
+            let there = self.entries(repo, &fork, &step)?;
+            if wanted
+                .iter()
+                .all(|(path, entry)| there.get(path) == Some(entry))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The paths that differ between two commits, each with the mode and
+    /// the object it has in `to`.
+    fn entries(
+        &self,
+        repo: &Path,
+        from: &Oid,
+        to: &Oid,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
+        let output = self.run_ok(
+            repo,
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--raw",
+                "--no-renames",
+                "--no-abbrev",
+                from.as_str(),
+                to.as_str(),
+                "--",
+            ],
+            Reach::Local,
+        )?;
+        let unexpected = || output.unexpected("not a list of changes");
+        let mut entries = BTreeMap::new();
+        let mut tokens = output.stdout.split(|byte| *byte == 0);
+        while let Some(record) = tokens.next().filter(|token| !token.is_empty()) {
+            // `:<old mode> <new mode> <old object> <new object> <status>`
+            let mut fields = record.split(|byte| *byte == b' ');
+            let (Some(mode), Some(object)) = (fields.nth(1), fields.nth(1)) else {
+                return Err(unexpected());
+            };
+            let path = tokens.next().ok_or_else(unexpected)?;
+            entries.insert(path.to_vec(), [mode, object].join(&b' '));
+        }
+        Ok(entries)
+    }
+
     /// The content of a file as it is in a commit or a tree, or `None` when
     /// there is no file at that path. A directory is not a file, and neither
     /// is the commit of another repository. For a symbolic link the content
@@ -350,6 +436,26 @@ impl Git {
         }
         let output = self.run_ok(repo, &["cat-file", "blob", blob.as_str()], Reach::Local)?;
         Ok(Some(output.stdout))
+    }
+
+    /// How many bytes [`read_file`](Self::read_file) would return for the
+    /// same file, or `None` where it returns `None`. The content is not
+    /// read: git fails to hand over a file that is larger than what is kept
+    /// of its output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git fails.
+    pub fn file_size(&self, repo: &Path, commit: &Oid, path: &str) -> Result<Option<u64>, Error> {
+        let object = format!("{commit}:{path}");
+        let kind = self.run(repo, &["cat-file", "-t", &object], Reach::Local)?;
+        if kind.code != 0 || kind.text() != "blob" {
+            return Ok(None);
+        }
+        let output = self.run_ok(repo, &["cat-file", "-s", &object], Reach::Local)?;
+        let size = output.text().parse();
+        size.map(Some)
+            .map_err(|_| output.unexpected("not a number of bytes"))
     }
 
     /// Asks the remote what its branch points at right now.

@@ -264,9 +264,9 @@ pub struct MergeConfig {
     /// Who merges.
     pub mode: MergeMode,
     /// Most lines, added and deleted together, that are merged without a
-    /// person.
+    /// person. The engine's own documents about the iteration do not count.
     pub max_changed_lines: u64,
-    /// Most files that are merged without a person.
+    /// Most files that are merged without a person, counted the same way.
     pub max_changed_files: u64,
     /// Most bytes a file that is not text may have. A change with a larger
     /// one is not pushed at all (see [`crate::refused_file`]).
@@ -503,6 +503,11 @@ pub struct ChangedPath<'a> {
     /// True when the path is another repository recorded as a pointer: its
     /// files are not part of the change and nobody measured them.
     pub nested_repository: bool,
+    /// True when the path is a document the engine keeps about the
+    /// iteration, such as its plan. How large the work is does not depend
+    /// on it, so the size limits leave it out. Everything else holds for it
+    /// as for any path.
+    pub record: bool,
 }
 
 /// What the engine measured about a change.
@@ -774,9 +779,8 @@ pub fn evaluate(config: &MergeConfig, input: &MergeInput<'_>) -> MergeDecision {
         });
     }
 
-    let lines = input
-        .paths
-        .iter()
+    let counted = || input.paths.iter().filter(|changed| !changed.record);
+    let lines = counted()
         .filter_map(|changed| changed.lines)
         .fold(0_u64, |sum, (added, deleted)| {
             sum.saturating_add(added).saturating_add(deleted)
@@ -787,7 +791,7 @@ pub fn evaluate(config: &MergeConfig, input: &MergeInput<'_>) -> MergeDecision {
             limit: config.max_changed_lines,
         });
     }
-    let files = input.paths.len() as u64;
+    let files = counted().count() as u64;
     if files > config.max_changed_files {
         concerns.push(Concern::TooManyFiles {
             files,
@@ -826,6 +830,7 @@ mod tests {
             change: PathChange::Modified,
             lines: Some((added, deleted)),
             nested_repository: false,
+            record: false,
         }
     }
 
@@ -835,6 +840,7 @@ mod tests {
             change: PathChange::Deleted,
             lines: Some((0, 10)),
             nested_repository: false,
+            record: false,
         }
     }
 
@@ -1159,9 +1165,24 @@ mod tests {
                 change: PathChange::Added,
                 lines: None,
                 nested_repository: false,
+                record: false,
             },
         ];
         assert_eq!(decide(&config, &at_limit), MergeDecision::Merge);
+
+        // What the engine writes about the iteration is not work.
+        let record = |path: &'static str| ChangedPath {
+            record: true,
+            ..modified(path, 90, 0)
+        };
+        let with_records = [
+            at_limit[0],
+            at_limit[1],
+            at_limit[2],
+            record(".treadmill/iterations/000007/plan.json"),
+            record(".treadmill/iterations/000007/report.md"),
+        ];
+        assert_eq!(decide(&config, &with_records), MergeDecision::Merge);
 
         let one_line_more = [modified("a", 60, 0), modified("b", 1, 40)];
         assert_eq!(
@@ -1199,6 +1220,7 @@ mod tests {
             change: PathChange::Added,
             lines: None,
             nested_repository: true,
+            record: false,
         }];
         assert_eq!(
             concerns(decide(&auto(), &paths)),
@@ -1237,6 +1259,7 @@ mod tests {
                 change: PathChange::Added,
                 lines: Some((20, 0)),
                 nested_repository: false,
+                record: false,
             },
             deleted("src/old.rs"),
         ];

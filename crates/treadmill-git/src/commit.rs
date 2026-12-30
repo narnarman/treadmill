@@ -297,8 +297,9 @@ impl Git {
     }
 
     /// Commits the content `tree`, an id that [`stage_all`](Self::stage_all)
-    /// returned earlier, on the branch of the working tree. Files that were
-    /// written to the working tree since then are not part of the commit.
+    /// returned earlier, on the branch of the working tree, as the one
+    /// commit that follows `parent`. Files that were written to the working
+    /// tree since then are not part of the commit.
     ///
     /// This is how what was judged becomes what is committed: the gates run
     /// between the look at the tree and the commit, and whatever they leave
@@ -306,23 +307,50 @@ impl Git {
     /// its commit; [`restore_worktree`](Self::restore_worktree) makes them
     /// equal.
     ///
-    /// Safe to repeat: when the branch already ends in a commit with this
-    /// content, that commit is returned with `created: false`.
+    /// Whatever else was committed on the branch after `parent` is left out
+    /// of its history. A program that ran in the tree may have made commits
+    /// of its own, and what those held in between was looked at by nobody:
+    /// only the content that was handed over is what is asked for here.
+    ///
+    /// Safe to repeat: when the branch already ends in this commit, it is
+    /// returned with `created: false`. When `parent` has this content there
+    /// is nothing to commit, and `parent` is what the branch ends in.
     ///
     /// # Errors
     ///
-    /// Returns an error when the repository does not have the tree, the
-    /// message is empty, or git fails.
+    /// Returns an error when the repository does not have the tree or the
+    /// parent, the message is empty, or git fails.
     pub fn commit_snapshot(
         &self,
         worktree: &Path,
         tree: &Oid,
+        parent: &Oid,
         message: &str,
     ) -> Result<Committed, Error> {
         let head = self.head(worktree)?;
-        if *tree == self.tree_of(worktree, &head)? {
+        if *tree == self.tree_of(worktree, &head)?
+            && self.parents(worktree, &head)? == [parent.clone()]
+            && self.message(worktree, &head)?.trim_end() == message.trim_end()
+        {
             return Ok(Committed {
                 commit: head,
+                created: false,
+            });
+        }
+        if self.merge_in_progress(worktree)? {
+            // Forgets the merge and leaves index and files alone.
+            self.run_ok(worktree, &["merge", "--quit"], Reach::Local)?;
+        }
+        if head != *parent {
+            self.run_ok(
+                worktree,
+                &["reset", "--quiet", "--soft", parent.as_str()],
+                Reach::Local,
+            )?;
+        }
+        if *tree == self.tree_of(worktree, parent)? {
+            return Ok(Committed {
+                commit: parent.clone(),
                 created: false,
             });
         }
@@ -583,6 +611,16 @@ impl Git {
             Reach::Local,
         )?;
         Ok(output.text().trim().to_owned())
+    }
+
+    /// The whole message of `commit`.
+    fn message(&self, repo: &Path, commit: &Oid) -> Result<String, Error> {
+        let output = self.run_ok(
+            repo,
+            &["log", "--max-count=1", "--format=%B", commit.as_str()],
+            Reach::Local,
+        )?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Makes the commit that undoes `commit`: it comes right after `commit`

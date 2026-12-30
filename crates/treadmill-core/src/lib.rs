@@ -83,8 +83,8 @@ pub use event::{
     WAIT_REVIEW, WAIT_STOP, waits_for_a_person,
 };
 pub use files::{
-    EXECUTABLE_RULE, FileSeen, LARGE_BINARY_RULE, SYMLINK_RULE, is_binary, is_executable,
-    leaves_the_repository, refused_file,
+    EXECUTABLE_RULE, FileSeen, LARGE_BINARY_RULE, SYMLINK_RULE, TOO_LARGE_RULE, is_binary,
+    is_executable, leaves_the_repository, refused_file,
 };
 pub use fingerprint::{Fingerprint, ParseFingerprintError};
 pub use headway::{DEFAULT_STALL_AFTER, Headway, Mark, STANDING_FIELD, Standing};
@@ -113,8 +113,8 @@ pub use progress::{
 };
 pub use secrets::{
     KNOWN_SECRET_RULE, MASKED_LINE, MASKED_REST, MAX_FINDINGS, MIN_KNOWN_SECRET_LEN,
-    REMOVED_SECRET, SecretFinding, address_holds_credential, mask_secrets, scan_secrets,
-    scrub_secrets,
+    REMOVED_SECRET, SecretFinding, address_holds_credential, mask_secrets, new_secrets,
+    scan_secrets, scrub_secrets,
 };
 pub use select::{
     Candidates, DEFAULT_ITEM_MAX_ATTEMPTS, DEFAULT_KIND_MAX_STREAK, DEFAULT_STREAK_KINDS,

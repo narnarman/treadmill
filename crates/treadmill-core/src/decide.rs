@@ -187,7 +187,10 @@ impl Action {
     pub fn event(&self) -> Option<Event> {
         Some(match self {
             Self::Idle { .. } | Self::Wait { .. } => return None,
-            Self::ClearWait { iter } => Event::WaitCleared { iter: *iter },
+            Self::ClearWait { iter } => Event::WaitCleared {
+                iter: *iter,
+                change: None,
+            },
             Self::StartWait { until, reason } => Event::WaitSet {
                 until: Some(*until),
                 reason: reason.clone(),
@@ -873,7 +876,13 @@ mod tests {
             decide(&state, deadline, &policy()),
             Action::ClearWait { iter: None }
         );
-        record(&mut state, Event::WaitCleared { iter: None });
+        record(
+            &mut state,
+            Event::WaitCleared {
+                iter: None,
+                change: None,
+            },
+        );
         assert_eq!(
             decide(&state, deadline, &policy()),
             Action::StartIteration { iter: 1 }
@@ -1106,7 +1115,13 @@ mod tests {
             Action::ClearWait { iter: None }
         );
         state
-            .apply(*until, &Event::WaitCleared { iter: None })
+            .apply(
+                *until,
+                &Event::WaitCleared {
+                    iter: None,
+                    change: None,
+                },
+            )
             .unwrap();
         *until
     }
@@ -2133,7 +2148,13 @@ mod tests {
             decide_all(&state, after(60), &policy),
             [Action::ClearWait { iter: None }]
         );
-        record(&mut state, Event::WaitCleared { iter: None });
+        record(
+            &mut state,
+            Event::WaitCleared {
+                iter: None,
+                change: None,
+            },
+        );
         record(
             &mut state,
             Event::CampaignPaused {
@@ -2188,7 +2209,13 @@ mod tests {
             [Action::StartIteration { iter: 3 }]
         ));
 
-        record(&mut state, Event::WaitCleared { iter: Some(2) });
+        record(
+            &mut state,
+            Event::WaitCleared {
+                iter: Some(2),
+                change: None,
+            },
+        );
         assert!(state.waits.contains_key(&1));
         assert!(!state.waits.contains_key(&2));
     }
@@ -2222,7 +2249,13 @@ mod tests {
             &decide_all(&state, T0, &lanes(2))[..],
             [Action::StartPhase { iter: 2, .. }]
         ));
-        record(&mut state, Event::WaitCleared { iter: Some(1) });
+        record(
+            &mut state,
+            Event::WaitCleared {
+                iter: Some(1),
+                change: None,
+            },
+        );
         assert!(matches!(
             &decide_all(&state, T0, &lanes(2))[..],
             [
@@ -2272,7 +2305,13 @@ mod tests {
                 reason: "human_review".into()
             })
         );
-        record(&mut state, Event::WaitCleared { iter: None });
+        record(
+            &mut state,
+            Event::WaitCleared {
+                iter: None,
+                change: None,
+            },
+        );
         record(
             &mut state,
             Event::WaitSet {
@@ -2282,7 +2321,13 @@ mod tests {
             },
         );
         assert_eq!(agree(&state), Some(Action::ClearWait { iter: None }));
-        record(&mut state, Event::WaitCleared { iter: None });
+        record(
+            &mut state,
+            Event::WaitCleared {
+                iter: None,
+                change: None,
+            },
+        );
 
         record(&mut state, Event::CampaignPaused { reason: "x".into() });
         assert_eq!(

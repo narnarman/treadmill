@@ -285,7 +285,13 @@ mod tests {
         let stalled = Alert::of(&Event::CampaignStalled { merged: 10 }).unwrap();
         assert_eq!((stalled.kind, stalled.iter), ("stalled", None));
         assert!(stalled.text.starts_with("The last 10 merged iterations"));
-        assert_eq!(Alert::of(&Event::WaitCleared { iter: None }), None);
+        assert_eq!(
+            Alert::of(&Event::WaitCleared {
+                iter: None,
+                change: None
+            }),
+            None
+        );
     }
 
     #[test]

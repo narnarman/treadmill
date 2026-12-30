@@ -1269,8 +1269,8 @@ impl Sim {
     /// Forgets what the engine can no longer ask about, so that a long run
     /// does not keep every object it ever made. Everything that belongs to
     /// iterations before `oldest` goes, and every object no branch leads to
-    /// within a few steps.
-    pub(crate) fn forget_before(&self, oldest: u64) {
+    /// within a few steps. The changes of the iterations in `waiting` stay.
+    pub(crate) fn forget_before(&self, oldest: u64, waiting: &[u64]) {
         let mut guard = self.inner.borrow_mut();
         let inner = &mut *guard;
         inner.audit.gate_runs.retain(|run| run.iter >= oldest);
@@ -1286,7 +1286,12 @@ impl Sim {
                 .or_else(|| revert_of(branch))
                 .is_some_and(|iter| iter < oldest)
         };
-        inner.changes.retain(|head, _| !old_branch(head));
+        inner.changes.retain(|head, _| {
+            !old_branch(head)
+                || iteration_of(head)
+                    .or_else(|| revert_of(head))
+                    .is_some_and(|iter| waiting.contains(&iter))
+        });
         inner
             .audit
             .changes_opened
@@ -1505,6 +1510,11 @@ impl Workspace for Sim {
         })
     }
 
+    fn size_at(&self, commit: &Oid, path: &str) -> Result<Option<u64>, PortError> {
+        let content = self.file_at(commit, path)?;
+        Ok(content.map(|content| content.len() as u64))
+    }
+
     fn diff(&self, from: &Oid, to: &Oid) -> Result<Vec<Changed>, PortError> {
         self.look(|inner| {
             inner.held(from)?;
@@ -1620,29 +1630,30 @@ impl Workspace for Sim {
         })
     }
 
-    fn commit(&self, iter: u64, message: &str) -> Result<Oid, PortError> {
-        self.effect(|inner| {
-            let files = tracked(inner.worktree(iter)?);
-            let tree = inner.store_tree(files);
-            let head = inner.local_head(iter)?;
-            if inner.tree_of(&head)? == tree {
-                return Ok(head);
-            }
-            let commit = inner.commit(tree, vec![head], message);
-            inner.local.insert(iter, commit.clone());
-            Ok(commit)
-        })
+    fn commit(&self, iter: u64, parent: &Oid, message: &str) -> Result<Oid, PortError> {
+        let tree = self.snapshot(iter)?;
+        self.commit_tree(iter, &tree, parent, message)
     }
 
-    fn commit_tree(&self, iter: u64, tree: &Oid, message: &str) -> Result<Oid, PortError> {
+    fn commit_tree(
+        &self,
+        iter: u64,
+        tree: &Oid,
+        parent: &Oid,
+        message: &str,
+    ) -> Result<Oid, PortError> {
         self.effect(|inner| {
             inner.worktree(iter)?;
             inner.files(tree)?;
             let head = inner.local_head(iter)?;
-            if inner.tree_of(&head)? == *tree {
+            if head != *parent && inner.tree_of(&head)? == *tree {
                 return Ok(head);
             }
-            let commit = inner.commit(tree.clone(), vec![head], message);
+            if inner.tree_of(parent)? == *tree {
+                inner.local.insert(iter, parent.clone());
+                return Ok(parent.clone());
+            }
+            let commit = inner.commit(tree.clone(), vec![parent.clone()], message);
             inner.local.insert(iter, commit.clone());
             Ok(commit)
         })

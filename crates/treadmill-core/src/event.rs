@@ -226,6 +226,12 @@ pub enum Event {
         /// whole campaign.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         iter: Option<u64>,
+        /// What a person made of the change that the iteration had left to
+        /// them: merged, closed, or, after a merge the engine wanted
+        /// undone, reverted. Absent when the wait was for something
+        /// else, and in journals from before this was written down.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<Disposition>,
     },
     /// The campaign works on this many iterations at a time from now on.
     ///
@@ -817,9 +823,27 @@ mod tests {
                 "wait.set",
                 json!({"until": null, "reason": "human_review", "iter": 7}),
             ),
-            (Event::WaitCleared { iter: None }, "wait.cleared", json!({})),
             (
-                Event::WaitCleared { iter: Some(7) },
+                Event::WaitCleared {
+                    iter: None,
+                    change: None,
+                },
+                "wait.cleared",
+                json!({}),
+            ),
+            (
+                Event::WaitCleared {
+                    iter: Some(7),
+                    change: Some(Disposition::Merged),
+                },
+                "wait.cleared",
+                json!({"iter": 7, "change": "merged"}),
+            ),
+            (
+                Event::WaitCleared {
+                    iter: Some(7),
+                    change: None,
+                },
                 "wait.cleared",
                 json!({"iter": 7}),
             ),

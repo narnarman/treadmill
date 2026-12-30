@@ -90,7 +90,10 @@ impl Run<'_, '_> {
                 "build.commit",
                 json!({"tree": tree.as_str()}),
                 |run| {
-                    let commit = run.world.workspace.commit_tree(iter, &tree, &message)?;
+                    let commit = run
+                        .world
+                        .workspace
+                        .commit_tree(iter, &tree, &base, &message)?;
                     Ok(json!({"commit": commit.as_str()}))
                 },
             )?;

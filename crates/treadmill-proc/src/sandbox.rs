@@ -10,7 +10,8 @@
 //!
 //! - the whole file system read-only, with empty directories in place of
 //!   the temporary directories, `/run`, and every directory named as hidden
-//!   (the home directory and the engine's state, by the engine's choice);
+//!   (by the engine's choice: the home directory, the engine's state, and
+//!   [`places_of_others`], which is what does not belong to the system);
 //! - the directories it is given, writable or read-only;
 //! - process ids of its own, so that it sees no process of the machine and
 //!   nothing it starts outlives it, whatever session or group that moved
@@ -26,11 +27,14 @@
 //! for the one run (`systemd-run --user --scope`), with the confinement
 //! inside it.
 //!
-//! What this does not do: filter system calls, or hide what is readable to
-//! every user of the machine outside the hidden directories.
+//! What this does not do: filter system calls, or hide what the user can
+//! read in the directories of the system itself, `/etc` and `/opt` among
+//! them.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use crate::supervise::Spec;
 
@@ -68,6 +72,56 @@ pub const HELPER_INSIDE: [&str; 2] = ["sandbox-net", "inside"];
 /// the caller names: what is left lying there by other programs, and the
 /// sockets of the machine's services.
 pub const ALWAYS_EMPTY: [&str; 3] = ["/tmp", "/var/tmp", "/run"];
+
+/// Directories of the root that hold the system: programs, libraries,
+/// their settings, and what the kernel shows. Names that begin with `lib`
+/// belong here as well.
+const SYSTEM: [&str; 14] = [
+    "bin", "dev", "etc", "gnu", "nix", "opt", "proc", "run", "sbin", "snap", "sys", "tmp", "usr",
+    "var",
+];
+/// Directories of `/var` that programs of the system read. The others hold
+/// mail, logs, backups, web sites and, on some systems, the homes.
+const SYSTEM_VAR: [&str; 7] = ["cache", "db", "empty", "lib", "lock", "run", "tmp"];
+/// Directories in those of the system that hold what services were trusted
+/// with: the environment files of the engine's own units, and its state.
+const OF_SERVICES: [&str; 2] = ["/etc/treadmill", "/var/lib/treadmill"];
+
+/// The directories of this machine that do not belong to the system: the
+/// homes of all users, mounted disks, the data of services. What a program
+/// needs in order to run is not there, on a machine that keeps to the usual
+/// layout, and what a program that turned against its user looks for is.
+///
+/// Every directory of the root counts unless it is one of the system's, so
+/// that a place nobody thought of is on the list and not off it. A
+/// symbolic link in the root is left alone: what it leads to is somewhere
+/// itself.
+#[must_use]
+pub fn places_of_others() -> Vec<PathBuf> {
+    let mut places = not_of_the_system(Path::new("/"), |name| {
+        SYSTEM.contains(&name) || name.starts_with("lib")
+    });
+    places.extend(not_of_the_system(Path::new("/var"), |name| {
+        SYSTEM_VAR.contains(&name)
+    }));
+    places.extend(OF_SERVICES.map(PathBuf::from));
+    places
+}
+
+/// The directories in `parent` whose name `known` does not know, in the
+/// order of their names. The kind of an entry is read from the directory:
+/// asking a mounted disk that does not answer would wait for it.
+fn not_of_the_system(parent: &Path, known: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let entries = fs::read_dir(parent).into_iter().flatten();
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(io::Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| !entry.file_name().to_str().is_some_and(&known))
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
 
 /// Where the name service's answers are on a machine that runs
 /// `systemd-resolved`. `/etc/resolv.conf` is then a link into here, so a
@@ -388,6 +442,49 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 impl Bwrap {
+    /// The directories the child finds empty, outer ones first.
+    fn emptied(&self) -> Vec<PathBuf> {
+        // An empty directory can only be put where there is a directory:
+        // the file system below it is read-only by then.
+        let mut empty: Vec<PathBuf> = ALWAYS_EMPTY
+            .iter()
+            .map(PathBuf::from)
+            .chain(self.hidden.iter().map(|path| absolute(path)))
+            .filter(|path| path.is_dir())
+            .collect();
+        // Outer directories first, so that the order in which they were
+        // named changes nothing.
+        empty.sort_by_key(|path| path.components().count());
+        let mut seen = HashSet::new();
+        empty.retain(|path| seen.insert(path.clone()));
+        empty
+    }
+
+    /// Whether every child looks for `path` in vain: it is in a directory
+    /// that is emptied, and is not in one that is given back. A path that
+    /// leads through a symbolic link counts by where it leads as well.
+    #[must_use]
+    pub fn hides(&self, path: &Path) -> bool {
+        let empty = self.emptied();
+        let given: Vec<PathBuf> = self
+            .read_only
+            .iter()
+            .chain(&self.writable)
+            .cloned()
+            .collect();
+        let within = |path: &Path, places: &[PathBuf]| {
+            places.iter().any(|place| {
+                path.starts_with(absolute(place))
+                    || fs::canonicalize(place).is_ok_and(|place| path.starts_with(place))
+            })
+        };
+        let path = absolute(path);
+        let real = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        [path, real]
+            .iter()
+            .any(|path| within(path, &empty) && !within(path, &given))
+    }
+
     fn wrap(&self, spec: Spec, workspace: &[&Path], readable: &[&Path]) -> Spec {
         let mut args: Vec<OsString> = Vec::new();
         let mut flag = |name: &str| args.push(name.into());
@@ -429,20 +526,8 @@ impl Bwrap {
         mount("--dev", &[Path::new("/dev")]);
         mount("--proc", &[Path::new("/proc")]);
 
-        // An empty directory can only be put where there is a directory:
-        // the file system below it is read-only by now.
-        let mut empty: Vec<PathBuf> = ALWAYS_EMPTY
-            .iter()
-            .map(PathBuf::from)
-            .chain(self.hidden.iter().map(|path| absolute(path)))
-            .filter(|path| path.is_dir())
-            .collect();
-        // Outer directories first, so that the order in which they were
-        // named changes nothing.
-        empty.sort_by_key(|path| path.components().count());
-        empty.dedup();
-        for path in &empty {
-            mount("--tmpfs", &[path]);
+        for path in self.emptied() {
+            mount("--tmpfs", &[&path]);
         }
         if self.network == Network::Host {
             let resolver = Path::new(RESOLVER_DIRECTORY);
@@ -716,7 +801,7 @@ mod tests {
         let tools = home.path().join("tools");
         let cache = home.path().join("cache");
         for directory in [&tree, &tools, &cache] {
-            std::fs::create_dir_all(directory).unwrap();
+            fs::create_dir_all(directory).unwrap();
         }
         let missing = home.path().join("missing");
         let text = |path: &Path| path.to_string_lossy().into_owned();
@@ -754,12 +839,69 @@ mod tests {
     }
 
     #[test]
+    fn a_place_that_nobody_knows_is_not_the_systems() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["usr", "lib64", "home", "data of somebody", "Usr"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        fs::write(root.path().join("a-file"), "").unwrap();
+        std::os::unix::fs::symlink("home", root.path().join("a-link")).unwrap();
+        let names: Vec<_> = not_of_the_system(root.path(), |name| {
+            SYSTEM.contains(&name) || name.starts_with("lib")
+        })
+        .iter()
+        .map(|path| path.strip_prefix(root.path()).unwrap().to_owned())
+        .collect();
+        assert_eq!(
+            names,
+            ["Usr", "data of somebody", "home"].map(PathBuf::from)
+        );
+        assert!(not_of_the_system(&root.path().join("nowhere"), |_| false).is_empty());
+
+        // Of this machine: what a program needs is not among them.
+        let here = places_of_others();
+        for system in ["/usr", "/etc", "/proc", "/dev", "/var", "/var/lib"] {
+            assert!(!here.contains(&PathBuf::from(system)), "{system}");
+        }
+        for other in ["/home", "/root", "/srv", "/mnt"] {
+            let is_there = fs::symlink_metadata(other).is_ok_and(|meta| meta.is_dir());
+            assert_eq!(here.contains(&PathBuf::from(other)), is_there, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_hidden_unless_it_is_given_back() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| fs::canonicalize(root.path()).unwrap().join(name);
+        for name in ["home/tools/bin", "home/cache", "home/other", "open"] {
+            fs::create_dir_all(at(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(at("home/other"), at("open/link")).unwrap();
+        std::os::unix::fs::symlink(at("home"), at("front")).unwrap();
+        // Not a place below `/tmp`, which is always emptied, but its name.
+        let bwrap = Bwrap {
+            hidden: vec![at("home")],
+            read_only: vec![at("front/tools")],
+            writable: vec![at("home/cache")],
+            ..Bwrap::default()
+        };
+        assert!(bwrap.hides(&at("home/other")));
+        assert!(bwrap.hides(&at("home/not-there")));
+        assert!(!bwrap.hides(&at("home/tools/bin")));
+        assert!(!bwrap.hides(&at("home/cache")));
+        // Where a link leads is what counts.
+        assert!(bwrap.hides(&at("open/link")));
+        assert!(!bwrap.hides(Path::new("/usr/bin")));
+        assert!(bwrap.hides(Path::new("/tmp/anything")));
+    }
+
+    #[test]
     fn what_one_child_may_read_is_given_after_the_hiding_and_stays_read_only() {
         let home = tempfile::tempdir().unwrap();
         let tree = home.path().join("tree");
         let prompt = home.path().join("prompt.md");
-        std::fs::create_dir_all(&tree).unwrap();
-        std::fs::write(&prompt, "do it").unwrap();
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(&prompt, "do it").unwrap();
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let sandbox = Sandbox::Bwrap(Bwrap {
             hidden: vec![home.path().to_owned()],

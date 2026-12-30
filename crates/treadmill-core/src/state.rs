@@ -5,7 +5,7 @@
 //! the state before writing it, so a ledger never contains an illegal
 //! transition, and replaying a ledger always succeeds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,7 +31,7 @@ pub const MAX_STEP_KEY_LEN: usize = 128;
 /// same state. **Raise this number with every change to `apply` or to the
 /// state's fields that makes it fold old records differently**, so that
 /// states written before the change are replayed and not trusted.
-pub const STATE_VERSION: u32 = 6;
+pub const STATE_VERSION: u32 = 7;
 
 /// For how many backlog items the state remembers that they failed. Most
 /// items that fail once are never heard of again, because the iteration
@@ -71,6 +71,11 @@ pub struct CampaignState {
     /// looked at: from then on only those that wait are in here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub undecided: BTreeMap<u64, Option<String>>,
+    /// Those of [`undecided`](Self::undecided) that ended as
+    /// [`IterationOutcome::Escalated`]: a person has their change, and what
+    /// the person made of it is not on record yet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub left_to_a_person: BTreeSet<u64>,
     /// Since when there has always been an open iteration. `None` while
     /// none is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +115,11 @@ const fn one_lane() -> u32 {
 )]
 const fn is_one_lane(lanes: &u32) -> bool {
     *lanes == 1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde asks for this")]
+const fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// The key of the step whose result is the plan an iteration was judged
@@ -278,8 +288,19 @@ pub struct Totals {
     pub rejected: u64,
     /// Iterations that ended as [`IterationOutcome::Abandoned`].
     pub abandoned: u64,
-    /// Iterations that ended as [`IterationOutcome::Escalated`].
+    /// Iterations that ended as [`IterationOutcome::Escalated`], whatever a
+    /// person made of their change afterwards.
     pub escalated: u64,
+    /// Those of `escalated` whose change a person has merged.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub escalated_merged: u64,
+    /// Those of `escalated` whose change a person has closed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub escalated_closed: u64,
+    /// Those of `escalated` whose merge a person has undone, by merging the
+    /// change that the engine had prepared for it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub escalated_reverted: u64,
     /// Iterations that ended as [`IterationOutcome::Reverted`].
     pub reverted: u64,
     /// Iterations that ended as [`IterationOutcome::Broken`].
@@ -965,6 +986,8 @@ impl CampaignState {
                 self.open_since.get_or_insert(at);
                 self.undecided
                     .retain(|ended, _| self.waits.contains_key(ended));
+                self.left_to_a_person
+                    .retain(|ended| self.waits.contains_key(ended));
                 self.next_iter = self.next_iter.saturating_add(1);
                 self.breaker.backoff_due = false;
                 self.budget.charge(
@@ -1275,7 +1298,10 @@ impl CampaignState {
                         self.totals.abandoned += 1;
                         self.count_failure();
                     }
-                    IterationOutcome::Escalated => self.totals.escalated += 1,
+                    IterationOutcome::Escalated => {
+                        self.totals.escalated += 1;
+                        self.left_to_a_person.insert(*iter);
+                    }
                     IterationOutcome::Reverted => {
                         self.totals.reverted += 1;
                         self.count_failure();
@@ -1333,7 +1359,7 @@ impl CampaignState {
                 }
                 _ => return Err(TransitionError::NoStall),
             },
-            Event::WaitCleared { iter } => {
+            Event::WaitCleared { iter, change } => {
                 // A record without a number ends the wait of the campaign,
                 // or the one an engine wrote without saying whose it is.
                 let iter = match iter {
@@ -1351,6 +1377,16 @@ impl CampaignState {
                         // the person who decided about its change.
                         if let Some(item) = self.undecided.remove(&iter) {
                             self.settle_elsewhere(iter, item.as_deref());
+                        }
+                        if self.left_to_a_person.remove(&iter) {
+                            match change {
+                                Some(Disposition::Merged) => self.totals.escalated_merged += 1,
+                                Some(Disposition::Closed) => self.totals.escalated_closed += 1,
+                                Some(Disposition::Reverted) => {
+                                    self.totals.escalated_reverted += 1;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -2445,11 +2481,65 @@ mod tests {
         assert_eq!(state.lanes_in_use(), 2);
         assert_eq!(has(&state, "alpha"), Some(1));
         // The person decided. Iteration 2 began before that.
-        apply_all(&mut state, &[Event::WaitCleared { iter: Some(1) }]);
+        apply_all(
+            &mut state,
+            &[Event::WaitCleared {
+                iter: Some(1),
+                change: None,
+            }],
+        );
         assert_eq!(state.lanes_in_use(), 1);
         assert_eq!(has(&state, "alpha"), None);
         assert_eq!(state.taken_beside(2).len(), 1);
         assert!(state.taken_beside(3).is_empty());
+    }
+
+    #[test]
+    fn what_a_person_made_of_a_change_is_counted_once_and_only_where_it_was_left_to_them() {
+        let decided = |outcome, change| {
+            let mut state = created();
+            apply_all(
+                &mut state,
+                &[Event::IterationStarted { iter: 1 }, started(1, Phase::Plan)],
+            );
+            apply_all(&mut state, &to_the_end(1, outcome));
+            assert_eq!(
+                state.left_to_a_person.contains(&1),
+                outcome == IterationOutcome::Escalated
+            );
+            apply_all(
+                &mut state,
+                &[
+                    Event::WaitSet {
+                        until: None,
+                        reason: WAIT_REVIEW.into(),
+                        iter: Some(1),
+                    },
+                    Event::WaitCleared {
+                        iter: Some(1),
+                        change,
+                    },
+                ],
+            );
+            assert!(state.left_to_a_person.is_empty());
+            let totals = state.totals;
+            (
+                totals.escalated,
+                totals.escalated_merged,
+                totals.escalated_closed,
+                totals.escalated_reverted,
+            )
+        };
+        let left = IterationOutcome::Escalated;
+        assert_eq!(decided(left, Some(Disposition::Merged)), (1, 1, 0, 0));
+        assert_eq!(decided(left, Some(Disposition::Closed)), (1, 0, 1, 0));
+        assert_eq!(decided(left, Some(Disposition::Reverted)), (1, 0, 0, 1));
+        // A journal from before the decision was written down.
+        assert_eq!(decided(left, None), (1, 0, 0, 0));
+        assert_eq!(
+            decided(IterationOutcome::Merged, Some(Disposition::Merged)),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
@@ -2473,10 +2563,22 @@ mod tests {
             assert_eq!(state.wait, None);
             assert_eq!(state.waits[&1].reason, reason);
         }
-        apply_all(&mut state, &[Event::WaitCleared { iter: None }]);
+        apply_all(
+            &mut state,
+            &[Event::WaitCleared {
+                iter: None,
+                change: None,
+            }],
+        );
         assert!(state.waits.is_empty());
         assert_eq!(
-            state.apply(T0, &Event::WaitCleared { iter: None }),
+            state.apply(
+                T0,
+                &Event::WaitCleared {
+                    iter: None,
+                    change: None
+                }
+            ),
             Err(TransitionError::NoWait)
         );
         // Any other wait without a number is the campaign's.
@@ -3073,7 +3175,13 @@ mod tests {
         assert_eq!(state.wait.as_ref().unwrap().since, later(80));
         // So is waiting for the same thing after the wait was over.
         state
-            .apply(later(90), &Event::WaitCleared { iter: None })
+            .apply(
+                later(90),
+                &Event::WaitCleared {
+                    iter: None,
+                    change: None,
+                },
+            )
             .unwrap();
         state.apply(later(95), &wait(None, "checks")).unwrap();
         assert_eq!(state.wait.as_ref().unwrap().since, later(95));
@@ -3096,7 +3204,10 @@ mod tests {
                     reason: "rate_limit".into(),
                     iter: None,
                 },
-                Event::WaitCleared { iter: None },
+                Event::WaitCleared {
+                    iter: None,
+                    change: None,
+                },
             ],
         );
         assert!(state.breaker.backoff_due);
@@ -3109,7 +3220,13 @@ mod tests {
             }],
         );
         assert!(!state.breaker.backoff_due);
-        apply_all(&mut state, &[Event::WaitCleared { iter: None }]);
+        apply_all(
+            &mut state,
+            &[Event::WaitCleared {
+                iter: None,
+                change: None,
+            }],
+        );
 
         // Starting the next iteration settles it too, and an escalation
         // neither asks for a pause nor cancels one.
@@ -3276,7 +3393,13 @@ mod tests {
     fn waits_are_set_replaced_and_cleared() {
         let mut state = created();
         assert_eq!(
-            state.apply(T0, &Event::WaitCleared { iter: None }),
+            state.apply(
+                T0,
+                &Event::WaitCleared {
+                    iter: None,
+                    change: None
+                }
+            ),
             Err(TransitionError::NoWait)
         );
         let later = Timestamp::from_micros(60_000_000).unwrap();
@@ -3303,7 +3426,13 @@ mod tests {
                 since: T0,
             })
         );
-        apply_all(&mut state, &[Event::WaitCleared { iter: None }]);
+        apply_all(
+            &mut state,
+            &[Event::WaitCleared {
+                iter: None,
+                change: None,
+            }],
+        );
         assert_eq!(state.wait, None);
     }
 

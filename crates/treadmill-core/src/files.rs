@@ -17,6 +17,9 @@ pub const EXECUTABLE_RULE: &str = "executable-binary";
 pub const LARGE_BINARY_RULE: &str = "large-binary";
 /// A symbolic link whose target is outside of the repository.
 pub const SYMLINK_RULE: &str = "symlink-outside";
+/// A file that is larger than what is searched for credentials. The
+/// caller, who knows how much it reads, applies this one.
+pub const TOO_LARGE_RULE: &str = "too-large-to-scan";
 
 /// How far into a file a zero byte makes it binary. Git draws the same
 /// line.

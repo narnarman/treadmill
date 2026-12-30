@@ -4031,7 +4031,10 @@ fn long_run_of(mut run: Run, iterations: u64) -> Run {
                 .is_some_and(|iter| iter <= oldest);
             !old_document && !old_work
         });
-        run.sim.forget_before(oldest);
+        // A forge does not forget a change that somebody still has to hear
+        // about, however far the other lanes have come meanwhile.
+        let waiting: Vec<u64> = run.ledger.state().waits.keys().copied().collect();
+        run.sim.forget_before(oldest, &waiting);
         // Whatever an act leaves for each iteration has to be on the list
         // above. What is not makes a short run no worse and a long one
         // fail in its last minute.

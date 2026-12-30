@@ -242,7 +242,14 @@ impl Checker {
             } => {
                 self.waiting.insert(*iter, reason.clone());
             }
-            Event::WaitCleared { iter: Some(iter) } => {
+            Event::WaitCleared {
+                iter: Some(iter),
+                change,
+            } => {
+                assert!(
+                    change.is_some() || !before.left_to_a_person.contains(iter),
+                    "what a person made of the change of iteration {iter} is not on record"
+                );
                 assert!(
                     self.waiting.remove(iter).is_some(),
                     "iteration {iter} waited for nothing"
@@ -297,6 +304,15 @@ impl Checker {
                     "I14: iteration {iter} starts on a base branch that the merge of iteration \
                      {:?} left failing the gates",
                     before.broken_base
+                );
+                assert!(
+                    before
+                        .left_to_a_person
+                        .iter()
+                        .all(|left| self.waiting.contains_key(left)),
+                    "iteration {iter} starts, and nobody will ask any more what became of the \
+                     changes of {:?}",
+                    before.left_to_a_person
                 );
                 self.last_started = *iter;
                 // The engine asked about each of them just now, and none

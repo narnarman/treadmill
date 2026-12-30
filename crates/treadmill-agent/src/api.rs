@@ -43,7 +43,9 @@ use treadmill_proc::{Cancel, End};
 use crate::chat::{
     ApiError, ApiErrorKind, ChatRequest, Finish, ReplyError, classify, parse_stream,
 };
-use crate::command::{final_message, invalid, io_error, one_line, place, write_private};
+use crate::command::{
+    final_message, invalid, io_error, one_line, place, set_earlier_aside, write_private,
+};
 use crate::session::{self, Asked, Limits, Model, Opening, Session, Stop, Stuck, WallClock};
 use crate::tools::{ToolLimits, Toolbox};
 use crate::{
@@ -441,6 +443,7 @@ impl Executor for ApiExecutor<'_> {
             stderr: file("stderr"),
             last_message: None,
         };
+        set_earlier_aside(&out_dir, &stem);
         write_private(&files.prompt, request.prompt.as_bytes())
             .map_err(io_error("cannot write", &files.prompt))?;
         for path in [&files.stdout, &files.stderr] {

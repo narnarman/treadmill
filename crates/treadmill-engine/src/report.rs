@@ -8,8 +8,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use treadmill_core::{
-    Config, Coverage, DependencyPolicy, GateStatus, IterationOutcome, Measured, MergeMode,
-    show_number, strip_control_sequences,
+    Config, Coverage, DependencyPolicy, Disposition, GateStatus, IterationOutcome, Measured,
+    MergeMode, show_number, strip_control_sequences,
 };
 
 use crate::gates::GateReport;
@@ -95,7 +95,8 @@ pub(crate) fn merge_rules(config: &Config) -> String {
     let _ = writeln!(text);
     let _ = writeln!(
         text,
-        "- More than {} changed lines, or more than {} changed files: left for a person.",
+        "- More than {} changed lines, or more than {} changed files: left for a \
+         person. The plan and the report of the iteration do not count.",
         merge.max_changed_lines, merge.max_changed_files
     );
     let _ = writeln!(
@@ -370,6 +371,22 @@ impl Summary {
             400,
         )
     }
+
+    /// Takes in what a person made of the change that was left to them.
+    /// Returns false when that changes nothing here.
+    pub(crate) fn decided_by_a_person(&mut self, change: Disposition) -> bool {
+        if self.outcome != outcome_word(IterationOutcome::Escalated) {
+            return false;
+        }
+        self.outcome = match change {
+            Disposition::Merged => "left for a person, who merged it",
+            Disposition::Closed => "left for a person, who closed it without merging",
+            Disposition::Reverted => "merged, and undone by a person",
+            _ => return false,
+        }
+        .to_owned();
+        true
+    }
 }
 
 /// The word for an outcome in summaries and reports.
@@ -518,6 +535,32 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_takes_in_what_a_person_decided_once() {
+        let mut left = Summary {
+            iter: 3,
+            item: Some("0002-list".to_owned()),
+            title: Some("List the tasks".to_owned()),
+            outcome: outcome_word(IterationOutcome::Escalated).to_owned(),
+            detail: "it changes 900 lines".to_owned(),
+        };
+        // Nothing a person decides about a change that waits for them.
+        assert!(!left.decided_by_a_person(Disposition::Broken));
+        assert!(left.decided_by_a_person(Disposition::Merged));
+        assert_eq!(
+            left.line(),
+            "- iteration 3 (0002-list: List the tasks): left for a person, who merged it. it \
+             changes 900 lines"
+        );
+        assert!(!left.decided_by_a_person(Disposition::Closed));
+
+        let mut rejected = Summary {
+            outcome: outcome_word(IterationOutcome::Rejected).to_owned(),
+            ..left
+        };
+        assert!(!rejected.decided_by_a_person(Disposition::Merged));
+    }
+
+    #[test]
     fn sections_and_lists_are_empty_when_there_is_nothing_to_say() {
         assert_eq!(section("What was wrong", "  \n"), "");
         assert_eq!(
@@ -599,7 +642,8 @@ mod tests {
             "A person decides about every change: the engine merges nothing by itself, and \
              the next iteration waits for that person. What follows is what they are told to \
              look at.\n\n- More than 800 changed lines, \
-             or more than 40 changed files: left for a person.\n- Deleting a test file: left \
+             or more than 40 changed files: left for a person. The plan and the report of the \
+             iteration do not count.\n- Deleting a test file: left \
              for a person.\n- Touching the engine's own files, CI configuration, settings of \
              agents and editors, git's own files or licence texts: left for a person.\n- \
              Touching dependency files (package manifests, lock files, registry settings, \

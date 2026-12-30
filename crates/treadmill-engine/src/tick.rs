@@ -55,9 +55,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 use treadmill_core::{
-    Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Event, ForgeConfig,
-    HaltReason, IdleReason, Phase, PhaseOutcome, Policy, SURFACE_FILE, StepState, Timestamp,
-    WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide_each, rest,
+    Action, CampaignState, CampaignStatus, Config, DEFAULT_FORGE_TOKEN_ENV, Disposition, Event,
+    ForgeConfig, HaltReason, IdleReason, Phase, PhaseOutcome, Policy, SURFACE_FILE, StepState,
+    Timestamp, WAIT_ERROR, WAIT_RATE_LIMIT, WAIT_REVERT, WAIT_REVIEW, WAIT_STOP, decide_each, rest,
     waits_for_a_person,
 };
 use treadmill_forge::{ChangeState, Forge, ForgeError};
@@ -73,6 +73,7 @@ use crate::ports::{
     Forges, Host, JournalMirror, Ledger, MirrorState, Runner, StopRequest, Workspace,
 };
 use crate::prompts::Prompts;
+use crate::report::Summary;
 use crate::run::{Flow, Loaded, MAX_NOTE_BYTES, MirrorProgress, Run, clip};
 use crate::steering::Steering;
 
@@ -282,6 +283,15 @@ enum Readied {
     /// The configuration was read, and the look at the copy of the journal
     /// that follows the first reading halted the campaign.
     Halted,
+}
+
+/// What [`Run::review_is_over`] found.
+enum Review {
+    /// The change still waits for a person.
+    Open,
+    /// Nobody has to decide any more, and this is what was decided, where
+    /// that is known.
+    Over(Option<Disposition>),
 }
 
 /// The variables that hold credentials: those an agent or a gate gets to
@@ -797,7 +807,7 @@ impl<'f, 'a> Run<'f, 'a> {
                 reason,
                 iter,
             },
-            None => Event::WaitCleared { iter },
+            None => Event::WaitCleared { iter, change: None },
         })
     }
 
@@ -812,7 +822,10 @@ impl<'f, 'a> Run<'f, 'a> {
         let lifted = self.stop_is_lifted();
         match self.unless_limited(lifted)? {
             Asked::Answer(true) => {
-                self.record(&Event::WaitCleared { iter: None })?;
+                self.record(&Event::WaitCleared {
+                    iter: None,
+                    change: None,
+                })?;
                 self.loaded = None;
                 Ok(false)
             }
@@ -856,12 +869,20 @@ impl<'f, 'a> Run<'f, 'a> {
         for (iter, reason) in due {
             self.looked.insert(iter, now);
             match self.unless_limited(self.review_is_over(iter))? {
-                Asked::Answer(true) => {
-                    self.record(&Event::WaitCleared { iter: Some(iter) })?;
+                Asked::Answer(Review::Over(change)) => {
+                    // Before the record: once that is there, nobody comes
+                    // back to this change.
+                    if let Some(change) = change {
+                        self.note_the_decision(iter, change);
+                    }
+                    self.record(&Event::WaitCleared {
+                        iter: Some(iter),
+                        change,
+                    })?;
                     one_is_over = true;
                     self.steering.clear = false;
                 }
-                Asked::Answer(false) => one_is_open = true,
+                Asked::Answer(Review::Open) => one_is_open = true,
                 // The wait is for the person still, and it now says when
                 // the forge may be asked again. A wait for the limit alone
                 // would forget that there is a change to clear away once
@@ -1174,15 +1195,43 @@ impl<'f, 'a> Run<'f, 'a> {
     fn lies_with_a_person(&self, ended: u64) -> Result<Option<&'static str>, EngineError> {
         let forge = self.forge_between()?;
         let change = forge.find_change(&names::branch(ended))?;
+        // A person may have been quicker than this look. The wait goes on
+        // record all the same: the look that ends it says what they
+        // decided, and clears the branches away.
+        let unheard = self.state().left_to_a_person.contains(&ended);
         match change.map(|change| change.state) {
             Some(ChangeState::Open) => Ok(Some(WAIT_REVIEW)),
             // A merge the engine wanted undone waits as well, in the change
             // that undoes it.
-            Some(ChangeState::Merged { .. }) => Ok(forge
-                .find_change(&names::revert_branch(ended))?
-                .filter(|undoing| undoing.state == ChangeState::Open)
-                .map(|_| WAIT_REVERT)),
-            Some(ChangeState::Closed { .. }) | None => Ok(None),
+            Some(ChangeState::Merged { .. }) => {
+                Ok(match forge.find_change(&names::revert_branch(ended))? {
+                    Some(undoing) if undoing.state == ChangeState::Open || unheard => {
+                        Some(WAIT_REVERT)
+                    }
+                    None if unheard => Some(WAIT_REVIEW),
+                    _ => None,
+                })
+            }
+            Some(ChangeState::Closed { .. }) => Ok(unheard.then_some(WAIT_REVIEW)),
+            None => Ok(None),
+        }
+    }
+
+    /// Adds to the summary of the iteration `ended` what a person made of
+    /// its change, so that the next planners do not read that it is still
+    /// open. The ledger has the decision; this is only told again, so what
+    /// goes wrong here is let go.
+    fn note_the_decision(&self, ended: u64, change: Disposition) {
+        let host = self.world.host;
+        let path = names::summary_file(ended);
+        let Ok(Some(bytes)) = host.read_record(&path) else {
+            return;
+        };
+        if let Ok(mut summary) = serde_json::from_slice::<Summary>(&bytes)
+            && summary.decided_by_a_person(change)
+            && let Ok(bytes) = serde_json::to_vec_pretty(&summary)
+        {
+            let _ = host.write_record(&path, &bytes);
         }
     }
 
@@ -1190,30 +1239,38 @@ impl<'f, 'a> Run<'f, 'a> {
     /// to decide, and clears away its branches when the person has decided.
     /// After a merge the engine could not undo by itself, that change is
     /// the one that undoes the merge.
-    fn review_is_over(&self, ended: u64) -> Result<bool, EngineError> {
+    fn review_is_over(&self, ended: u64) -> Result<Review, EngineError> {
         let forge = self.forge_between()?;
         let Some(change) = forge.find_change(&names::branch(ended))? else {
-            return Ok(true);
+            return Ok(Review::Over(None));
         };
         match change.state {
-            ChangeState::Open => Ok(false),
+            ChangeState::Open => Ok(Review::Open),
             ChangeState::Merged { .. } => {
                 // What waits may be the change that undoes this merge. Its
                 // branch goes once a person has merged or closed it.
                 let undoing = forge.find_change(&names::revert_branch(ended))?;
-                if undoing.is_some_and(|undoing| undoing.state == ChangeState::Open) {
-                    return Ok(false);
-                }
+                let decided = match undoing.map(|undoing| undoing.state) {
+                    Some(ChangeState::Open) => return Ok(Review::Open),
+                    Some(ChangeState::Merged { .. }) => Some(Disposition::Reverted),
+                    // Without the change that undoes it, the merge stays.
+                    Some(ChangeState::Closed { .. }) | None => Some(Disposition::Merged),
+                };
+                // An iteration whose last phase failed for good did not get
+                // to clear its working tree away, and a branch that is
+                // checked out cannot be deleted.
+                self.world.workspace.discard_tree(ended)?;
                 self.world.workspace.drop_revert_branch(ended)?;
                 self.world.workspace.drop_remote_branch(ended)?;
                 self.world.workspace.drop_local_branch(ended)?;
-                Ok(true)
+                Ok(Review::Over(decided))
             }
             ChangeState::Closed { .. } => {
                 // The local branch stays: the work was not taken, and
                 // somebody may still want to look at it.
+                self.world.workspace.discard_tree(ended)?;
                 self.world.workspace.drop_remote_branch(ended)?;
-                Ok(true)
+                Ok(Review::Over(Some(Disposition::Closed)))
             }
         }
     }
